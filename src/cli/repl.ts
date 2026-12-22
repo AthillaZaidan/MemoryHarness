@@ -53,6 +53,7 @@ import { executeUnfold } from "../core/unfold.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import { describeNotice } from "../runtime/notices.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
+import type { SearchSettings } from "../web/search.js";
 import { createCompleter } from "./complete.js";
 import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
 import {
@@ -158,6 +159,7 @@ export interface ReplSessionOptions extends LaneSettings {
   notices?: readonly string[];
   switchConfirmTokens?: number;
   permissionRules?: { user: readonly PermissionRule[]; workspace: readonly PermissionRule[] };
+  search?: SearchSettings;
 }
 
 export type SessionChange = Pick<
@@ -577,7 +579,6 @@ export class ReplSession {
     const { effort, contextBudgetTokens } = options;
     this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens };
     this.services = getSessionServices(store, { clock: this.clock, pricingTable });
-    this.runtime = new HarnessRuntime({ store });
     this.grants = new ProjectGrants(options);
     this.permissions = new RulePermissionPolicy({
       mode: permissionMode,
@@ -585,6 +586,11 @@ export class ReplSession {
       workspaceRules: options.permissionRules?.workspace,
       grants: this.grants,
       prompt: (request, details) => this.askPermission(request, details),
+    });
+    this.runtime = new HarnessRuntime({
+      store,
+      permissions: this.permissions,
+      search: options.search,
     });
     this.manager = new LaneManager({
       store,
@@ -1399,6 +1405,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     effort: options.effort ?? config.effort,
     contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
     theme: options.theme ?? config.theme,
+    search: options.search ?? user.search,
     permissionRules: options.permissionRules ?? {
       user: readPermissionRules(user),
       workspace: readPermissionRules(workspace),
