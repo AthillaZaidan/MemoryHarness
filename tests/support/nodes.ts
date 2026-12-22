@@ -64,3 +64,24 @@ export async function withEnv(
     apply(previous);
   }
 }
+
+export function stubStream(events: readonly unknown[], chunkBytes = 7) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const text = events
+    .map((event) => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\r\n\r\n`)
+    .join("");
+  const bytes = new TextEncoder().encode(`: comment\r\n\r\n${text}`);
+  const fetchImpl = async (url: string, init: RequestInit): Promise<Response> => {
+    calls.push({ url, init });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let at = 0; at < bytes.length; at += chunkBytes) {
+          controller.enqueue(bytes.slice(at, at + chunkBytes));
+        }
+        controller.close();
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8" } });
+  };
+  return { calls, fetchImpl };
+}

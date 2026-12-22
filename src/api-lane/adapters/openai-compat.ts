@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import type {
+  AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
@@ -7,6 +9,7 @@ import type {
 } from "../../core/types.js";
 import { PROVIDER_PROFILES } from "./cache-sim-engine.js";
 import {
+  appendJsonFields,
   asCount,
   asList,
   asObject,
@@ -19,8 +22,10 @@ import {
   ProviderHttpError,
   readEnvKey,
   trimTrailingSlashes,
+  withTtft,
   type FetchLike,
   type JsonObject,
+  type StreamAccumulator,
 } from "./shared.js";
 
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
@@ -29,6 +34,8 @@ const KEY_VARIABLES_BY_HOST: Readonly<Record<string, string>> = {
   "api.openai.com": "OPENAI_API_KEY",
   "openrouter.ai": "OPENROUTER_API_KEY",
 };
+
+const COMPAT_KEY_VARIABLE = "MH_OPENAI_COMPAT_API_KEY";
 
 const FINISH_REASONS: Readonly<Record<string, AdapterResponse["stopReason"]>> = {
   stop: "end_turn",
@@ -48,6 +55,9 @@ export interface OpenAICompatAdapterOptions {
   sendReasoningEffort?: boolean;
   headers?: Record<string, string>;
   profile?: ProviderProfile;
+  sessionId?: string;
+  sendPromptCacheKey?: boolean;
+  timeoutMs?: number;
 }
 
 function parseToolArguments(value: unknown): Record<string, unknown> {
@@ -70,6 +80,85 @@ function readContentText(content: unknown): string {
     .join("");
 }
 
+const REPLACED_DELTA_FIELDS: ReadonlySet<string> = new Set([
+  "role",
+  "id",
+  "type",
+  "name",
+  "format",
+  "index",
+]);
+
+function mergeListDelta(target: unknown[], items: readonly unknown[]): void {
+  for (const item of items) {
+    const { index, id, type } = asObject(item);
+    const existing = target.map(asObject).findLast((candidate) => {
+      if (candidate["type"] !== type && type !== undefined) return false;
+      if (id && candidate["id"] && candidate["id"] !== id) return false;
+      return index !== undefined ? candidate["index"] === index : Boolean(id);
+    });
+    if (existing) mergeDelta(existing, asObject(item));
+    else target.push(structuredClone(item));
+  }
+}
+
+function mergeDelta(target: JsonObject, delta: JsonObject): void {
+  for (const [key, value] of Object.entries(delta)) {
+    const current = target[key];
+    if (value === null || value === undefined) target[key] ??= value;
+    else if (Array.isArray(value)) {
+      if (!Array.isArray(current)) target[key] = [];
+      mergeListDelta(target[key] as unknown[], value);
+    } else if (typeof value === "object") {
+      const merged = { ...asObject(current) };
+      mergeDelta(merged, asObject(value));
+      target[key] = merged;
+    } else if (typeof value === "string" && !REPLACED_DELTA_FIELDS.has(key)) {
+      target[key] = asText(current) + value;
+    } else if (value !== "" || current === undefined) target[key] = value;
+  }
+}
+
+class ChatCompletionStream implements StreamAccumulator {
+  private readonly message: JsonObject = { role: "assistant", content: null };
+  private finishReason: unknown;
+  private usage: unknown;
+
+  push(chunk: JsonObject, emit: (delta: AdapterDelta) => void): boolean {
+    this.usage = chunk["usage"] ?? this.usage;
+    const choice = asObject(asList(chunk["choices"])[0]);
+    this.finishReason = choice["finish_reason"] ?? this.finishReason;
+    const delta = asObject(choice["delta"]);
+    mergeDelta(this.message, delta);
+    const thinking = asText(delta["reasoning_content"]) || asText(delta["reasoning"]);
+    if (thinking) emit({ type: "thinking", text: thinking });
+    const text = readContentText(delta["content"]) || asText(delta["refusal"]);
+    if (text) emit({ type: "text", text });
+    return Boolean(thinking || text || asList(delta["tool_calls"]).length > 0);
+  }
+
+  isComplete(): boolean {
+    return Boolean(this.finishReason);
+  }
+
+  finish(): unknown {
+    const { tool_calls: toolCalls, ...message } = this.message;
+    const calls = asList(toolCalls).map((call) => {
+      const { index: _index, ...details } = asObject(call);
+      return details;
+    });
+    return {
+      choices: [
+        {
+          finish_reason: this.finishReason,
+          message: calls.length > 0 ? { ...message, tool_calls: calls } : message,
+        },
+      ],
+      usage: this.usage,
+    };
+  }
+}
+
 export class OpenAICompatAdapter implements ProviderAdapter {
   readonly provider: string;
   readonly profile: ProviderProfile;
@@ -82,7 +171,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
     this.options = options;
     this.baseUrl = trimTrailingSlashes(options.baseUrl ?? DEFAULT_BASE_URL);
     this.keyVariable = KEY_VARIABLES_BY_HOST[new URL(this.baseUrl).hostname];
-    this.systemRole = options.systemRole ?? "developer";
+    this.systemRole = options.systemRole ?? (this.keyVariable ? "developer" : "system");
     this.provider =
       options.provider ?? (this.keyVariable === "OPENROUTER_API_KEY" ? "openrouter" : "openai");
     this.profile = options.profile ?? {
@@ -99,6 +188,9 @@ export class OpenAICompatAdapter implements ProviderAdapter {
     const sendsEffort = params.effort !== "" && this.options.sendReasoningEffort !== false;
     const body = {
       model: params.modelId,
+      ...(this.options.sendPromptCacheKey === false
+        ? {}
+        : { prompt_cache_key: this.promptCacheKey(params) }),
       ...(sendsEffort
         ? { reasoning_effort: params.effort === "max" ? "xhigh" : params.effort }
         : {}),
@@ -122,13 +214,17 @@ export class OpenAICompatAdapter implements ProviderAdapter {
     return { ...params, serializedPayload: JSON.stringify(body) };
   }
 
-  async send(request: AdapterRequest, signal?: AbortSignal): Promise<AdapterResponse> {
+  async send(
+    request: AdapterRequest,
+    signal?: AbortSignal,
+    onDelta?: (delta: AdapterDelta) => void,
+  ): Promise<AdapterResponse> {
     const apiKey =
-      this.options.apiKey ?? (this.keyVariable ? readEnvKey([this.keyVariable]) : undefined);
+      this.options.apiKey ?? readEnvKey([this.keyVariable ?? COMPAT_KEY_VARIABLE]);
     if (!apiKey && this.keyVariable) {
       throw new MissingApiKeyError(this.provider, [this.keyVariable]);
     }
-    const raw = await postJson({
+    const { raw, ttftMs } = await postJson({
       provider: this.provider,
       url: `${this.baseUrl}/chat/completions`,
       headers: {
@@ -136,16 +232,23 @@ export class OpenAICompatAdapter implements ProviderAdapter {
         ...this.options.headers,
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
-      body: request.serializedPayload,
+      body: onDelta
+        ? appendJsonFields(request.serializedPayload, {
+            stream: true,
+            stream_options: { include_usage: true },
+          })
+        : request.serializedPayload,
       fetchImpl: this.options.fetchImpl ?? fetch,
       signal,
+      timeoutMs: this.options.timeoutMs,
+      stream: onDelta && { accumulator: new ChatCompletionStream(), onDelta },
     });
     const embeddedStatus = asObject(asObject(raw)["error"])["code"];
     if (typeof embeddedStatus === "number") {
       const detail = describeErrorPayload(raw) ?? "unknown error";
-      throw new ProviderHttpError(this.provider, embeddedStatus, detail);
+      throw new ProviderHttpError(this.provider, embeddedStatus, detail, { payload: raw });
     }
-    return this.parseResponse(raw, request.requestId, request.modelId);
+    return withTtft(this.parseResponse(raw, request.requestId, request.modelId), ttftMs);
   }
 
   parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse {
@@ -189,6 +292,16 @@ export class OpenAICompatAdapter implements ProviderAdapter {
         raw: payload["usage"],
       },
     };
+  }
+
+  private promptCacheKey({
+    laneId,
+    nodes,
+  }: Parameters<ProviderAdapter["formatRequest"]>[0]): string {
+    const { sessionId } = this.options;
+    const conversation = sessionId ? ["session", sessionId] : ["root", nodes[0]?.irView.text ?? ""];
+    const digest = createHash("sha256").update(JSON.stringify([laneId, ...conversation]));
+    return `mh_${digest.digest("hex").slice(0, 32)}`;
   }
 
   private buildMessages(node: ContextNode): unknown[] {

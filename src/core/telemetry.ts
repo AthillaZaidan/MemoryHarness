@@ -170,6 +170,13 @@ export function computeUsageCostUsd(
   return cost;
 }
 
+function readCacheWriteTtl(rawUsage: unknown): "5m" | "1h" {
+  const { cache_creation: created } = (rawUsage ?? {}) as {
+    cache_creation?: { ephemeral_1h_input_tokens?: unknown } | null;
+  };
+  return Number(created?.ephemeral_1h_input_tokens) > 0 ? "1h" : "5m";
+}
+
 export class TelemetryTracker {
   private readonly store: SessionStore;
   private readonly pricingTable: PricingTable;
@@ -204,7 +211,7 @@ export class TelemetryTracker {
       throw new Error(`Unknown pricing entry for model "${modelId}"`);
     }
     const ts = options?.timestampMs ?? this.clock.now();
-    return computeUsageCostUsd(entry, usage, ts, options?.cacheWriteTtl ?? "5m");
+    return computeUsageCostUsd(entry, usage, ts, options?.cacheWriteTtl ?? readCacheWriteTtl(usage.raw));
   }
 
   recordUsage(params: RecordUsageParams): UsageRecord {

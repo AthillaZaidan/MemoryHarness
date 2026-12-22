@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { GeminiAdapter } from "../src/api-lane/adapters/gemini.js";
 import { OpenAICompatAdapter } from "../src/api-lane/adapters/openai-compat.js";
-import { SAMPLE_TOOLS, makeNode, requestParams, stubFetch, withEnv } from "./support/nodes.js";
+import { isTransientError } from "../src/api-lane/agent-loop.js";
+import type { AdapterDelta } from "../src/core/types.js";
+import { SAMPLE_TOOLS, makeNode, requestParams, stubFetch, stubStream, withEnv } from "./support/nodes.js";
 
 const user = makeNode("n0", { role: "user", text: "go" });
 const call = { id: "c1", name: "read_file", args: { path: "a" } };
@@ -114,6 +116,81 @@ describe("GeminiAdapter", () => {
   });
 });
 
+describe("GeminiAdapter streaming", () => {
+  const request = new GeminiAdapter().formatRequest(requestParams([user], "gemini-4"));
+
+  test("joins plain text but keeps signed parts separate and verbatim", async () => {
+    const chunk = (parts: unknown[], extra: object = {}) => ({
+      candidates: [{ index: 0, content: { role: "model", parts }, ...extra }],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4 },
+    });
+    const signedCall = { functionCall: { name: "grep", args: { a: 1 } }, thoughtSignature: "s1" };
+    const signedEnd = { text: "", thoughtSignature: "s2" };
+    const { calls, fetchImpl } = stubStream([
+      chunk([{ text: "hm", thought: true }]),
+      chunk([{ text: "m", thought: true }]),
+      chunk([{ text: "he" }]),
+      chunk([{ text: "llo" }, signedCall]),
+      chunk([signedEnd], { finishReason: "STOP" }),
+    ]);
+    const deltas: AdapterDelta[] = [];
+    const response = await new GeminiAdapter({ apiKey: "k", fetchImpl }).send(
+      request,
+      undefined,
+      (delta) => deltas.push(delta),
+    );
+    expect(calls[0]!.url).toEndWith("/models/gemini-4:streamGenerateContent?alt=sse");
+    expect(response.rawProviderBlocks).toEqual([
+      { text: "hmm", thought: true },
+      { text: "hello" },
+      signedCall,
+      signedEnd,
+    ]);
+    expect(response).toMatchObject({
+      text: "hello",
+      stopReason: "tool_use",
+      usage: { inputUncached: 10, outputTokens: 4, ttftMs: expect.any(Number) },
+    });
+    expect(deltas.map(({ type, text }) => `${type}:${text}`)).toEqual([
+      "thinking:hm",
+      "thinking:m",
+      "text:he",
+      "text:llo",
+    ]);
+  });
+
+  test("rejects a stream without a finish reason", async () => {
+    const { fetchImpl } = stubStream([{ candidates: [{ content: { parts: [{ text: "x" }] } }] }]);
+    await expect(
+      new GeminiAdapter({ apiKey: "k", fetchImpl }).send(request, undefined, () => undefined),
+    ).rejects.toMatchObject({ code: "stream_incomplete" });
+  });
+
+  test("separates a per-minute quota from an exhausted daily quota", async () => {
+    const message = "You exceeded your current quota, please check your plan and billing details";
+    const fail = (quotaId: string) =>
+      new GeminiAdapter({
+        apiKey: "k",
+        ...stubFetch(429, [
+          {
+            error: {
+              code: 429,
+              status: "RESOURCE_EXHAUSTED",
+              message,
+              details: [{ violations: [{ quotaId }] }, { retryDelay: "27.5s" }],
+            },
+          },
+        ]),
+      })
+        .send(request)
+        .catch((caught: unknown) => caught);
+    const minute = await fail("GenerateRequestsPerMinutePerProject");
+    expect(minute).toMatchObject({ retryAfterMs: 27_500, billing: false });
+    expect(isTransientError(minute)).toBe(true);
+    expect(isTransientError(await fail("GenerateRequestsPerDayPerProject"))).toBe(false);
+  });
+});
+
 describe("OpenAICompatAdapter", () => {
   const format = (
     nodes: Parameters<typeof requestParams>[0],
@@ -223,5 +300,124 @@ describe("OpenAICompatAdapter", () => {
         message: expect.stringContaining("slow down"),
       });
     }
+  });
+
+  test("defaults to the system role and its own key on custom hosts", async () => {
+    const { calls, fetchImpl } = stubFetch(200, completion({ content: "ok" }));
+    const adapter = new OpenAICompatAdapter({ baseUrl: "http://localhost:11434/v1", fetchImpl });
+    const request = adapter.formatRequest(requestParams([user], "m"));
+    expect(JSON.parse(request.serializedPayload).messages[0].role).toBe("system");
+    await withEnv({ OPENAI_API_KEY: "oa", MH_OPENAI_COMPAT_API_KEY: "custom" }, async () => {
+      await adapter.send(request);
+    });
+    expect(new Headers(calls[0]!.init.headers).get("authorization")).toBe("Bearer custom");
+    await withEnv({ OPENAI_API_KEY: undefined, MH_OPENAI_COMPAT_API_KEY: "custom" }, async () => {
+      const official = new OpenAICompatAdapter({ fetchImpl });
+      await expect(official.send(request)).rejects.toThrow("OPENAI_API_KEY");
+    });
+  });
+
+  test("sends a prompt cache key that is stable per conversation", () => {
+    const key = (
+      nodes: Parameters<typeof requestParams>[0],
+      options?: ConstructorParameters<typeof OpenAICompatAdapter>[0],
+    ) => format(nodes, options).prompt_cache_key;
+    const later = [user, makeNode("n1", { role: "assistant", text: "hi" })];
+    const other = makeNode("n0", { role: "user", text: "something else" });
+    expect(key([user])).toMatch(/^mh_[0-9a-f]{32}$/);
+    expect(key(later)).toBe(key([user]));
+    expect(key([other])).not.toBe(key([user]));
+    expect(key([other], { sessionId: "s" })).toBe(key([user], { sessionId: "s" }));
+    expect(key([user], { sessionId: "s2" })).not.toBe(key([user], { sessionId: "s" }));
+    expect(key([user], { sendPromptCacheKey: false })).toBeUndefined();
+  });
+
+  const streamWith = async (events: unknown[]) => {
+    const { calls, fetchImpl } = stubStream(events);
+    const deltas: AdapterDelta[] = [];
+    const adapter = new OpenAICompatAdapter({ apiKey: "k", fetchImpl });
+    const request = adapter.formatRequest(requestParams([user], "m"));
+    const response = await adapter.send(request, undefined, (delta) => deltas.push(delta));
+    return { calls, deltas, response };
+  };
+  const choice = (delta: object, finish_reason: string | null = null) => ({
+    choices: [{ index: 0, delta, finish_reason }],
+  });
+
+  test("assembles streamed text, reasoning, and parallel tool calls", async () => {
+    const fragment = (index: number, args: string, extra: object = {}) => ({
+      index,
+      ...extra,
+      function: { arguments: args, ...("id" in extra ? { name: "grep" } : {}) },
+    });
+    const { calls, deltas, response } = await streamWith([
+      choice({ role: "assistant", content: null, reasoning_content: "hm" }),
+      choice({ reasoning_details: [{ type: "reasoning.text", index: 0, text: "a" }] }),
+      choice({ reasoning_details: [{ type: "reasoning.text", index: 0, text: "b", signature: "s" }] }),
+      choice({ content: "he" }),
+      choice({ content: "y" }),
+      choice({ tool_calls: [fragment(0, "", { id: "c1", type: "function" })] }),
+      choice({ tool_calls: [fragment(0, '{"p":'), fragment(1, "{}", { id: "c2", type: "function" })] }),
+      choice({ tool_calls: [{ ...fragment(0, "1}"), id: "" }] }),
+      choice({}, "tool_calls"),
+      {
+        choices: [],
+        usage: { prompt_tokens: 20, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 5 } },
+      },
+      "[DONE]",
+    ]);
+    expect(JSON.parse(String(calls[0]!.init.body))).toMatchObject({
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+    expect(response).toMatchObject({
+      text: "hey",
+      stopReason: "tool_use",
+      toolCalls: [
+        { id: "c1", name: "grep", args: { p: 1 } },
+        { id: "c2", name: "grep", args: {} },
+      ],
+      usage: { inputUncached: 15, cacheRead: 5, outputTokens: 3, ttftMs: expect.any(Number) },
+    });
+    expect(response.rawProviderBlocks).toEqual([
+      {
+        role: "assistant",
+        content: "hey",
+        reasoning_content: "hm",
+        reasoning_details: [{ type: "reasoning.text", index: 0, text: "ab", signature: "s" }],
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "grep", arguments: '{"p":1}' } },
+          { id: "c2", type: "function", function: { name: "grep", arguments: "{}" } },
+        ],
+      },
+    ]);
+    expect(deltas.map(({ text }) => text)).toEqual(["hm", "he", "y"]);
+  });
+
+  test("keeps calls apart when a server reuses or omits the index", async () => {
+    const whole = (id: string, index?: number) => ({
+      id,
+      index,
+      type: "function",
+      function: { name: "grep", arguments: "{}" },
+    });
+    for (const index of [0, undefined]) {
+      const { response } = await streamWith([
+        choice({ tool_calls: [whole("a", index)] }),
+        choice({ tool_calls: [whole("b", index)] }, "tool_calls"),
+      ]);
+      expect(response.toolCalls.map(({ id, args }) => [id, args])).toEqual([["a", {}], ["b", {}]]);
+    }
+  });
+
+  test("never retries an exhausted quota", async () => {
+    const adapter = new OpenAICompatAdapter({
+      apiKey: "k",
+      ...stubFetch(429, { error: { code: "insufficient_quota", message: "quota" } }),
+    });
+    const request = adapter.formatRequest(requestParams([user], "m"));
+    const error = await adapter.send(request).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ billing: true });
+    expect(isTransientError(error)).toBe(false);
   });
 });

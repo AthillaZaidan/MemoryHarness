@@ -1,4 +1,5 @@
 import type {
+  AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
@@ -7,6 +8,7 @@ import type {
 } from "../../core/types.js";
 import { PROVIDER_PROFILES } from "./cache-sim-engine.js";
 import {
+  appendJsonFields,
   asCount,
   asList,
   asObject,
@@ -18,8 +20,10 @@ import {
   postJson,
   readEnvKey,
   trimTrailingSlashes,
+  withTtft,
   type FetchLike,
   type JsonObject,
+  type StreamAccumulator,
 } from "./shared.js";
 
 const DEFAULT_BASE_URL = "https://api.anthropic.com";
@@ -28,6 +32,7 @@ const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
 const DEFAULT_MAX_TOKENS = 16_000;
 const API_KEY_VARIABLES = ["ANTHROPIC_API_KEY"] as const;
 const EMPTY_MESSAGE_TEXT = "(empty message)";
+const LONG_TTL_MS = 3_600_000;
 const UNCACHEABLE_BLOCK_TYPES: ReadonlySet<unknown> = new Set(["thinking", "redacted_thinking"]);
 
 const STOP_REASONS: Readonly<Record<string, AdapterResponse["stopReason"]>> = {
@@ -46,6 +51,8 @@ export interface AnthropicAdapterOptions {
   maxTokens?: number;
   prefixMismatchBehavior?: "error" | "ignore";
   profile?: ProviderProfile;
+  cacheRetention?: "5m" | "1h";
+  timeoutMs?: number;
 }
 
 interface AnthropicMessage {
@@ -69,8 +76,13 @@ function buildContent(node: ContextNode): unknown[] {
   return content.length > 0 ? content : [{ type: "text", text: EMPTY_MESSAGE_TEXT }];
 }
 
-function withCacheControl(block: unknown): JsonObject {
-  return { ...asObject(block), cache_control: { type: "ephemeral" } };
+interface CacheControl {
+  type: "ephemeral";
+  ttl?: "1h";
+}
+
+function withCacheControl(block: unknown, cacheControl: CacheControl): JsonObject {
+  return { ...asObject(block), cache_control: cacheControl };
 }
 
 function isCacheable(block: unknown): boolean {
@@ -78,19 +90,131 @@ function isCacheable(block: unknown): boolean {
   return !UNCACHEABLE_BLOCK_TYPES.has(type) && !(type === "text" && !asText(text));
 }
 
-function markLastCacheableBlock(message: AnthropicMessage): void {
+function markLastCacheableBlock(message: AnthropicMessage, cacheControl: CacheControl): void {
   const index = message.content.findLastIndex(isCacheable);
-  if (index !== -1) message.content[index] = withCacheControl(message.content[index]);
+  if (index !== -1) {
+    message.content[index] = withCacheControl(message.content[index], cacheControl);
+  }
+}
+
+function parseToolInput(partialJson: string): unknown {
+  try {
+    return asObject(JSON.parse(partialJson));
+  } catch {
+    return { invalidArguments: partialJson };
+  }
+}
+
+function withoutNulls(value: unknown): JsonObject {
+  return Object.fromEntries(Object.entries(asObject(value)).filter(([, item]) => item != null));
+}
+
+class AnthropicStream implements StreamAccumulator {
+  private message: JsonObject = {};
+  private readonly content: JsonObject[] = [];
+  private readonly partialInputs = new Map<number, string>();
+  private stopped = false;
+
+  push(event: JsonObject, emit: (delta: AdapterDelta) => void): boolean {
+    const index = Number(event["index"]);
+    switch (event["type"]) {
+      case "message_start":
+        this.message = { ...asObject(event["message"]) };
+        return false;
+      case "content_block_start":
+        this.content[index] = { ...asObject(event["content_block"]) };
+        this.emitStart(this.content[index], emit);
+        return true;
+      case "content_block_delta":
+        this.applyDelta(index, asObject(event["delta"]), emit);
+        return true;
+      case "content_block_stop":
+        this.finishInput(index);
+        return false;
+      case "message_delta":
+        Object.assign(this.message, asObject(event["delta"]));
+        this.message["usage"] = {
+          ...asObject(this.message["usage"]),
+          ...withoutNulls(event["usage"]),
+        };
+        return false;
+      case "message_stop":
+        this.stopped = true;
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  isComplete(): boolean {
+    return this.stopped;
+  }
+
+  finish(): unknown {
+    for (const index of this.partialInputs.keys()) this.finishInput(index);
+    return { ...this.message, content: this.content.filter(Boolean) };
+  }
+
+  private emitStart(block: JsonObject, emit: (delta: AdapterDelta) => void): void {
+    const type = block["type"];
+    if (type === "text" && block["text"]) emit({ type, text: asText(block["text"]) });
+    if (type === "thinking") emit({ type, text: asText(block["thinking"]) });
+  }
+
+  private applyDelta(
+    index: number,
+    delta: JsonObject,
+    emit: (delta: AdapterDelta) => void,
+  ): void {
+    const block = (this.content[index] ??= {});
+    const append = (field: string): string => {
+      const text = asText(delta[field]);
+      block[field] = asText(block[field]) + text;
+      return text;
+    };
+    switch (delta["type"]) {
+      case "text_delta":
+        emit({ type: "text", text: append("text") });
+        break;
+      case "thinking_delta":
+        emit({ type: "thinking", text: append("thinking") });
+        break;
+      case "signature_delta":
+        append("signature");
+        break;
+      case "citations_delta":
+        block["citations"] = [...asList(block["citations"]), delta["citation"]];
+        break;
+      case "input_json_delta":
+        this.partialInputs.set(
+          index,
+          (this.partialInputs.get(index) ?? "") + asText(delta["partial_json"]),
+        );
+        break;
+    }
+  }
+
+  private finishInput(index: number): void {
+    const partial = this.partialInputs.get(index);
+    this.partialInputs.delete(index);
+    if (partial) this.content[index]!["input"] = parseToolInput(partial);
+  }
 }
 
 export class AnthropicAdapter implements ProviderAdapter {
   readonly provider = "anthropic";
   readonly profile: ProviderProfile;
   private readonly options: AnthropicAdapterOptions;
+  private readonly cacheControl: CacheControl;
 
   constructor(options: AnthropicAdapterOptions = {}) {
     this.options = options;
-    this.profile = options.profile ?? { ...PROVIDER_PROFILES["claude-sonnet-5-6"]! };
+    const isLongLived = options.cacheRetention === "1h";
+    this.cacheControl = isLongLived ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+    this.profile = options.profile ?? {
+      ...PROVIDER_PROFILES["claude-sonnet-5-6"]!,
+      ...(isLongLived ? { defaultTtlMs: LONG_TTL_MS } : {}),
+    };
   }
 
   estimateTokens(text: string): number {
@@ -116,10 +240,12 @@ export class AnthropicAdapter implements ProviderAdapter {
     );
 
     const staticBlocks = system.length > 0 ? system : tools;
-    if (staticBlocks.length > 0) staticBlocks.push(withCacheControl(staticBlocks.pop()));
+    if (staticBlocks.length > 0) {
+      staticBlocks.push(withCacheControl(staticBlocks.pop(), this.cacheControl));
+    }
     const forkIndex = forkNodeId ? nodes.findIndex((node) => node.nodeId === forkNodeId) : -1;
     for (const index of new Set([forkIndex, nodes.length - 2, nodes.length - 1])) {
-      if (index >= 0) markLastCacheableBlock(messages[index]!);
+      if (index >= 0) markLastCacheableBlock(messages[index]!, this.cacheControl);
     }
 
     const body = {
@@ -151,18 +277,26 @@ export class AnthropicAdapter implements ProviderAdapter {
     };
   }
 
-  async send(request: AdapterRequest, signal?: AbortSignal): Promise<AdapterResponse> {
+  async send(
+    request: AdapterRequest,
+    signal?: AbortSignal,
+    onDelta?: (delta: AdapterDelta) => void,
+  ): Promise<AdapterResponse> {
     const apiKey = this.options.apiKey ?? readEnvKey(API_KEY_VARIABLES);
     if (!apiKey) throw new MissingApiKeyError(this.provider, API_KEY_VARIABLES);
-    const raw = await postJson({
+    const { raw, ttftMs } = await postJson({
       provider: this.provider,
       url: `${trimTrailingSlashes(this.options.baseUrl ?? DEFAULT_BASE_URL)}/v1/messages`,
       headers: { ...request.headers, "x-api-key": apiKey },
-      body: request.serializedPayload,
+      body: onDelta
+        ? appendJsonFields(request.serializedPayload, { stream: true })
+        : request.serializedPayload,
       fetchImpl: this.options.fetchImpl ?? fetch,
       signal,
+      timeoutMs: this.options.timeoutMs,
+      stream: onDelta && { accumulator: new AnthropicStream(), onDelta },
     });
-    return this.parseResponse(raw, request.requestId, request.modelId);
+    return withTtft(this.parseResponse(raw, request.requestId, request.modelId), ttftMs);
   }
 
   parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse {

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { AnthropicAdapter } from "../src/api-lane/adapters/anthropic.js";
 import { isTransientError } from "../src/api-lane/agent-loop.js";
-import type { ContextNode } from "../src/core/types.js";
-import { SAMPLE_TOOLS, makeNode, requestParams, stubFetch, withEnv } from "./support/nodes.js";
+import { decodeSse, parseRetryAfter } from "../src/api-lane/adapters/shared.js";
+import type { AdapterDelta, ContextNode } from "../src/core/types.js";
+import { SAMPLE_TOOLS, makeNode, requestParams, stubFetch, stubStream, withEnv } from "./support/nodes.js";
 
 const MODEL = "claude-sonnet-5-6";
 const thinking = { type: "thinking", thinking: "", signature: "sig+/=" };
@@ -209,5 +210,187 @@ describe("AnthropicAdapter responses", () => {
       defaultTtlMs: 300_000,
     });
     expect(SAMPLE_TOOLS[1]).not.toHaveProperty("cache_control");
+  });
+});
+
+const streamed = [
+  {
+    type: "message_start",
+    message: {
+      type: "message",
+      role: "assistant",
+      content: [],
+      stop_reason: null,
+      usage: {
+        input_tokens: 5,
+        cache_creation_input_tokens: 70,
+        cache_read_input_tokens: 900,
+        output_tokens: 1,
+      },
+    },
+  },
+  { type: "content_block_start", index: 0, content_block: { ...thinking, signature: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "" } },
+  { type: "ping" },
+  { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig+/=" } },
+  { type: "content_block_stop", index: 0 },
+  { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "look" } },
+  { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "ing" } },
+  { type: "content_block_stop", index: 1 },
+  {
+    type: "content_block_start",
+    index: 2,
+    content_block: { type: "tool_use", id: "c1", name: "read_file", input: {} },
+  },
+  { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: "" } },
+  {
+    type: "content_block_delta",
+    index: 2,
+    delta: { type: "input_json_delta", partial_json: '{"path":' },
+  },
+  { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '"a"}' } },
+  { type: "content_block_stop", index: 2 },
+  { type: "future_event" },
+  {
+    type: "message_delta",
+    delta: { stop_reason: "tool_use" },
+    usage: { output_tokens: 33, cache_read_input_tokens: null },
+  },
+  { type: "message_stop" },
+];
+
+describe("AnthropicAdapter streaming", () => {
+  const stream = async (events: unknown[], deltas: AdapterDelta[] = []) => {
+    const { calls, fetchImpl } = stubStream(events);
+    const { request } = format(turns(1));
+    const response = await new AnthropicAdapter({ apiKey: "k", fetchImpl }).send(
+      request,
+      undefined,
+      (delta) => deltas.push(delta),
+    );
+    return { response, deltas, calls, request };
+  };
+
+  test("rebuilds the same response a JSON reply would give", async () => {
+    const { response, deltas, calls, request } = await stream(streamed);
+    const expected = new AnthropicAdapter().parseResponse(reply, "req_1", MODEL);
+    expect(JSON.stringify(response.rawProviderBlocks)).toBe(JSON.stringify(reply.content));
+    expect(response).toMatchObject({ ...expected, usage: { ...expected.usage, raw: {} } });
+    expect(response.usage.ttftMs).toBeGreaterThan(0);
+    expect(deltas.filter(({ text }) => text)).toEqual([
+      { type: "text", text: "look" },
+      { type: "text", text: "ing" },
+    ]);
+    expect(deltas[0]).toEqual({ type: "thinking", text: "" });
+    const body = String(calls[0]!.init.body);
+    expect(JSON.parse(body).stream).toBe(true);
+    expect(body).toStartWith(request.serializedPayload.slice(0, -1));
+  });
+
+  test("falls back to JSON when the server ignores the stream flag", async () => {
+    const { fetchImpl } = stubFetch(200, reply);
+    const { request } = format(turns(1));
+    const adapter = new AnthropicAdapter({ apiKey: "k", fetchImpl });
+    const response = await adapter.send(request, undefined, () => undefined);
+    expect(response.text).toBe("looking");
+    expect(response.usage.ttftMs).toBeUndefined();
+  });
+
+  test("raises mid-stream errors and truncated streams as retryable", async () => {
+    const overloaded = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+    const failures = [
+      { events: [...streamed.slice(0, 8), overloaded], shape: { status: 529 } },
+      { events: streamed.slice(0, 8), shape: { code: "stream_incomplete" } },
+    ];
+    for (const { events, shape } of failures) {
+      const deltas: AdapterDelta[] = [];
+      const error = await stream(events, deltas).catch((caught: unknown) => caught);
+      expect(error).toMatchObject(shape);
+      expect(isTransientError(error)).toBe(true);
+      expect(deltas.at(-1)).toEqual({ type: "text", text: "look" });
+    }
+  });
+
+  test("keeps a truncated tool input replayable", async () => {
+    const cut = [
+      ...streamed.slice(0, 13),
+      { type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { output_tokens: 9 } },
+      { type: "message_stop" },
+    ];
+    const { response } = await stream(cut);
+    expect(response.stopReason).toBe("max_tokens");
+    expect(response.toolCalls[0]!.args).toEqual({ invalidArguments: '{"path":' });
+  });
+
+  test("times out a silent connection but reports a user abort as an abort", async () => {
+    const hang = (_url: string, init: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        init.signal!.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    const { request } = format(turns(1));
+    const slow = new AnthropicAdapter({ apiKey: "k", fetchImpl: hang, timeoutMs: 10 });
+    const timeout = await slow.send(request).catch((caught: unknown) => caught);
+    expect(timeout).toMatchObject({ code: "ETIMEDOUT" });
+    expect(isTransientError(timeout)).toBe(true);
+    const abort = new AbortController();
+    const patient = new AnthropicAdapter({ apiKey: "k", fetchImpl: hang, timeoutMs: 60_000 });
+    const pending = patient.send(request, abort.signal);
+    abort.abort();
+    await expect(pending).rejects.toThrow("aborted");
+  });
+});
+
+describe("cache retention", () => {
+  test("is five minutes by default and one hour only when asked", () => {
+    const short = format(turns(3), undefined, new AnthropicAdapter({ cacheRetention: "5m" }));
+    expect(short.request.serializedPayload).toBe(format(turns(3)).request.serializedPayload);
+    const adapter = new AnthropicAdapter({ cacheRetention: "1h" });
+    const { request, body } = format(turns(3), undefined, adapter);
+    expect(body.system.at(-1).cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(request.serializedPayload.split('"ttl":"1h"')).toHaveLength(
+      markers(request.serializedPayload) + 1,
+    );
+    expect(adapter.profile.defaultTtlMs).toBe(3_600_000);
+  });
+});
+
+describe("shared HTTP helpers", () => {
+  test("decodes multi-line data, bare newlines, and split characters", async () => {
+    const bytes = new TextEncoder().encode("event: x\ndata: é1\ndata:2\n\nid: 3\n\ndata: last");
+    async function* oneByteAtATime() {
+      for (const byte of bytes) yield Uint8Array.of(byte);
+    }
+    expect(await Array.fromAsync(decodeSse(oneByteAtATime()))).toEqual(["é1\n2", "last"]);
+  });
+
+  test("reads every retry-after form", () => {
+    const parse = (headers: Record<string, string>) => parseRetryAfter(new Headers(headers), 0);
+    expect(parse({ "retry-after": "7", "retry-after-ms": "1500" })).toBe(1_500);
+    expect(parse({ "retry-after": "7" })).toBe(7_000);
+    expect(parse({ "retry-after": "Thu, 01 Jan 1970 00:00:09 GMT" })).toBe(9_000);
+    expect(parse({ "retry-after": "soon" })).toBeUndefined();
+    expect(parse({})).toBeUndefined();
+  });
+
+  test("treats a spend cap as billing, not as a rate limit", async () => {
+    const { request } = format(turns(1));
+    const send = (status: number, error: object) =>
+      new AnthropicAdapter({ apiKey: "k", ...stubFetch(status, { error }) })
+        .send(request)
+        .catch((caught: unknown) => caught);
+    const capped = await send(429, {
+      type: "rate_limit_error",
+      message: "limit",
+      details: { error_code: "enforced_spend_limit_reached" },
+    });
+    expect(capped).toMatchObject({ status: 429, billing: true });
+    expect(isTransientError(capped)).toBe(false);
+    expect(await send(402, { type: "billing_error", message: "pay" })).toMatchObject({
+      billing: true,
+    });
+    const limited = await send(429, { type: "rate_limit_error", message: "slow down" });
+    expect(limited).toMatchObject({ billing: false });
+    expect(isTransientError(limited)).toBe(true);
   });
 });

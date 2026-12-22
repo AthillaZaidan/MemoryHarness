@@ -66,6 +66,8 @@ describe("TelemetryTracker", () => {
     expect(
       tracker.computeCostUsd("claude-sonnet-5-6", usage, { cacheWriteTtl: "1h" }),
     ).toBeCloseTo(1.17, 10);
+    const raw = { cache_creation: { ephemeral_1h_input_tokens: 200_000 } };
+    expect(tracker.computeCostUsd("claude-sonnet-5-6", { ...usage, raw })).toBeCloseTo(1.17, 10);
   });
 
   test("respects cacheWriteEffectiveDate for gemini-4 via injectable clock", () => {

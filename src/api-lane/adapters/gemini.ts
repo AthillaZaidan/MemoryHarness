@@ -1,4 +1,5 @@
 import type {
+  AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
@@ -19,7 +20,10 @@ import {
   postJson,
   readEnvKey,
   trimTrailingSlashes,
+  withTtft,
   type FetchLike,
+  type JsonObject,
+  type StreamAccumulator,
 } from "./shared.js";
 
 const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -53,6 +57,7 @@ export interface GeminiAdapterOptions {
   fetchImpl?: FetchLike;
   maxOutputTokens?: number;
   profile?: ProviderProfile;
+  timeoutMs?: number;
 }
 
 interface ToolContext {
@@ -84,6 +89,54 @@ function buildParts(node: ContextNode, { names, wireIds }: ToolContext): unknown
     parts.push({ functionCall: { id: call.id, name: call.name, args: call.args } });
   }
   return parts;
+}
+
+const MERGEABLE_PART_KEYS: ReadonlySet<string> = new Set(["text", "thought"]);
+
+function isPlainText(part: JsonObject | undefined): part is JsonObject {
+  return (
+    part !== undefined &&
+    typeof part["text"] === "string" &&
+    Object.keys(part).every((key) => MERGEABLE_PART_KEYS.has(key))
+  );
+}
+
+class GeminiStream implements StreamAccumulator {
+  private response: JsonObject = {};
+  private candidate: JsonObject = {};
+  private readonly parts: JsonObject[] = [];
+
+  push(chunk: JsonObject, emit: (delta: AdapterDelta) => void): boolean {
+    Object.assign(this.response, chunk);
+    const candidate = asObject(asList(chunk["candidates"])[0]);
+    Object.assign(this.candidate, candidate);
+    const parts = asList(asObject(candidate["content"])["parts"]).map(asObject);
+    for (const part of parts) {
+      this.append(part);
+      const text = asText(part["text"]);
+      if (text) emit({ type: part["thought"] === true ? "thinking" : "text", text });
+    }
+    return parts.length > 0;
+  }
+
+  isComplete(): boolean {
+    const { blockReason } = asObject(this.response["promptFeedback"]);
+    return Boolean(this.candidate["finishReason"] || blockReason);
+  }
+
+  finish(): unknown {
+    const content = { role: "model", parts: this.parts };
+    return { ...this.response, candidates: [{ ...this.candidate, content }] };
+  }
+
+  private append(part: JsonObject): void {
+    const last = this.parts.at(-1);
+    if (isPlainText(last) && isPlainText(part) && last["thought"] === part["thought"]) {
+      last["text"] = asText(last["text"]) + asText(part["text"]);
+    } else {
+      this.parts.push({ ...part });
+    }
+  }
 }
 
 export class GeminiAdapter implements ProviderAdapter {
@@ -133,20 +186,27 @@ export class GeminiAdapter implements ProviderAdapter {
     return { ...params, serializedPayload: JSON.stringify(body) };
   }
 
-  async send(request: AdapterRequest, signal?: AbortSignal): Promise<AdapterResponse> {
+  async send(
+    request: AdapterRequest,
+    signal?: AbortSignal,
+    onDelta?: (delta: AdapterDelta) => void,
+  ): Promise<AdapterResponse> {
     const apiKey = this.options.apiKey ?? readEnvKey(API_KEY_VARIABLES);
     if (!apiKey) throw new MissingApiKeyError(this.provider, API_KEY_VARIABLES);
     const baseUrl = trimTrailingSlashes(this.options.baseUrl ?? DEFAULT_BASE_URL);
     const model = encodeURIComponent(request.modelId.replace(/^models\//, ""));
-    const raw = await postJson({
+    const method = onDelta ? "streamGenerateContent?alt=sse" : "generateContent";
+    const { raw, ttftMs } = await postJson({
       provider: this.provider,
-      url: `${baseUrl}/v1beta/models/${model}:generateContent`,
+      url: `${baseUrl}/v1beta/models/${model}:${method}`,
       headers: { ...request.headers, "x-goog-api-key": apiKey },
       body: request.serializedPayload,
       fetchImpl: this.options.fetchImpl ?? fetch,
       signal,
+      timeoutMs: this.options.timeoutMs,
+      stream: onDelta && { accumulator: new GeminiStream(), onDelta },
     });
-    return this.parseResponse(raw, request.requestId, request.modelId);
+    return withTtft(this.parseResponse(raw, request.requestId, request.modelId), ttftMs);
   }
 
   parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse {
