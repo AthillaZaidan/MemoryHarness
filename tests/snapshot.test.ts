@@ -1,0 +1,238 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { FileArtifactStore } from "../src/core/artifact-store.js";
+import { WorkspaceSnapshotService } from "../src/core/snapshot.js";
+import {
+  SCHEMA_VERSION,
+  type SessionRecord,
+  type SessionRecordInput,
+  type SessionStore,
+} from "../src/core/types.js";
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createMockStore(sessionDir: string, projectRoot: string): SessionStore {
+  const records: SessionRecord[] = [];
+  return {
+    sessionId: "sess_snap",
+    sessionDir,
+    projectRoot,
+    append<T extends SessionRecordInput>(
+      record: T,
+    ): Extract<SessionRecord, { kind: T["kind"] }> {
+      const full = {
+        ...record,
+        schemaVersion: SCHEMA_VERSION,
+        seq: records.length + 1,
+        ts: "2026-12-22T00:00:00.000Z",
+      } as unknown as Extract<SessionRecord, { kind: T["kind"] }>;
+      records.push(full);
+      return full;
+    },
+    getRecords: () => records,
+    getLastSeq: () => records.length,
+    getRecordsSince: (seq: number) => records.filter((r) => r.seq > seq),
+    close: async () => {},
+  };
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function initGitRepo(dir: string): void {
+  git(dir, ["init", "-b", "main"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
+  git(dir, ["config", "user.name", "Test User"]);
+}
+
+function listFilesRecursive(dir: string): string[] {
+  if (!existsSync(dir)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) {
+      out.push(...listFilesRecursive(full));
+    } else {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("WorkspaceSnapshotService (git)", () => {
+  test("detects double-modified already-dirty file, add, delete, and leaves user .git untouched", async () => {
+    const repoDir = createTempDir("mh-git-repo-");
+    const sessionDir = createTempDir("mh-git-sess-");
+    initGitRepo(repoDir);
+
+    writeFileSync(join(repoDir, "tracked.txt"), "v0\n", "utf8");
+    writeFileSync(join(repoDir, "remove-me.txt"), "bye\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "initial"]);
+
+    // Make tracked.txt already dirty BEFORE branch opens.
+    writeFileSync(join(repoDir, "tracked.txt"), "dirty-v1\n", "utf8");
+
+    const indexPath = join(repoDir, ".git", "index");
+    const objectsDir = join(repoDir, ".git", "objects");
+    const indexBytesBefore = readFileSync(indexPath);
+    const objectsBefore = listFilesRecursive(objectsDir);
+
+    const store = createMockStore(sessionDir, repoDir);
+    const artifacts = new FileArtifactStore(store);
+    const snapshots = new WorkspaceSnapshotService({ store, artifactStore: artifacts });
+
+    const entry = await snapshots.capture("branch-entry");
+    expect(entry.isGitRepo).toBe(true);
+    expect(entry.treeSha).toMatch(/^[0-9a-f]{40}$/);
+
+    // Double-modify already-dirty file, add new file, delete tracked file.
+    writeFileSync(join(repoDir, "tracked.txt"), "dirty-v2\n", "utf8");
+    writeFileSync(join(repoDir, "added.txt"), "new file\n", "utf8");
+    unlinkSync(join(repoDir, "remove-me.txt"));
+
+    expect(await snapshots.listChangedFiles(entry.snapshotId)).toEqual([
+      "added.txt",
+      "remove-me.txt",
+      "tracked.txt",
+    ]);
+
+    const exit = await snapshots.capture("branch-exit");
+    const diff = await snapshots.diff(entry.snapshotId, exit.snapshotId);
+    expect(diff.isGitRepo).toBe(true);
+    expect(diff.unknownChanges).toBe(false);
+    expect(diff.changedFiles).toEqual(["added.txt", "remove-me.txt", "tracked.txt"]);
+    expect(diff.unifiedDiff).toContain("dirty-v1");
+    expect(diff.unifiedDiff).toContain("dirty-v2");
+    expect(diff.unifiedDiff).toContain("new file");
+    expect(diff.diffArtifactRef).toBe("out_1");
+    expect(diff.caveats.some((c) => c.includes("NOT reverted"))).toBe(true);
+
+    // Verify user's .git/index and .git/objects are completely untouched.
+    expect(readFileSync(indexPath).equals(indexBytesBefore)).toBe(true);
+    expect(listFilesRecursive(objectsDir)).toEqual(objectsBefore);
+    expect(store.getRecords().filter((r) => r.kind === "snapshot_record").length).toBe(2);
+  });
+
+  test("works inside linked git worktrees where .git is a file", async () => {
+    const mainRepo = createTempDir("mh-wt-main-");
+    const wtDir = join(createTempDir("mh-wt-parent-"), "linked");
+    const sessionDir = createTempDir("mh-wt-sess-");
+
+    initGitRepo(mainRepo);
+    writeFileSync(join(mainRepo, "a.txt"), "base\n", "utf8");
+    git(mainRepo, ["add", "."]);
+    git(mainRepo, ["commit", "-m", "base"]);
+    git(mainRepo, ["worktree", "add", "-b", "wt-branch", wtDir]);
+
+    expect(statSync(join(wtDir, ".git")).isFile()).toBe(true);
+
+    const store = createMockStore(sessionDir, wtDir);
+    const snapshots = new WorkspaceSnapshotService({ store });
+    const s1 = await snapshots.capture("wt-entry");
+    writeFileSync(join(wtDir, "a.txt"), "modified-in-wt\n", "utf8");
+    const s2 = await snapshots.capture("wt-exit");
+
+    const diff = await snapshots.diff(s1.snapshotId, s2.snapshotId);
+    expect(diff.changedFiles).toEqual(["a.txt"]);
+    expect(diff.unifiedDiff).toContain("modified-in-wt");
+  });
+
+  test("handles brand-new empty git repo with no index yet", async () => {
+    const repoDir = createTempDir("mh-empty-git-");
+    const sessionDir = createTempDir("mh-empty-sess-");
+    initGitRepo(repoDir);
+    expect(existsSync(join(repoDir, ".git", "index"))).toBe(false);
+
+    const store = createMockStore(sessionDir, repoDir);
+    const snapshots = new WorkspaceSnapshotService({ store });
+
+    const s1 = await snapshots.capture("empty-entry");
+    writeFileSync(join(repoDir, "first.txt"), "hello\n", "utf8");
+    const s2 = await snapshots.capture("after-first");
+
+    const diff = await snapshots.diff(s1.snapshotId, s2.snapshotId);
+    expect(diff.changedFiles).toEqual(["first.txt"]);
+    expect(diff.unifiedDiff).toContain("hello");
+    expect(existsSync(join(repoDir, ".git", "index"))).toBe(false);
+  });
+});
+
+describe("WorkspaceSnapshotService (non-git)", () => {
+  test("tracks multi-branch baselines, absent new files, and discloses non-git caveat", async () => {
+    const workDir = createTempDir("mh-nongit-work-");
+    const sessionDir = createTempDir("mh-nongit-sess-");
+    writeFileSync(join(workDir, "existing.txt"), "original\n", "utf8");
+
+    const store = createMockStore(sessionDir, workDir);
+    const snapshots = new WorkspaceSnapshotService({ store });
+    expect(snapshots.getIsGitRepo()).toBe(false);
+
+    // Branch 1 edits existing file and creates a brand-new file.
+    const s1 = await snapshots.capture("b1-entry");
+    const bExisting = snapshots.recordNonGitBeforeEdit(s1.snapshotId, "existing.txt");
+    expect(bExisting.status).toBe("present");
+    expect(bExisting.backupRelPath).toBeDefined();
+    writeFileSync(join(workDir, "existing.txt"), "edited-1\n", "utf8");
+    // Second edit in same window must preserve original baseline backup.
+    snapshots.recordNonGitBeforeEdit(s1.snapshotId, "existing.txt");
+    writeFileSync(join(workDir, "existing.txt"), "edited-2\n", "utf8");
+    snapshots.recordNonGitAfterEdit(s1.snapshotId, "existing.txt");
+
+    const bNew = snapshots.recordNonGitBeforeEdit(s1.snapshotId, "created.txt");
+    expect(bNew.status).toBe("absent");
+    writeFileSync(join(workDir, "created.txt"), "brand new\n", "utf8");
+    const bNewAfter = snapshots.recordNonGitAfterEdit(s1.snapshotId, "created.txt");
+    expect(bNewAfter?.postSha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // Original backup still holds "original\n".
+    expect(readFileSync(resolve(sessionDir, bExisting.backupRelPath!), "utf8")).toBe("original\n");
+
+    const s2 = await snapshots.capture("b1-exit");
+    const diff1 = await snapshots.diff(s1.snapshotId, s2.snapshotId);
+    expect(diff1.isGitRepo).toBe(false);
+    expect(diff1.changedFiles).toEqual(["existing.txt", "created.txt"]);
+    expect(diff1.caveats.some((c) => c.includes("non-git workspace: shell side effects not snapshotted"))).toBe(true);
+
+    // Branch 2 gets its own isolated baseline where existing.txt starts as "edited-2\n".
+    const s3 = await snapshots.capture("b2-entry");
+    const b2Existing = snapshots.recordNonGitBeforeEdit(s3.snapshotId, "existing.txt");
+    expect(b2Existing.backupRelPath).not.toBe(bExisting.backupRelPath);
+    expect(readFileSync(resolve(sessionDir, b2Existing.backupRelPath!), "utf8")).toBe("edited-2\n");
+
+    // Marking CLI turn unknown changes causes listChangedFiles to return "unknown".
+    snapshots.markUnknownChanges(s3.snapshotId);
+    expect(await snapshots.listChangedFiles(s3.snapshotId)).toBe("unknown");
+  });
+});
