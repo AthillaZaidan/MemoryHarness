@@ -57,12 +57,11 @@ export function renderNodesAsBranchText(
   }
   const body = [`rendererVersion=${rendererVersion} nodes=${nodes.length}`];
   for (const node of nodes) body.push(...renderNode(node));
-  return body
-    .join("\n")
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line, index) => `L${index + 1}: ${line}\n`)
-    .join("");
+  return (
+    body
+      .join("\n")
+      .replace(/\r\n?/g, "\n") + "\n"
+  );
 }
 
 function listCommands(nodes: readonly ContextNode[]): string[] {

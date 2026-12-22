@@ -5,6 +5,12 @@ import {
   summarizeEpochDeterministic,
   truncateText,
 } from "../src/core/summarizer.js";
+import { executeUnfold } from "../src/core/unfold.js";
+import { FileSessionStore } from "../src/core/session-store.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { FakeArtifactStore } from "./support/fakes.js";
 import type { CanonicalMessageView, ContextNode } from "../src/core/types.js";
 
 const node = (
@@ -56,14 +62,37 @@ const nodes: ContextNode[] = [
 ];
 
 describe("renderNodesAsBranchText", () => {
-  test("is deterministic with physical line numbers", () => {
+  test("is deterministic without duplicate line prefixes under unfold", async () => {
     const text = renderNodesAsBranchText(nodes);
     expect(renderNodesAsBranchText(structuredClone(nodes))).toBe(text);
     const lines = text.split("\n");
     expect(lines.pop()).toBe("");
-    lines.forEach((line, index) => expect(line.startsWith(`L${index + 1}: `)).toBe(true));
-    expect(text).toContain("L3: fix the bug\nL4: please\n");
+    expect(lines[0]).toBe("rendererVersion=1 nodes=3");
+    expect(text).toContain("fix the bug\nplease\n");
+    expect(text).not.toContain("L1: ");
     expect(text).not.toContain("\r");
+
+    const baseDir = mkdtempSync(path.join(tmpdir(), "mh-sum-"));
+    const store = FileSessionStore.open({
+      projectRoot: "/work/p",
+      sessionId: "s",
+      baseDir,
+      isGitRepo: false,
+    });
+    try {
+      const artifacts = new FakeArtifactStore(store);
+      const entry = await artifacts.writeArtifact({
+        kind: "branch",
+        view: "text",
+        content: text,
+      });
+      const unfolded = await executeUnfold(artifacts, { ref: entry.ref, startLine: 1, endLine: 3 });
+      expect(unfolded.content).toContain("L1: rendererVersion=1 nodes=3");
+      expect(unfolded.content).not.toContain("L1: L1:");
+    } finally {
+      await store.close();
+      rmSync(baseDir, { recursive: true, force: true });
+    }
   });
 
   test("renders spilled outputs as refs and excludes thinking and signatures", () => {
