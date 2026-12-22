@@ -12,6 +12,7 @@ import { ApiLane } from "../api-lane/agent-loop.js";
 import {
   createWiredApiLane,
   getSessionServices,
+  type LaneExtensions,
   type SessionServices,
 } from "../api-lane/factory.js";
 import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
@@ -49,6 +50,8 @@ import {
   type ToolCall,
 } from "../core/types.js";
 import { executeUnfold } from "../core/unfold.js";
+import { HarnessRuntime } from "../runtime/harness-runtime.js";
+import { describeNotice } from "../runtime/notices.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import { createCompleter } from "./complete.js";
 import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
@@ -72,7 +75,7 @@ import { renderFooter } from "./ui/footer.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { InlineScreen, type Screen } from "./ui/screen.js";
 import { buildSessionTree, renderTree } from "./ui/tree.js";
-import { sanitizeText, stripAnsi } from "./ui/width.js";
+import { sanitizeLine, sanitizeText, stripAnsi } from "./ui/width.js";
 
 export const LANE_KINDS = [
   "sim",
@@ -120,7 +123,7 @@ export interface LaneSettings {
   contextBudgetTokens?: number;
 }
 
-export interface CreateLaneRequest extends LaneTarget, LaneSettings {
+export interface CreateLaneRequest extends LaneTarget, LaneSettings, LaneExtensions {
   laneId: string;
   store: SessionStore;
   permissions: PermissionPolicy;
@@ -292,6 +295,7 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
+  const { systemPrompt, extensions, isToolEnabled, onBeforeEdit, startBackground } = request;
   if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
@@ -315,6 +319,11 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     effort,
     instructions,
     getSteering,
+    systemPrompt,
+    extensions,
+    isToolEnabled,
+    onBeforeEdit,
+    startBackground,
     contextBudgetTokens:
       contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
     store,
@@ -539,6 +548,7 @@ export class ReplSession {
   private readonly screen: Screen;
   private readonly options: ReplSessionOptions;
   private readonly services: SessionServices;
+  private readonly runtime: HarnessRuntime;
   private readonly clock: Clock;
   private readonly settings: LaneSettings & { permissionMode: PermissionMode };
   private readonly permissions: RulePermissionPolicy;
@@ -565,6 +575,7 @@ export class ReplSession {
     const { effort, contextBudgetTokens } = options;
     this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens };
     this.services = getSessionServices(store, { clock: this.clock, pricingTable });
+    this.runtime = new HarnessRuntime({ store });
     this.grants = new ProjectGrants(options);
     this.permissions = new RulePermissionPolicy({
       mode: permissionMode,
@@ -681,6 +692,26 @@ export class ReplSession {
     }
   }
 
+  get hasNotices(): boolean {
+    return !this.runtime.notices.isEmpty;
+  }
+
+  onNotice(listener: () => void): () => void {
+    return this.runtime.notices.onPost(listener);
+  }
+
+  async runNotices(): Promise<void> {
+    if (this.busy || !this.hasNotices) return;
+    this.busy = true;
+    try {
+      await this.runPrompt(this.takeNotices().join("\n\n"));
+    } catch (error) {
+      this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
+    } finally {
+      this.busy = false;
+    }
+  }
+
   interrupt(): InterruptOutcome {
     if (!this.busy) return "idle";
     if (!this.turn || this.turn.signal.aborted) return "busy";
@@ -690,6 +721,7 @@ export class ReplSession {
 
   async close(): Promise<void> {
     this.screen.close();
+    this.runtime.close();
     for (const { lane } of this.manager.listLanes()) lane?.close?.();
     await this.store.close();
   }
@@ -741,6 +773,7 @@ export class ReplSession {
       ...settings,
       instructions: this.options.instructions?.text,
       getSteering: () => this.takeSteering(),
+      ...this.runtime.laneExtensions,
       kind,
       modelId,
       endpoint,
@@ -763,7 +796,15 @@ export class ReplSession {
     for (const line of lines) {
       this.print(style(this.screen.caps, "accent", `> ${sanitizeText(line)}`));
     }
-    return lines;
+    return [...lines, ...this.takeNotices()];
+  }
+
+  private takeNotices(): string[] {
+    return this.runtime.notices.take().map((notice) => {
+      const mark = this.screen.caps.unicode ? "◆" : "*";
+      this.print(style(this.screen.caps, "accent", `${mark} ${sanitizeLine(notice.title)}`));
+      return describeNotice(notice);
+    });
   }
 
   private notify(notice: string): void {
@@ -835,6 +876,12 @@ export class ReplSession {
         usage: "/stats",
         summary: "Show cache hit rate, cost, tokens, and lane warmth (alias /cost)",
         run: () => this.print(this.renderStats()),
+      },
+      {
+        name: "tasks",
+        usage: "/tasks [stop <id>]",
+        summary: "List background commands, or stop one",
+        run: (rest) => this.manageTasks(rest),
       },
       {
         name: "clear",
@@ -934,6 +981,21 @@ export class ReplSession {
         );
       })
       .finally(() => this.screen.setStatus(undefined));
+  }
+
+  private async manageTasks(rest: string): Promise<void> {
+    const [action, id] = rest.trim().split(/\s+/);
+    const { shells } = this.runtime;
+    if (action === "stop" && id) {
+      const job = await shells.stop(id);
+      this.print(`${job.id} ${shells.describeState(job)}.`);
+      return;
+    }
+    if (action) throw new Error("Usage: /tasks [stop <id>]");
+    const lines = shells
+      .list()
+      .map((job) => `${job.id}  ${shells.describeState(job)}  ${sanitizeLine(job.command)}`);
+    this.print(lines.join("\n") || "No background tasks.");
   }
 
   private managePermissions(rest: string): void {
@@ -1488,6 +1550,21 @@ export async function runHeadless(
   }
 }
 
+async function readLineOrNotice(
+  session: ReplSession,
+  input: InputController,
+): Promise<string | null | undefined> {
+  if (session.hasNotices) return null;
+  const wake = new AbortController();
+  const stopListening = session.onNotice(() => wake.abort());
+  try {
+    const line = await input.read(session.prompt, { signal: wake.signal, keepDraft: true });
+    return line === undefined && wake.signal.aborted ? null : line;
+  } finally {
+    stopListening();
+  }
+}
+
 export async function runRepl(
   options: RunReplOptions,
   { input: source, output, signal: closed }: ReplStreams = {
@@ -1570,7 +1647,11 @@ export async function runRepl(
     session = await open();
     write(session.banner);
     for (;;) {
-      const line = await input.read(session.prompt);
+      const line = await readLineOrNotice(session, input);
+      if (line === null) {
+        await session.runNotices();
+        continue;
+      }
       if (line === undefined) break;
       interruptedOnce = false;
       const outcome = await session.handleLine(line);
