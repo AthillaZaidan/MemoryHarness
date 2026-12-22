@@ -8,6 +8,7 @@ import type { AgentDefinition } from "../customize/agents.js";
 import { NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { createSkillTool } from "../customize/skills.js";
 import { findGitRoot } from "../customize/sources.js";
+import { MCP_READY_TIMEOUT_MS, type McpHub } from "../mcp/hub.js";
 import { WebSearch, type SearchSettings } from "../web/search.js";
 import { createWebTools } from "../web/web-tools.js";
 import { createAgentTools } from "./agent-tools.js";
@@ -27,6 +28,7 @@ interface SharedOptions {
   search?: SearchSettings;
   customizations?: Customizations;
   workspaceHooks?: WorkspaceHooks;
+  mcp?: McpHub;
   clock?: Clock;
 }
 
@@ -93,8 +95,21 @@ export class HarnessRuntime implements AgentRuntime {
     this.sharedTools = this.createTools();
   }
 
+  get isPreparing(): boolean {
+    return this.options.mcp?.isConnecting ?? false;
+  }
+
+  async prepare(): Promise<void> {
+    await this.options.mcp?.ready(MCP_READY_TIMEOUT_MS);
+  }
+
   get tools(): readonly HarnessTool[] {
-    return [...this.shells.tools(), ...this.sharedTools].filter(({ definition }) =>
+    const { mcp, permissions } = this.options;
+    const own = [...this.shells.tools(), ...this.sharedTools];
+    const reserved = [...CORE_TOOL_DEFINITIONS, ...own.map(({ definition }) => definition)].map(
+      ({ name }) => name,
+    );
+    return [...own, ...(mcp?.tools(permissions, reserved) ?? [])].filter(({ definition }) =>
       this.isToolEnabled(definition.name),
     );
   }
@@ -162,10 +177,12 @@ export class HarnessRuntime implements AgentRuntime {
       .map(({ name }) => name)
       .filter((name) => this.isToolEnabled(name));
     const prompt = this.membership?.definition?.prompt;
+    const mcpNotes = this.options.mcp?.instructions;
     return buildSystemPrompt({
       toolNames: new Set(names),
       environment: this.environment,
       skills: this.customizations.skills,
+      extraSections: mcpNotes ? [mcpNotes] : [],
       ...(this.isMain ? {} : { role: [AGENT_ROLE, prompt].filter(Boolean).join("\n\n") }),
     });
   }
