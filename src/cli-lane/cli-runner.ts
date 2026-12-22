@@ -689,6 +689,7 @@ export abstract class CliLane implements Lane {
         `Read-only artifacts: out_N and cap_N are ${this.artifactDir("outputs")}/<ref>.txt; br_N and ep_N are ${this.artifactDir("branches")}/<ref>.txt`,
       );
     }
+    if (input.context) parts.push(input.context);
     return [...parts, input.text].join("\n\n");
   }
 

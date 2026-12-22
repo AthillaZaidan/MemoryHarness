@@ -509,6 +509,7 @@ export interface ProviderAdapter {
 
 export interface LaneTurnInput {
   text: string;
+  context?: string;
   media?: MediaBlock[];
   capsuleRef?: string;
   deltaText?: string;
@@ -560,6 +561,7 @@ export interface Lane {
   estimatedTokens: number;
   warmth(now?: number): Warmth;
   runTurn(input: LaneTurnInput, signal?: AbortSignal): AsyncIterable<LaneEvent>;
+  supportsMedia?(mediaType: string): boolean | Promise<boolean>;
   compactNow?(focus?: string): Promise<{ epochArtifactRef: string; summary: string } | null>;
   close?(): void;
 }

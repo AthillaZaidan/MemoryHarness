@@ -401,6 +401,10 @@ export class ApiLane implements Lane {
     return now - this.lastActiveAt < this.ttlMs ? "likely_warm" : "likely_cold";
   }
 
+  supportsMedia(mediaType: string): boolean | Promise<boolean> {
+    return this.adapter.supportsMedia?.(mediaType) ?? false;
+  }
+
   close(): void {
     this.adapter.dispose?.();
   }
@@ -570,6 +574,7 @@ export class ApiLane implements Lane {
     if (input.changedFiles?.length) {
       parts.push(`Files changed since this lane was last active: ${input.changedFiles.join(", ")}`);
     }
+    if (input.context) parts.push(input.context);
     parts.push(input.text);
     return parts.join("\n\n");
   }
