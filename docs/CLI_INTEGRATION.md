@@ -1,158 +1,75 @@
-# CLI Integration: `claude` and `agy`
+# CLI integration: `claude` and `agy`
 
-MemoryHarness can run a lane on an official vendor CLI, so you can use an existing subscription instead of an API key. Each turn starts one subprocess, reads its `stream-json` output, and records the conversation in `session.jsonl`. MemoryHarness never reads or edits the vendor's own transcript files.
-
-| | Claude lane | Antigravity lane |
-| :--- | :--- | :--- |
-| Class | `ClaudeCliLane` | `AgyCliLane` |
-| Binary | `claude` | `agy` |
-| Default permission mode | `ask`: `--permission-mode manual --permission-prompts none` | `ask`: `--mode plan` |
-| Prompt delivery | plain text on stdin | one `stream-json` user message on stdin |
-| Vendor session id | `session_id` | `conversation_id` |
-
-Checked against Claude Code 2.1.353 and Antigravity CLI 1.6.1 (help output, argument parsing, and missing-session errors; no model calls).
+A `claude-cli` or `agy-cli` lane uses the official vendor CLI as its model. You sign in to the CLI once and use your subscription instead of an API key. Everything else is the same as on an API lane: MemoryHarness (`mh`) runs the tools, asks for approval, stores large outputs, opens branches, compacts, and records the conversation in `session.jsonl`.
 
 ## Setup
 
-1. Install the CLI and sign in once interactively: run `claude` or `agy`.
-2. Confirm it is on your `PATH`: `command -v claude agy`.
+1. Install the CLI and sign in: `claude` or `agy`.
+2. Check it: `mh doctor`.
+3. Start a session: `mh --lane claude-cli` or `mh --lane agy-cli`. Add `--model <id>` for another model.
 
-The binary is looked up on `PATH` for every turn. No install location is hardcoded. To use a specific build, pass `binaryPath` in the lane options. A missing binary produces an `error` event with code `cli_not_found`.
+The binary is looked up on `PATH`. If `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is set, the vendor CLI may bill that key instead of your subscription.
 
-The subprocess inherits your environment. If `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is set, the CLI may bill that key instead of your subscription. Pass `env` in the lane options to control this.
-
-### Why `agy` instead of `gemini`
-
-On June 18, 2026, Gemini CLI stopped serving Google AI Pro, Ultra, and free-tier accounts. Google moved those accounts to Antigravity CLI (`agy`). See [Google's announcement](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/).
-
-## What gets run
+## How it works
 
 ```text
-claude -p --verbose --include-partial-messages --output-format stream-json --model <model> \
-  <permission flags> --add-dir <session>/outputs --add-dir <session>/branches \
-  [--resume <id>] [--settings <json>]
-
-agy --input-format stream-json --output-format stream-json --model <model> \
-  <permission flags> --add-dir <session>/outputs --add-dir <session>/branches \
-  [--resume <id>] [--settings <json>]
+        mh                                        vendor CLI
+  ┌──────────────┐   prompt (stdin or ACP)   ┌────────────────┐
+  │ ApiLane      │ ────────────────────────▶ │ model          │
+  │  tools       │ ◀──── text, thinking ──── │                │
+  │  branches    │                           │                │
+  │  approvals   │ ◀── MCP tool call ─────── │ mcp server mh  │
+  │  artifacts   │ ─── MCP tool result ────▶ │                │
+  └──────────────┘                           └────────────────┘
 ```
 
-Prompts never appear in the arguments, so they are not visible through `ps` and are not limited by the operating system's argument length. `agy` receives one line, after which stdin is closed:
+`mh` starts a local MCP server on `127.0.0.1` with a random port and a bearer token that lasts for the process. The vendor CLI sees the `mh` tools through it. A tool call stays open until `mh` has run the tool, so approvals, output previews, and steering all work inside one vendor turn.
 
-```json
-{"event":"user","message":{"content":"<prompt>"}}
-```
+| | Claude | Antigravity |
+| :--- | :--- | :--- |
+| Process | one `claude -p` with `stream-json` in both directions | one `agy acp` server for all of the lane's sessions |
+| Vendor's own tools | turned off with `--tools ""` | shell, edit and web tools are refused; see the limits below |
+| Vendor settings, hooks and MCP servers | not loaded | user settings still load |
+| Branch | `--resume <id> --fork-session` | `session/fork` |
+| Resume after restart | `--resume <id>` | `session/resume` |
 
-### Sessions and failures
+Checked against Claude Code 2.1.353 and Antigravity CLI 1.6.1.
 
-- A turn counts as accepted only when the CLI exits with code 0 and reports success. A failed or aborted turn is logged but never advances `lastSeenSeq`.
-- The vendor session id is saved even when a turn fails, so the next turn can resume it with `--resume`.
-- If the CLI reports that the saved session no longer exists, the lane clears the id and retries once without `--resume`. The retry includes a fresh handoff capsule, because the vendor's history is gone.
-- Error messages include the vendor's own cause (`errors[]`, `startup_failure_reason`) and the end of stderr.
-- `cli_auth_required` is reported when the CLI prints "Authentication required" and then either exits with a non-zero code or stays silent, with no JSON output, for 20 seconds (`authSilenceMs`). The same text from an MCP server does not stop a working turn. If the CLI reports a different cause itself, that cause is reported as `cli_error`.
-- `warmth()` compares the last accepted turn with `ttlMs` (default one hour). It is an estimate; the vendor controls the real cache.
+### Branches
 
-### Events
+`branch` forks the vendor session. The trunk session waits on its `branch` call while the fork explores. `fold` and `discard` answer that call with the summary, so the trunk never sees the exploration, and its cache stays valid.
 
-Lanes emit `status`, `text_delta`, `thinking_delta`, `tool_start`, and `tool_end` while the CLI works. The final `text` event is authoritative and is the only text written to `session.jsonl`. Deltas carry the same `messageId` as their final `text`. A `message_reset` means the deltas for that id should be discarded.
+### Resume and fallback
 
-Images in tool results are replaced with a placeholder such as `[image omitted: image/png 30000 bytes]`. Text results over 16 KB are stored as an `out_N` artifact, and the log keeps a short preview with the reference. This affects only the MemoryHarness log; the vendor's context still holds the full output.
+Every assistant message stores the vendor session id it came from. When the vendor session is missing or no longer matches the conversation, for example after `/compact` or `/undo`, `mh` starts a new vendor session and sends the conversation as text. Nothing is lost, but the next request reads no cache.
+
+### Permissions
+
+`mh` permission modes and rules apply to CLI lanes exactly as they do to API lanes, including `yolo`. The vendor CLI only gets permission to call the `mh` server. `mh` never passes `--dangerously-skip-permissions` or `bypassPermissions`.
 
 ### Cost
 
-Claude's `total_cost_usd` is cumulative for the whole vendor session. Each `usage_record` stores only the increase since the previous turn in `costUsd`, and keeps the cumulative total in `raw` so the calculation continues after a restart. A total lower than the previous one is treated as a new session.
+Tokens come from the vendor's own usage reports. Dollar amounts are estimates from the price table, shown with `~`; a subscription is not billed per token.
 
-`agy` reports tokens but no cost, so its cost comes from the pricing table. Pass `pricingTable` in the lane options to use your own prices. A model with no entry is recorded as 0.
+## Limits
 
-## Permission modes
+- **`agy` keeps its own read tools.** Antigravity has no switch to turn off its built-in file viewing and search. They are read-only, but their output does not pass through `mh`, so it is not offloaded or logged.
+- **`agy` stops waiting for a tool after 180 seconds.** After 150 seconds `mh` ends the vendor turn and sends the tool result as a new prompt when it is ready. Long commands and slow approvals work, with one extra request.
+- **Vendor prompts remain.** Both CLIs add some of their own system text, so a session starts with more tokens than on an API lane.
+- **Files the vendor writes.** Both CLIs keep their own session history. `agy` also writes tool schemas to `~/.gemini/antigravity-cli/mcp/mh`. `mh` does not edit or delete these files.
 
-Set `permissionMode` in the lane options. The default is `ask`.
+## Errors
 
-| Mode | `claude` | `agy` |
-| :--- | :--- | :--- |
-| `ask` | `--permission-mode manual --permission-prompts none` | `--mode plan` |
-| `auto-read` | `--permission-mode plan` | `--mode plan` |
-| `allow-session` | `--permission-mode acceptEdits` | `--mode accept-edits` |
-| `yolo` | rejected | rejected |
-
-Nobody can answer a prompt while a CLI lane runs, so in `ask` mode Claude denies every action that would need approval. Use `allow-session` when the lane should edit files. To allow specific commands, use the CLI's own permission rules through `settings`.
-
-**No bypass.** CLI lanes never pass `--dangerously-skip-permissions` or `bypassPermissions`. Creating a lane with `yolo` throws an error. `settings` is passed to the CLI unchanged, so permission rules you put there still apply.
-
-## Access to saved artifacts
-
-`--add-dir` exposes exactly two session folders:
-
-| Folder | Contents |
+| Code | Meaning |
 | :--- | :--- |
-| `outputs/` | Tool outputs and patches (`out_N`), handoff capsules (`cap_N`) |
-| `branches/` | Closed branches (`br_N`), compacted epochs (`ep_N`) |
+| `cli_not_found` | The binary is not on `PATH` |
+| `cli_auth_required` | Sign in again |
+| `cli_usage_limit` | The subscription limit was reached; switch lanes with `/switch` |
+| `cli_unavailable` | The vendor service cannot be reached |
+| `cli_exit` | The process ended early; the message includes the end of its stderr |
 
-`session.jsonl`, `git-objects/`, and the session root are never passed.
+An open branch is paused, not lost, when one of the first four happens.
 
-`--add-dir` is not read-only. In an edit-accepting mode the CLI can change these files, so MemoryHarness checks every registered artifact against its recorded `sha256` after each turn. Files whose size, timestamps, and inode have not changed are not hashed again. A mismatch or missing file produces an `error` event with code `artifact_integrity`, once per change, and `unfold` refuses to read an altered artifact. The check detects changes; it does not restore the original.
+## Sessions from earlier versions
 
-## Optional: offload large outputs with a hook
-
-CLI lanes do not pass through the MemoryHarness output interceptor. Large tool outputs stay in the vendor's context unless you add a hook. MemoryHarness does not ship these hooks. Files that a hook saves are also outside the artifact ledger, so read them by path rather than with `unfold`.
-
-**Claude Code** (`PostToolUse`, supplied through `settings`):
-
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/abs/path/offload-claude" }] }
-    ]
-  }
-}
-```
-
-The script receives the call as JSON on stdin. Print the replacement in the tool's own output shape, or Claude may see the original:
-
-```json
-{
-  "hookSpecificOutput": {
-    "hookEventName": "PostToolUse",
-    "updatedToolOutput": {
-      "stdout": "<preview and saved file path>",
-      "stderr": "",
-      "interrupted": false,
-      "isImage": false
-    }
-  }
-}
-```
-
-**Antigravity CLI** (`.agents/hooks.json` in the workspace, or `~/.gemini/config/hooks.json`; `settings.json` hooks are not loaded):
-
-```json
-{
-  "offload": {
-    "PostToolUse": [
-      { "matcher": "run_command", "hooks": [{ "type": "command", "command": "/abs/path/offload-agy" }] }
-    ]
-  }
-}
-```
-
-The script reads `result` from stdin and prints `{ "overwriteResult": "<preview and saved file path>" }`, or `{}` to keep the output. This needs `agy` 1.5.22 or later, which is when `result` was added to the hook input.
-
-References: [Claude Code hooks](https://code.claude.com/docs/en/hooks), [Antigravity hooks](https://antigravity.google/docs/hooks/).
-
-## Optional: an `unfold` MCP server
-
-An MCP server can give a CLI the same bounded, literal search that API lanes have. MemoryHarness does not ship one yet. If you write one:
-
-- Expose one tool named `unfold` with `ref`, `pattern`, `startLine`, `endLine`, and `charOffset`, and answer it with `executeUnfold`.
-- Accept ledger ids only, never file paths.
-- Read `session.jsonl` without opening a `FileSessionStore`. The store takes a single-writer lock that the running session already holds.
-
-Register it with either CLI:
-
-```bash
-claude mcp add unfold -- node /abs/path/unfold-server.js
-agy mcp add unfold node /abs/path/unfold-server.js
-```
-
-Without a server, the CLIs can still read artifacts directly from the two shared folders.
+Sessions created before this design keep using the vendor's own tools, one process per turn. They can be resumed, switched, and borrowed from, but `/branch` and `/compact` need a new session.
