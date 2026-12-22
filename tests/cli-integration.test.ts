@@ -153,6 +153,15 @@ describe("headless mode", () => {
     }
   });
 
+  test("explains the wait when piped input stays open", async () => {
+    const child = start(["-p", "hi", "--lane", "sim"]);
+    const { value } = await child.stderr.getReader().read();
+    expect(new TextDecoder().decode(value)).toContain("waiting for piped input to end");
+    await child.stdin.end();
+    expect(await child.exited).toBe(0);
+    expect(await new Response(child.stdout).text()).toStartWith(SIMULATED);
+  }, 15_000);
+
   test("--json prints versioned NDJSON from session to result", async () => {
     const { stdout, exitCode } = await mh(["-p", "hi", "--json", "--lane", "sim"]);
     const lines = parseLines(stdout);

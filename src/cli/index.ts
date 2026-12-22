@@ -56,6 +56,7 @@ Exit codes: 0 success, 1 failure or failed bench gate, 2 invalid usage, 130 inte
 `;
 
 const MAX_PIPED_BYTES = 1 << 20;
+const PIPE_NOTICE_DELAY_MS = 3_000;
 const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
 const CACHE_RETENTIONS = ["5m", "1h"] as const;
 const CLOSED_STREAM_CODES: ReadonlySet<string | undefined> = new Set([
@@ -280,17 +281,29 @@ function requireDirectory(dir: string): void {
   throw new CliUsageError(`--dir is not a directory: ${dir}`);
 }
 
-async function readPipedInput(input: NodeJS.ReadableStream & { isTTY?: boolean }): Promise<string> {
+async function readPipedInput(
+  input: NodeJS.ReadableStream & { isTTY?: boolean },
+  error: NodeJS.WritableStream,
+): Promise<string> {
   if (input.isTTY) return "";
   const chunks: Buffer[] = [];
   let bytes = 0;
-  for await (const chunk of input) {
-    const buffer = Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > MAX_PIPED_BYTES) {
-      throw new CliUsageError("Piped input is larger than 1 MiB. Save it to a file and name the file.");
+  const notice = setTimeout(() => {
+    error.write("mh: waiting for piped input to end. Add < /dev/null if there is none.\n");
+  }, PIPE_NOTICE_DELAY_MS);
+  try {
+    for await (const chunk of input) {
+      const buffer = Buffer.from(chunk);
+      bytes += buffer.length;
+      if (bytes > MAX_PIPED_BYTES) {
+        throw new CliUsageError(
+          "Piped input is larger than 1 MiB. Save it to a file and name the file.",
+        );
+      }
+      chunks.push(buffer);
     }
-    chunks.push(buffer);
+  } finally {
+    clearTimeout(notice);
   }
   return Buffer.concat(chunks).toString("utf8");
 }
@@ -345,7 +358,7 @@ async function startSession(
   const { chooseLane, hasSession, runHeadless, runRepl } = await import("./repl.js");
   const target = await readTarget(command);
   const sessionId = await findSessionId(command);
-  const piped = prompt === undefined ? "" : await readPipedInput(input);
+  const piped = prompt === undefined ? "" : await readPipedInput(input, error);
   const options = {
     projectRoot: dir,
     sessionId,
