@@ -59,12 +59,14 @@ import { describeNotice } from "../runtime/notices.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { renderCommand, type CustomCommand } from "../customize/commands.js";
 import { renderSkill, type Skill } from "../customize/skills.js";
+import type { McpServerConfig } from "../mcp/config.js";
+import type { McpHub, McpServerView } from "../mcp/hub.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
 import { createAgentHost, listReadyLanes } from "./agent-host.js";
 import { createCompleter } from "./complete.js";
 import { createPathLister } from "./complete-paths.js";
-import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
+import { loadConfig, PERMISSION_MODES, readMcpServers, readPermissionRules } from "./config.js";
 import {
   detectLane,
   ollamaBaseUrl,
@@ -78,6 +80,14 @@ import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
 import { createInputController, type InputController } from "./input.js";
 import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
+import {
+  createMcpHub,
+  describeMcpProblems,
+  MCP_USAGE,
+  renderMcpServers,
+  renderMcpTools,
+  signInFromTerminal,
+} from "./mcp-commands.js";
 import { expandMentions } from "./mentions.js";
 import { promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
@@ -175,6 +185,8 @@ export interface ReplSessionOptions extends LaneSettings {
   switchConfirmTokens?: number;
   permissionRules?: { user: readonly PermissionRule[]; workspace: readonly PermissionRule[] };
   search?: SearchSettings;
+  mcp?: McpHub;
+  mcpServers?: readonly McpServerConfig[];
   agentLanes?: readonly string[];
   onAgentChange?: (agent: AgentView) => void;
 }
@@ -632,6 +644,7 @@ export class ReplSession {
       customizations: this.customizations,
       permissions: this.permissions,
       search: options.search,
+      mcp: options.mcp,
       askUser: options.io.isHeadless
         ? undefined
         : (questions, signal) =>
@@ -826,7 +839,10 @@ export class ReplSession {
     const { permissionMode } = this.settings;
     const { warnings = [], sources = [] } = this.options.instructions ?? {};
     this.notices.push(...warnings.map((warning) => `Instructions: ${warning}`));
-    this.notices.push(...this.describeCustomizationProblems());
+    this.notices.push(
+      ...this.describeCustomizationProblems(),
+      ...describeMcpProblems(this.options.mcp?.list() ?? []),
+    );
     const requested =
       lane !== undefined
         ? resolveLaneTarget(modelId === undefined ? lane : `${lane}:${modelId}`)
@@ -1776,6 +1792,7 @@ export type RunReplOptions = Omit<ReplSessionOptions, "io" | "instructions"> & {
 export function applyConfig(options: RunReplOptions): RunReplOptions {
   const { projectRoot, homeDir, notices = [] } = options;
   const { config, user, workspace, warnings } = loadConfig({ workspace: projectRoot, homeDir });
+  const mcp = readMcpServers({ user, workspace, projectRoot });
   const defaults = loadPricingTable();
   return {
     ...options,
@@ -1785,6 +1802,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
     theme: options.theme ?? config.theme,
     search: options.search ?? user.search,
+    mcpServers: options.mcpServers ?? mcp.servers,
     permissionRules: options.permissionRules ?? {
       user: readPermissionRules(user),
       workspace: readPermissionRules(workspace),
@@ -1792,8 +1810,19 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     pricingTable:
       options.pricingTable ??
       (config.pricing && { ...defaults, models: { ...defaults.models, ...config.pricing } }),
-    notices: [...notices, ...warnings.map((warning) => `Config: ${warning}`)],
+    notices: [
+      ...notices,
+      ...[...warnings, ...mcp.warnings].map((warning) => `Config: ${warning}`),
+    ],
   };
+}
+
+function startMcp(options: RunReplOptions): McpHub | undefined {
+  const { mcp, mcpServers = [] } = options;
+  if (mcp || mcpServers.length === 0) return mcp;
+  const hub = createMcpHub({ ...options, servers: mcpServers });
+  hub.start();
+  return hub;
 }
 
 export type SessionMode = "terminal" | "piped" | "headless";
@@ -1852,6 +1881,7 @@ export async function runHeadless(
   const { prompt, promptSuffix, json = false, ...rest } = options;
   const configured = applyConfig(rest);
   const { projectRoot, homeDir } = configured;
+  const mcp = startMcp(configured);
   const emit = (value: object): void => {
     if (json) output.write(`${JSON.stringify({ v: 1, ...value })}\n`);
   };
@@ -1893,6 +1923,7 @@ export async function runHeadless(
   try {
     session = await ReplSession.open({
       ...configured,
+      mcp,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
       agentLanes: listReadyLanes(configured.lane),
@@ -1946,6 +1977,7 @@ export async function runHeadless(
   } finally {
     for (const name of signals) process.off(name, onSignal);
     signal?.removeEventListener("abort", stop);
+    mcp?.close();
     await terminateAllChildProcesses();
     await session?.close();
     clearTimeout(forcedQuit);
@@ -1977,6 +2009,7 @@ export async function runRepl(
   const configured = applyConfig(options);
   const { projectRoot, homeDir, baseDir } = configured;
   const { theme, plain, noColor } = configured;
+  const mcp = startMcp(configured);
   const caps = detectTermCaps({ stream: output, theme, plain, noColor });
   let session: ReplSession | undefined;
   let interruptedOnce = false;
@@ -2034,6 +2067,7 @@ export async function runRepl(
   const open = (change: SessionChange = {}): Promise<ReplSession> =>
     ReplSession.open({
       ...configured,
+      mcp,
       ...change,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
@@ -2080,6 +2114,7 @@ export async function runRepl(
     process.off("SIGHUP", onTerminate);
     closed?.removeEventListener("abort", onClosed);
     input.close();
+    mcp?.close();
     await terminateAllChildProcesses();
     await session?.close();
     clearTimeout(forcedQuit);
