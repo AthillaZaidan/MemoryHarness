@@ -6,14 +6,17 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
+  rmdirSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, isAbsolute, relative, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, relative, resolve } from "node:path";
 import type {
   ArtifactStore,
+  RestoreResult,
   SessionStore,
   SnapshotDiffResult,
   SnapshotEntry,
@@ -33,6 +36,10 @@ const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_DIFF_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_UNTRACKED_BYTES = 50 * 1024 * 1024;
 const NEWLINE_BYTE = 0x0a;
+const ABSENT_MODE = "000000";
+const SYMLINK_MODE = "120000";
+const SUBMODULE_MODE = "160000";
+const EDITED_SINCE = "it changed after that turn";
 const MAX_CACHED_TREE_CHANGES = 8;
 const MAX_LISTED_PROBLEMS = 5;
 const MAX_PROBLEM_CHARS = 300;
@@ -40,6 +47,17 @@ const MAX_PROBLEM_CHARS = 300;
 interface GitPaths {
   indexPath: string;
   objectsDir: string;
+}
+
+interface GitChange {
+  path: string;
+  from: GitFile;
+  to: GitFile;
+}
+
+interface GitFile {
+  mode: string;
+  sha: string;
 }
 
 interface GitResult {
@@ -703,6 +721,180 @@ export class WorkspaceSnapshotService implements SnapshotService {
         NONGIT_CAVEAT,
       ],
     };
+  }
+
+  async restore(fromSnapshotId: string, toSnapshotId: string): Promise<RestoreResult> {
+    const from = this.snapshots.get(fromSnapshotId);
+    const to = this.snapshots.get(toSnapshotId);
+    if (!from || !to) throw new Error("The snapshots for this turn are missing");
+    return this.isGitRepo ? this.restoreGit(from, to) : this.restoreTracked(from, to);
+  }
+
+  private restoreGit(from: SnapshotEntry, to: SnapshotEntry): RestoreResult {
+    if (from.treeSha === undefined || to.treeSha === undefined) {
+      throw new Error("Git snapshot missing treeSha");
+    }
+    const skipped: RestoreResult["skipped"] = [];
+    const changes = this.listTreeEdits(from.treeSha, to.treeSha).filter(({ path, from, to }) => {
+      if (from.mode === SUBMODULE_MODE || to.mode === SUBMODULE_MODE) {
+        skipped.push({ path, reason: "it is a submodule" });
+        return false;
+      }
+      return true;
+    });
+    const current = this.readCurrentFiles(changes.map(({ path }) => path));
+    const ready = changes.filter(({ path, from }) => {
+      const { mode, sha } = current.get(path)!;
+      if (mode === from.mode && (mode === ABSENT_MODE || sha === from.sha)) return true;
+      skipped.push({ path, reason: EDITED_SINCE });
+      return false;
+    });
+    const written = ready.filter(({ to }) => to.mode !== ABSENT_MODE).map(({ path }) => path);
+    for (const { path, to } of ready) if (to.mode === ABSENT_MODE) this.removeFile(path);
+    if (written.length > 0) this.checkOut(to.treeSha, written);
+    return {
+      restored: ready.map(({ path }) => path),
+      skipped,
+      hasUnknownChanges: Boolean(from.unknownChanges || to.unknownChanges),
+    };
+  }
+
+  private listTreeEdits(fromTreeSha: string, toTreeSha: string): GitChange[] {
+    if (fromTreeSha === toTreeSha) return [];
+    const fields = this.requireGit([
+      "diff-tree",
+      "-r",
+      "--raw",
+      "--relative",
+      "--no-renames",
+      "--no-abbrev",
+      "-z",
+      fromTreeSha,
+      toTreeSha,
+    ]).split("\0");
+    const changes: GitChange[] = [];
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const [fromMode, toMode, fromSha, toSha] = fields[index]!.slice(1).split(" ");
+      changes.push({
+        path: fields[index + 1]!,
+        from: { mode: fromMode!, sha: fromSha! },
+        to: { mode: toMode!, sha: toSha! },
+      });
+    }
+    return changes;
+  }
+
+  private readCurrentFiles(paths: readonly string[]): Map<string, GitFile> {
+    const files = new Map<string, GitFile>();
+    const regular: string[] = [];
+    for (const path of paths) {
+      const absolute = resolve(this.store.projectRoot, path);
+      const stat = lstatSync(absolute, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
+        const hashed = this.runGit(["hash-object", "--stdin"], { input: readlinkSync(absolute) });
+        files.set(path, { mode: SYMLINK_MODE, sha: hashed.stdout.trim() });
+      } else if (stat?.isFile() && !path.includes("\n")) {
+        files.set(path, { mode: stat.mode & 0o100 ? "100755" : "100644", sha: "" });
+        regular.push(path);
+      } else {
+        files.set(path, { mode: stat ? "unsupported" : ABSENT_MODE, sha: "" });
+      }
+    }
+    if (regular.length === 0) return files;
+    const { status, stdout, stderr } = this.runGit(["hash-object", "--stdin-paths"], {
+      input: `${regular.join("\n")}\n`,
+    });
+    if (status !== 0) throw new Error(`git hash-object failed: ${stderr.trim()}`);
+    const hashes = stdout.trim().split("\n");
+    for (const [index, path] of regular.entries()) files.get(path)!.sha = hashes[index]!;
+    return files;
+  }
+
+  private checkOut(treeSha: string, paths: readonly string[]): void {
+    const indexPath = resolve(this.store.sessionDir, "restore-index");
+    const env = { ...this.buildGitEnv(), GIT_INDEX_FILE: indexPath };
+    const run = (args: readonly string[], input?: string): void => {
+      const { status, stderr } = this.runGit(args, { env, input });
+      if (status !== 0) throw new Error(`git ${args[0]} failed: ${stderr.trim()}`);
+    };
+    rmSync(indexPath, { force: true });
+    try {
+      run(["read-tree", treeSha]);
+      run(["checkout-index", "--force", "-z", "--stdin"], paths.join("\0"));
+    } finally {
+      rmSync(indexPath, { force: true });
+    }
+  }
+
+  private removeFile(path: string): void {
+    const root = resolve(this.store.projectRoot);
+    const absolute = resolve(root, path);
+    rmSync(absolute, { force: true });
+    for (let parent = dirname(absolute); parent !== root; parent = dirname(parent)) {
+      try {
+        rmdirSync(parent);
+      } catch {
+        return;
+      }
+    }
+  }
+
+  private restoreTracked(from: SnapshotEntry, to: SnapshotEntry): RestoreResult {
+    const fromIndex = this.snapshotOrder.indexOf(from.snapshotId);
+    const toIndex = this.snapshotOrder.indexOf(to.snapshotId);
+    const isUndo = fromIndex > toIndex;
+    const windows = this.snapshotOrder.slice(
+      Math.min(fromIndex, toIndex),
+      Math.max(fromIndex, toIndex),
+    );
+    const edits = new Map<string, { before: SnapshotNonGitEntry; after: SnapshotNonGitEntry }>();
+    for (const entry of windows.flatMap((id) => this.getNonGitBackups(id))) {
+      edits.set(entry.relPath, { before: edits.get(entry.relPath)?.before ?? entry, after: entry });
+    }
+    const result: RestoreResult = {
+      restored: [],
+      skipped: [],
+      hasUnknownChanges: windows.some((id) => this.unknownSnapshots.has(id)),
+    };
+    for (const [path, { before, after }] of edits) {
+      const original = this.readOriginal(before);
+      const absolute = resolve(this.store.projectRoot, path);
+      const current = existsSync(absolute) ? readFileSync(absolute) : undefined;
+      const currentSha = current && sha256Hex(current);
+      const expected = isUndo ? after.postSha256 : original && sha256Hex(original);
+      if (currentSha !== expected) {
+        result.skipped.push({ path, reason: EDITED_SINCE });
+        continue;
+      }
+      if (isUndo && current) this.saveBlob(currentSha!, current);
+      const target = isUndo ? original : this.readBlob(after.postSha256);
+      if (target === undefined) this.removeFile(path);
+      else {
+        mkdirSync(dirname(absolute), { recursive: true });
+        writeFileSync(absolute, target);
+      }
+      result.restored.push(path);
+    }
+    return result;
+  }
+
+  private readOriginal({ status, backupRelPath }: SnapshotNonGitEntry): Buffer | undefined {
+    if (status === "absent" || backupRelPath === undefined) return undefined;
+    return readFileSync(resolve(this.store.sessionDir, backupRelPath));
+  }
+
+  private blobPath(sha256: string): string {
+    return resolve(this.nonGitRootDir, "blobs", sha256);
+  }
+
+  private saveBlob(sha256: string, content: Buffer): void {
+    const target = this.blobPath(sha256);
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    if (!existsSync(target)) writeFileSync(target, content, { mode: 0o600 });
+  }
+
+  private readBlob(sha256: string | undefined): Buffer | undefined {
+    return sha256 === undefined ? undefined : readFileSync(this.blobPath(sha256));
   }
 
   async listChangedFiles(sinceSnapshotId: string): Promise<string[] | "unknown"> {
