@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
+import { withoutUndoneTurns } from "../core/session-store.js";
 import type { SessionRecord, TurnEventRecord } from "../core/types.js";
 import { summarizeSession } from "./sessions.js";
 import { sanitizeLine, sanitizeText } from "./ui/width.js";
@@ -76,7 +77,8 @@ function renderEvent(event: TurnEventRecord, toolNames: ReadonlyMap<string, stri
   }
 }
 
-export function renderTranscript(sessionId: string, records: readonly SessionRecord[]): string {
+export function renderTranscript(sessionId: string, all: readonly SessionRecord[]): string {
+  const records = withoutUndoneTurns(all);
   const { title, lane, modelId, turns, updatedAt } = summarizeSession(sessionId, records);
   const events = records.filter((record): record is TurnEventRecord => record.kind === "turn_event");
   const toolNames = new Map(
