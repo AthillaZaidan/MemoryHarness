@@ -12,6 +12,7 @@ import { ApiLane } from "../api-lane/agent-loop.js";
 import {
   createWiredApiLane,
   getSessionServices,
+  trackNonGitChanges,
   type LaneExtensions,
   type SessionServices,
 } from "../api-lane/factory.js";
@@ -52,6 +53,7 @@ import {
   type ToolCall,
 } from "../core/types.js";
 import { executeUnfold } from "../core/unfold.js";
+import type { AgentManager, AgentView } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import { describeNotice } from "../runtime/notices.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
@@ -59,6 +61,7 @@ import { renderCommand, type CustomCommand } from "../customize/commands.js";
 import { renderSkill, type Skill } from "../customize/skills.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
+import { createAgentHost, listReadyLanes } from "./agent-host.js";
 import { createCompleter } from "./complete.js";
 import { createPathLister } from "./complete-paths.js";
 import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
@@ -172,6 +175,8 @@ export interface ReplSessionOptions extends LaneSettings {
   switchConfirmTokens?: number;
   permissionRules?: { user: readonly PermissionRule[]; workspace: readonly PermissionRule[] };
   search?: SearchSettings;
+  agentLanes?: readonly string[];
+  onAgentChange?: (agent: AgentView) => void;
 }
 
 export type SessionChange = Pick<
@@ -240,7 +245,7 @@ export function resolveLaneTarget(
   return { kind: staysOnCli ? active.kind : family.api, modelId: text };
 }
 
-async function findOllamaModel(target: LaneTarget): Promise<LaneTarget> {
+export async function findOllamaModel(target: LaneTarget): Promise<LaneTarget> {
   const modelId = pickOllamaModel(await probeOllama());
   return modelId === undefined ? target : { ...target, modelId };
 }
@@ -311,7 +316,7 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
-  const { systemPrompt, extensions, isToolEnabled, onBeforeEdit, startBackground } = request;
+  const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground } = request;
   if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
@@ -338,7 +343,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     systemPrompt,
     extensions,
     isToolEnabled,
-    onBeforeEdit,
+    workspaceHooks,
     startBackground,
     contextBudgetTokens:
       contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
@@ -610,6 +615,19 @@ export class ReplSession {
     this.customizations = options.customizations ?? NO_CUSTOMIZATIONS;
     this.runtime = new HarnessRuntime({
       store,
+      baseDir: options.baseDir,
+      workspaceHooks: trackNonGitChanges(this.services),
+      agentHost: createAgentHost({
+        createLane: this.createLane,
+        activeTarget: () => this.targets.get(this.manager.activeKey!)!,
+        permissions: this.permissions,
+        settings: this.settings,
+        instructions: options.instructions?.text,
+        clock: this.clock,
+        lanes: options.agentLanes ?? [],
+        onChange: (agent) => options.onAgentChange?.(agent),
+        onEvent: (agent, event) => this.showAgentActivity(agent, event),
+      }),
       clock: this.clock,
       customizations: this.customizations,
       permissions: this.permissions,
@@ -701,26 +719,39 @@ export class ReplSession {
     const turn = new AbortController();
     this.turn = turn;
     this.busy = true;
-    const answer: string[] = [];
-    const result: PromptResult = { stopReason: "error", text: "" };
+    let next: LaneTurnInput = { ...input, text: `${input.text}${suffix}` };
     try {
-      for await (const event of this.manager.runTurn(
-        { ...input, text: `${input.text}${suffix}` },
-        turn.signal,
-      )) {
-        onEvent(event);
-        if (event.type === "tool_call") answer.length = 0;
-        else if (event.type === "text") {
-          answer.push(event.text);
-          result.text = answer.join("\n\n");
-        } else if (event.type === "error" && !event.retryable) result.error = event.message;
-        else if (event.type === "turn_end") result.stopReason = event.stopReason;
+      for (;;) {
+        const result = await this.runHeadlessTurn(next, turn.signal, onEvent);
+        if (!COMPLETED_STOP_REASONS.has(result.stopReason)) return result;
+        await this.agents.waitForUpdate(turn.signal);
+        if (turn.signal.aborted) return { ...result, stopReason: "aborted" };
+        if (!this.hasNotices) return result;
+        next = { text: this.takeNotices().join("\n\n") };
       }
-      return result;
     } finally {
       this.turn = undefined;
       this.busy = false;
     }
+  }
+
+  private async runHeadlessTurn(
+    input: LaneTurnInput,
+    signal: AbortSignal,
+    onEvent: (event: LaneEvent) => void,
+  ): Promise<PromptResult> {
+    const answer: string[] = [];
+    const result: PromptResult = { stopReason: "error", text: "" };
+    for await (const event of this.manager.runTurn(input, signal)) {
+      onEvent(event);
+      if (event.type === "tool_call") answer.length = 0;
+      else if (event.type === "text") {
+        answer.push(event.text);
+        result.text = answer.join("\n\n");
+      } else if (event.type === "error" && !event.retryable) result.error = event.message;
+      else if (event.type === "turn_end") result.stopReason = event.stopReason;
+    }
+    return result;
   }
 
   async handleLine(line: string): Promise<CommandOutcome> {
@@ -752,6 +783,10 @@ export class ReplSession {
     }
   }
 
+  get agents(): AgentManager<HarnessRuntime> {
+    return this.runtime.agents!;
+  }
+
   get hasNotices(): boolean {
     return !this.runtime.notices.isEmpty;
   }
@@ -781,6 +816,7 @@ export class ReplSession {
 
   async close(): Promise<void> {
     this.screen.close();
+    await this.agents.close();
     this.runtime.close();
     for (const { lane } of this.manager.listLanes()) lane?.close?.();
     await this.store.close();
@@ -881,6 +917,11 @@ export class ReplSession {
     });
   }
 
+  private showAgentActivity({ id, activity }: AgentView, event: LaneEvent): void {
+    if (event.type !== "tool_call" || !this.turn) return;
+    this.screen.setStatus(sanitizeLine(`${id} ${activity}`));
+  }
+
   private notify(notice: string): void {
     const text = sanitizeText(notice);
     if (this.isStarted) this.print(style(this.screen.caps, "warning", `note: ${text}`));
@@ -965,8 +1006,8 @@ export class ReplSession {
       },
       {
         name: "tasks",
-        usage: "/tasks [stop <id>]",
-        summary: "List background commands, or stop one",
+        usage: "/tasks [<id> | stop <id|all>]",
+        summary: "Show agents and background commands, or stop them",
         run: (rest) => this.manageTasks(rest),
       },
       {
@@ -1092,6 +1133,11 @@ export class ReplSession {
   }
 
   private async rewind(direction: "undo" | "redo"): Promise<void> {
+    if (this.agents.hasRunning) {
+      throw new Error(
+        `Agents are still changing the workspace. Wait for them, or use /tasks stop all, before /${direction}.`,
+      );
+    }
     const result = await this.manager[direction]();
     if (!result) {
       throw new Error(
@@ -1121,18 +1167,51 @@ export class ReplSession {
   }
 
   private async manageTasks(rest: string): Promise<void> {
-    const [action, id] = rest.trim().split(/\s+/);
+    const [first = "", id = ""] = rest.trim().split(/\s+/);
+    if (first === "stop" && id) return this.stopTasks(id);
+    if (first === "stop") throw new Error("Usage: /tasks [<id> | stop <id|all>]");
+    if (first) return this.showTask(first);
     const { shells } = this.runtime;
-    if (action === "stop" && id) {
-      const job = await shells.stop(id);
-      this.print(`${job.id} ${shells.describeState(job)}.`);
+    const lines = [
+      ...this.agents.list().map((agent) => {
+        const { description, activity } = agent;
+        return `${this.agents.describe(agent)}: ${description}${activity ? `  [${activity}]` : ""}`;
+      }),
+      ...shells.list().map((job) => `${job.id} ${shells.describeState(job)}: ${job.command}`),
+    ];
+    this.print(lines.map(sanitizeLine).join("\n") || "No agents or background commands.");
+  }
+
+  private async stopTasks(id: string): Promise<void> {
+    const { shells } = this.runtime;
+    const agents = this.agents.list().filter(({ status }) => status === "running");
+    const jobs = shells.list().filter(({ status }) => status === "running");
+    const isWanted = (task: { id: string }): boolean => id === "all" || task.id === id;
+    if (id !== "all" && ![...this.agents.list(), ...shells.list()].some(isWanted)) {
+      throw new Error(`There is no task ${id}. Use /tasks for the list.`);
+    }
+    for (const agent of agents.filter(isWanted)) {
+      this.print(sanitizeLine(`${this.agents.describe(await this.agents.stop(agent.id))}.`));
+    }
+    for (const job of jobs.filter(isWanted)) {
+      this.print(`${job.id} ${shells.describeState(await shells.stop(job.id))}.`);
+    }
+    if (![...agents, ...jobs].some(isWanted)) this.print("Nothing to stop.");
+  }
+
+  private showTask(id: string): void {
+    const agent = this.agents.find(id);
+    const job = this.runtime.shells.list().find((candidate) => candidate.id === id);
+    if (job) {
+      const state = this.runtime.shells.describeState(job);
+      this.print(sanitizeText(`${job.id} ${state}: ${job.command}\nLog: ${job.logPath}`));
       return;
     }
-    if (action) throw new Error("Usage: /tasks [stop <id>]");
-    const lines = shells
-      .list()
-      .map((job) => `${job.id}  ${shells.describeState(job)}  ${sanitizeLine(job.command)}`);
-    this.print(lines.join("\n") || "No background tasks.");
+    if (!agent) throw new Error(`There is no task ${id}. Use /tasks for the list.`);
+    const { description, activity, report, sessionId } = agent;
+    this.print(sanitizeText(`${this.agents.describe(agent)}: ${description}\nSession: ${sessionId}`));
+    if (activity) this.print(sanitizeLine(`Now: ${activity}`));
+    if (report) this.print(renderMarkdown(report, { caps: this.screen.caps }));
   }
 
   private managePermissions(rest: string): void {
@@ -1248,8 +1327,9 @@ export class ReplSession {
         cacheHitRate: requestCount > 0 ? cacheHitRate : undefined,
         warmth: lane.warmth(now),
         warmRemainingMs: lane.lastActiveAt + lane.ttlMs - now,
-        costUsd: isUnpriced ? undefined : totalCostUsd,
+        costUsd: isUnpriced ? undefined : totalCostUsd + this.agents.usage.costUsd,
         pausedBranchId,
+        runningAgents: this.agents.list().filter(({ status }) => status === "running").length,
       },
       { caps: this.screen.caps },
     );
@@ -1637,6 +1717,7 @@ export class ReplSession {
     const percent = (rate: number, requests: number): string =>
       requests === 0 ? "n/a" : `${(rate * 100).toFixed(1)}%`;
     const unpriced = this.countUnpricedRequests();
+    const agents = this.agents.usage;
     const now = this.clock.now();
     const lanes = this.manager.listLanes().flatMap(({ key, lane }) => {
       if (!lane) return [];
@@ -1655,6 +1736,11 @@ export class ReplSession {
       `Output tokens:      ${count(summary.totalOutputTokens)}`,
       `Avoidable misses:   ${count(summary.totalAvoidableMissTokens)} tok (measured on sim lanes only)`,
       `Peak context:       ${count(summary.peakContext)} tok`,
+      ...(agents.requests > 0
+        ? [
+            `Agents:             $${agents.costUsd.toFixed(4)} over ${plural(agents.requests, "request")}, not included above`,
+          ]
+        : []),
       "Lanes:",
       ...lanes,
     ].join("\n");
@@ -1796,6 +1882,11 @@ export async function runHeadless(
     if (!json && result.text) output.write(`${sanitizeText(result.text)}\n`);
     if (exitCode !== 0 && !signal?.aborted) report(result.error ?? `turn ended early: ${result.stopReason}`);
     const sessionId = session?.store.sessionId;
+    const agents = session?.agents.usage;
+    if (agents) {
+      usage.requests += agents.requests;
+      usage.costUsd += agents.costUsd;
+    }
     emit({ type: "result", ok: exitCode === 0, exitCode, sessionId, ...result, usage });
     return exitCode;
   };
@@ -1804,6 +1895,9 @@ export async function runHeadless(
       ...configured,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
+      agentLanes: listReadyLanes(configured.lane),
+      onAgentChange: ({ id, status, description, target, sessionId, usage: cost }) =>
+        emit({ type: "agent", id, status, description, ...target, sessionId, usage: { ...cost } }),
       io: {
         isHeadless: true,
         write: (text) => void log.write(text),
@@ -1943,6 +2037,7 @@ export async function runRepl(
       ...change,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
+      agentLanes: listReadyLanes(configured.lane),
       io,
     });
   process.on("SIGINT", onInterrupt);

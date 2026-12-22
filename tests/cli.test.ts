@@ -582,7 +582,7 @@ describe("ReplSession", () => {
       }),
     });
     await type("build it");
-    expect(await type("/tasks")).toContain("bg_1  running for");
+    expect(await type("/tasks")).toContain("bg_1 running for");
     await new Promise<void>((resolve) => void session.onNotice(resolve));
     output = "";
     await session.runNotices();
