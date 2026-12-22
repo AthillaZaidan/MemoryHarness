@@ -20,6 +20,8 @@ export type BranchEvent = Extract<LaneEvent, { type: "branch_event" }>;
 
 const PRIMARY_ARGUMENTS = [
   "command",
+  "description",
+  "message",
   "path",
   "pattern",
   "ref",
