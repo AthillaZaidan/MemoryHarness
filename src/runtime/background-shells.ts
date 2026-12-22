@@ -293,6 +293,11 @@ export class BackgroundShells {
     return job;
   }
 
+  async stopAll(): Promise<void> {
+    const running = this.list().filter(({ status }) => status === "running");
+    await Promise.all(running.map(({ id }) => this.stop(id)));
+  }
+
   close(): void {
     this.isClosed = true;
     for (const job of this.jobs.values()) {
