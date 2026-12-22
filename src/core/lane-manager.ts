@@ -88,6 +88,7 @@ interface LaneSlot {
   key: string;
   lane?: Lane;
   createLane?: LaneFactory;
+  candidate?: Lane;
 }
 
 interface TurnOutcome {
@@ -174,7 +175,10 @@ export class LaneManager {
       throw new Error("A lane is already active; use switchTo");
     }
     const slot = this.requireSlot(key);
-    slot.lane ??= await this.createFresh(slot);
+    if (!slot.lane) {
+      slot.lane = await this.createFresh(slot);
+      this.adopt(slot.lane);
+    }
     if (this.latestSnapshotId() === undefined && !(await this.captureSnapshot("session_start"))) {
       this.recordUnavailableBaseline();
     }
@@ -302,7 +306,21 @@ export class LaneManager {
     const { artifacts, snapshots } = this.options;
     const previous = slot.lane;
     const resumes = strategy === "resume_delta" && previous !== undefined;
-    const lane = resumes || (previous && isUnused(previous)) ? previous : await this.createFresh(slot);
+    const returnStrategy: ReturnStrategy = resumes ? "resume_delta" : "fresh_capsule";
+    if (opts.signal?.aborted) {
+      return {
+        accepted: false,
+        laneId: previous?.id ?? slot.key,
+        returnStrategy,
+        stopReason: "aborted",
+        text: "",
+        error: "Aborted before the lane started",
+      };
+    }
+    const lane =
+      resumes || (previous && isUnused(previous))
+        ? previous
+        : (slot.candidate ??= await this.createFresh(slot));
     const sources = { store: this.store, artifacts, snapshots, targetKind: lane.kind };
 
     const input: LaneTurnInput = { text };
@@ -333,28 +351,48 @@ export class LaneManager {
       }
     } catch (error) {
       await turn.return({ accepted: false, stopReason: "aborted", text: "" });
+      this.settleRejected(slot, lane);
       throw error;
     }
     const outcome = step.value;
     if (outcome.accepted) {
+      this.adopt(lane);
       slot.lane = lane;
+      if (slot.candidate === lane) slot.candidate = undefined;
       this.store.append({
         kind: "lane_switch",
         fromLaneId: from.id,
         toLaneId: lane.id,
         mode: plan.mode === "switch" && previous && previous !== lane ? "fresh_after_switch" : plan.mode,
-        returnStrategy: resumes ? "resume_delta" : "fresh_capsule",
+        returnStrategy,
         capsuleRef: input.capsuleRef,
         lastSeenSeq: lane.lastSeenSeq,
         snapshotId: this.latestSnapshotId() ?? "none",
       });
+    } else {
+      this.settleRejected(slot, lane);
     }
     return {
       ...outcome,
       laneId: lane.id,
-      returnStrategy: resumes ? "resume_delta" : "fresh_capsule",
+      returnStrategy,
       capsuleRef: input.capsuleRef,
     };
+  }
+
+  private settleRejected(slot: LaneSlot, lane: Lane): void {
+    if (slot.candidate !== lane || !this.hasCalledTools(lane)) return;
+    this.adopt(lane);
+    slot.candidate = undefined;
+  }
+
+  private hasCalledTools(lane: Lane): boolean {
+    return this.store
+      .getRecords()
+      .some(
+        (record) =>
+          record.kind === "turn_event" && record.type === "tool_call" && record.laneId === lane.id,
+      );
   }
 
   private async *drive(
@@ -455,13 +493,12 @@ export class LaneManager {
     const used = new Set(
       this.store
         .getRecords()
-        .flatMap((record) => (record.kind === "lane_create" ? [record.laneId] : [])),
+        .flatMap((record) => ("laneId" in record ? [record.laneId] : [])),
     );
     let number = 1;
     while (used.has(`${slot.key}_${number}`)) number += 1;
     const lane = await slot.createLane(`${slot.key}_${number}`);
     if (used.has(lane.id)) throw new Error(`createLane for ${slot.key} reused lane id ${lane.id}`);
-    this.adopt(lane);
     return lane;
   }
 

@@ -245,6 +245,71 @@ describe("switchTo", () => {
     },
   );
 
+  test.each(["error", "throw", "listener"] as const)(
+    "a first turn failing by %s leaves no orphan lane and is retried in place",
+    async (failure) => {
+      const { manager } = await makeManager();
+      let script: Script = failure === "listener" ? "ok" : failure;
+      manager.register("c", {
+        createLane: (laneId) => {
+          const lane = factory(laneId);
+          lane.script = script;
+          return lane;
+        },
+      });
+      const fail = () => {
+        throw new Error("ui");
+      };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const switching = manager.switchTo("c", failure === "listener" ? { onEvent: fail } : {});
+        if (failure === "listener") await expect(switching).rejects.toThrow("ui");
+        else expect((await switching).accepted).toBe(false);
+      }
+      expect(manager.activeKey).toBe("a");
+      expect(manager.getLane("c")).toBeUndefined();
+      expect(records("lane_create").map((record) => record.laneId)).toEqual(["a"]);
+      expect(records("lane_switch")).toHaveLength(0);
+      expect(created).toHaveLength(1);
+      created[0]!.script = "ok";
+      expect(await manager.switchTo("c")).toMatchObject({ accepted: true, laneId: "c_1" });
+      expect(records("lane_create").map((record) => record.laneId)).toEqual(["a", "c_1"]);
+    },
+  );
+
+  test("a failed first turn that called tools stays on record and is not reused", async () => {
+    const { manager } = await makeManager();
+    manager.register("c", {
+      createLane: (laneId) => {
+        const lane = factory(laneId);
+        if (created.length === 1) {
+          lane.script = "error";
+          lane.during = () => {
+            store.append({
+              kind: "turn_event",
+              laneId,
+              turnId: "t1",
+              type: "tool_call",
+              toolCallId: "c1",
+              toolName: "run_shell",
+            });
+          };
+        }
+        return lane;
+      },
+    });
+    expect((await manager.switchTo("c")).accepted).toBe(false);
+    expect(records("lane_create").map((record) => record.laneId)).toEqual(["a", "c_1"]);
+    expect(await manager.switchTo("c")).toMatchObject({ accepted: true, laneId: "c_2" });
+  });
+
+  test("an already aborted switch creates no lane", async () => {
+    const { manager } = await makeManager();
+    const result = await manager.switchTo("b", { signal: AbortSignal.abort() });
+    expect(result).toMatchObject({ accepted: false, stopReason: "aborted" });
+    expect(created).toHaveLength(0);
+    expect(records("snapshot_record")).toHaveLength(2);
+  });
+
   test("pending tool_use blocks switching and borrowing", async () => {
     let pending = true;
     const { manager } = await makeManager({ hasPendingToolUse: () => pending });
