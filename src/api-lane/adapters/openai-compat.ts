@@ -1,9 +1,16 @@
 import { createHash } from "node:crypto";
+import {
+  isImageType,
+  loadAll,
+  PDF_MEDIA_TYPE,
+  type LoadMedia,
+} from "../../core/media-store.js";
 import type {
   AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
+  MediaBlock,
   ProviderAdapter,
   ProviderProfile,
 } from "../../core/types.js";
@@ -58,6 +65,16 @@ export interface OpenAICompatAdapterOptions {
   sessionId?: string;
   sendPromptCacheKey?: boolean;
   timeoutMs?: number;
+  supportsImages?: () => Promise<boolean>;
+}
+
+function buildMedia(media: readonly MediaBlock[] | undefined, load: LoadMedia | undefined) {
+  return loadAll(media, load).map(({ mediaType, data, name = "document.pdf" }) => {
+    const url = `data:${mediaType};base64,${data}`;
+    return isImageType(mediaType)
+      ? { type: "image_url", image_url: { url } }
+      : { type: "file", file: { filename: name, file_data: url } };
+  });
 }
 
 function parseToolArguments(value: unknown): Record<string, unknown> {
@@ -184,6 +201,11 @@ export class OpenAICompatAdapter implements ProviderAdapter {
     return estimateTokensByLength(text);
   }
 
+  supportsMedia(mediaType: string): boolean | Promise<boolean> {
+    if (mediaType === PDF_MEDIA_TYPE) return this.keyVariable !== undefined;
+    return this.options.supportsImages?.() ?? true;
+  }
+
   formatRequest(params: Parameters<ProviderAdapter["formatRequest"]>[0]): AdapterRequest {
     const sendsEffort = params.effort !== "" && this.options.sendReasoningEffort !== false;
     const body = {
@@ -208,7 +230,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
         : {}),
       messages: [
         ...(params.systemPrompt ? [{ role: this.systemRole, content: params.systemPrompt }] : []),
-        ...params.nodes.flatMap((node) => this.buildMessages(node)),
+        ...params.nodes.flatMap((node) => this.buildMessages(node, params.loadMedia)),
       ],
     };
     return { ...params, serializedPayload: JSON.stringify(body) };
@@ -304,7 +326,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
     return `mh_${digest.digest("hex").slice(0, 32)}`;
   }
 
-  private buildMessages(node: ContextNode): unknown[] {
+  private buildMessages(node: ContextNode, load: LoadMedia | undefined): unknown[] {
     if (node.rawProviderBlocks.length > 0) return node.rawProviderBlocks;
     const { text, toolCalls = [], toolResults = [] } = node.irView;
     if (node.role === "assistant") {
@@ -323,7 +345,11 @@ export class OpenAICompatAdapter implements ProviderAdapter {
       tool_call_id: result.toolUseId,
       content: result.content,
     }));
-    if (text || toolResults.length === 0) {
+    const attached = [...toolResults, node.irView].flatMap(({ media }) => buildMedia(media, load));
+    if (attached.length > 0) {
+      const caption = text || "These are the files from the tool results above.";
+      messages.push({ role: "user", content: [...attached, { type: "text", text: caption }] });
+    } else if (text || toolResults.length === 0) {
       const isSystem = node.role === "system" || node.role === "developer";
       messages.push({ role: isSystem ? this.systemRole : "user", content: text });
     }
