@@ -231,6 +231,7 @@ export class TelemetryTracker {
       cacheWrite: params.usage.cacheWrite,
       cacheRead: params.usage.cacheRead,
       outputTokens: params.usage.outputTokens,
+      contextTokens: params.usage.contextTokens,
       ttftMs: params.ttftMs ?? params.usage.ttftMs ?? 0,
       costUsd,
       avoidableMissTokens: params.avoidableMissTokens ?? 0,
