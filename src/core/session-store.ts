@@ -44,6 +44,7 @@ const FSYNC_KINDS: ReadonlySet<SessionRecord["kind"]> = new Set([
   "branch_close",
   "lane_switch",
   "epoch_compact",
+  "rewind",
 ] as const);
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
@@ -477,6 +478,41 @@ export function recordsOfKind<K extends SessionRecord["kind"]>(
 ): readonly RecordOfKind<K>[] {
   if (store instanceof FileSessionStore) return store.getRecordsByKind(kind);
   return store.getRecords().filter((record): record is RecordOfKind<K> => record.kind === kind);
+}
+
+const CONVERSATION_KINDS: ReadonlySet<SessionRecord["kind"]> = new Set([
+  "turn_event",
+  "node_append",
+  "head_move",
+  "branch_open",
+  "branch_close",
+  "epoch_compact",
+  "lane_update",
+]);
+
+export function withoutUndoneTurns<T extends SessionRecord>(
+  records: readonly T[],
+  rewinds: readonly RecordOfKind<"rewind">[] = records.filter(
+    (record): record is T & RecordOfKind<"rewind"> => record.kind === "rewind",
+  ),
+): readonly T[] {
+  if (rewinds.length === 0) return records;
+  const undone = new Map<string, RecordOfKind<"rewind">>();
+  for (const rewind of rewinds) {
+    if (rewind.direction === "undo") undone.set(rewind.turn, rewind);
+    else undone.delete(rewind.turn);
+  }
+  const ranges = [...undone.values()];
+  if (ranges.length === 0) return records;
+  return records.filter(
+    ({ kind, seq }) =>
+      !CONVERSATION_KINDS.has(kind) ||
+      !ranges.some(({ fromSeq, toSeq }) => seq >= fromSeq && seq <= toSeq),
+  );
+}
+
+export function visibleRecords(store: SessionStore): readonly SessionRecord[] {
+  return withoutUndoneTurns(store.getRecords(), recordsOfKind(store, "rewind"));
 }
 
 export function recordsOfLane(store: SessionStore, laneId: string): readonly SessionRecord[] {
