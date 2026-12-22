@@ -28,11 +28,11 @@ const isMarked = (message: { content: { cache_control?: unknown }[] }) =>
 const markers = (payload: string) => payload.split('"cache_control"').length - 1;
 
 describe("AnthropicAdapter.formatRequest", () => {
-  test("places tools, fork, previous, and tail breakpoints and never exceeds four", () => {
+  test("places system, fork, previous, and tail breakpoints and never exceeds four", () => {
     const { request, body } = format(turns(9), "n3");
     expect(markers(request.serializedPayload)).toBe(4);
-    expect(body.tools.at(-1).cache_control).toEqual({ type: "ephemeral" });
-    expect(body.system[0].cache_control).toBeUndefined();
+    expect(body.system.at(-1).cache_control).toEqual({ type: "ephemeral" });
+    expect(body.tools.at(-1).cache_control).toBeUndefined();
     expect(body.messages.flatMap((m: never, i: number) => (isMarked(m) ? [i] : []))).toEqual([
       3, 7, 8,
     ]);
@@ -47,14 +47,14 @@ describe("AnthropicAdapter.formatRequest", () => {
     expect(markers(format(turns(1)).request.serializedPayload)).toBe(2);
   });
 
-  test("marks system when no tools are declared", () => {
+  test("marks tools when no system prompt is declared", () => {
     const request = new AnthropicAdapter().formatRequest({
       ...requestParams(turns(1), MODEL),
-      tools: [],
+      systemPrompt: "",
     });
     const body = JSON.parse(request.serializedPayload);
-    expect(body.tools).toBeUndefined();
-    expect(body.system[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(body.system).toBeUndefined();
+    expect(body.tools.at(-1).cache_control).toEqual({ type: "ephemeral" });
   });
 
   test("replays native blocks verbatim without mutating them", () => {

@@ -115,7 +115,7 @@ export class AnthropicAdapter implements ProviderAdapter {
       }),
     );
 
-    const staticBlocks = tools.length > 0 ? tools : system;
+    const staticBlocks = system.length > 0 ? system : tools;
     if (staticBlocks.length > 0) staticBlocks.push(withCacheControl(staticBlocks.pop()));
     const forkIndex = forkNodeId ? nodes.findIndex((node) => node.nodeId === forkNodeId) : -1;
     for (const index of new Set([forkIndex, nodes.length - 2, nodes.length - 1])) {
