@@ -32,10 +32,11 @@ export class InteractivePermissionPolicy implements PermissionPolicy {
 
   async check(req: PermissionRequest): Promise<PermissionDecision> {
     if (AUTO_ALLOWED_TOOLS.has(req.toolName)) return "allow";
-    if (this.sessionAllowed.has(req.toolName)) return "allow_session";
+    const scope = req.grantScope ?? req.toolName;
+    if (this.sessionAllowed.has(scope)) return "allow_session";
     const decision = await this.prompt(req);
     if (decision === "allow_session") {
-      this.sessionAllowed.add(req.toolName);
+      this.sessionAllowed.add(scope);
       return decision;
     }
     return decision === "allow" ? "allow" : "deny";
@@ -61,6 +62,13 @@ export class WorkspaceEscapeError extends Error {
   }
 }
 
+export class ProtectedPathError extends Error {
+  constructor(targetPath: string) {
+    super(`Path ${JSON.stringify(targetPath)} is inside a .git directory and cannot be modified`);
+    this.name = "ProtectedPathError";
+  }
+}
+
 function pathEntryExists(target: string): boolean {
   try {
     lstatSync(target);
@@ -75,6 +83,36 @@ function pathEntryExists(target: string): boolean {
 export function isPathInside(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function hasGitSegment(root: string, candidate: string): boolean {
+  return path
+    .relative(root, candidate)
+    .split(path.sep)
+    .some((segment) => segment.toLowerCase() === ".git");
+}
+
+function isInsideLinkedGitDirectory(root: string, candidate: string): boolean {
+  try {
+    return isPathInside(realpathSync(path.join(root, ".git")), candidate);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+export function assertWritableWorkspacePath(workspaceRoot: string, targetPath: string): string {
+  const resolved = assertWithinWorkspace(workspaceRoot, targetPath);
+  const realRoot = realpathSync(workspaceRoot);
+  if (
+    hasGitSegment(realRoot, path.resolve(realRoot, targetPath)) ||
+    hasGitSegment(realRoot, resolved) ||
+    isInsideLinkedGitDirectory(realRoot, resolved)
+  ) {
+    throw new ProtectedPathError(targetPath);
+  }
+  return resolved;
 }
 
 export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {

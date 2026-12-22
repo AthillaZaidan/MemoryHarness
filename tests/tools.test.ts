@@ -141,6 +141,20 @@ describe("edit_file", () => {
     expect(existsSync(path.join(base, "evil.ts"))).toBe(false);
   });
 
+  test("never writes inside .git, even through a symlink", async () => {
+    mkdirSync(path.join(root, ".git/hooks"), { recursive: true });
+    writeFileSync(path.join(root, ".git/config"), "original");
+    symlinkSync(path.join(root, ".git"), path.join(root, "alias"));
+    for (const target of [".git/config", "alias/config"]) {
+      const result = await run("edit_file", { path: target, oldString: "original", newString: "x" });
+      expect(result.rawText).toContain(".git directory");
+    }
+    await run("edit_file", { path: "alias/hooks/pre-commit", oldString: "", newString: "x" });
+    expect(content(".git/config")).toBe("original");
+    expect(existsSync(path.join(root, ".git/hooks/pre-commit"))).toBe(false);
+    expect((await run("read_file", { path: ".git/config" })).rawText).toBe("original");
+  });
+
   test("refuses to corrupt files that are not valid UTF-8", async () => {
     writeFileSync(path.join(root, "latin.txt"), Buffer.from([0x61, 0xe9, 0x62]));
     const result = await run("edit_file", { path: "latin.txt", oldString: "a", newString: "b" });

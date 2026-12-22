@@ -3,7 +3,11 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, renameSync, writeSync } from "node:fs";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { assertWithinWorkspace, sanitizeShellEnv } from "../core/permissions.js";
+import {
+  assertWithinWorkspace,
+  assertWritableWorkspacePath,
+  sanitizeShellEnv,
+} from "../core/permissions.js";
 import type { PermissionPolicy, ToolCall, ToolDefinition } from "../core/types.js";
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
@@ -357,9 +361,9 @@ export class CodingTools {
     const oldString = requireText(args, "oldString", true);
     const newString = requireText(args, "newString", true);
     const replaceAll = optionalFlag(args, "replaceAll");
-    this.resolvePath(target);
+    assertWritableWorkspacePath(this.options.workspaceRoot, target);
     await this.authorize("edit_file", target, "Modify a workspace file", args);
-    const resolved = this.resolvePath(target);
+    const resolved = assertWritableWorkspacePath(this.options.workspaceRoot, target);
     const relative = this.relativePath(resolved);
 
     if (oldString === "") {

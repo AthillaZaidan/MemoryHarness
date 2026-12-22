@@ -6,7 +6,9 @@ import {
   AllowAllPermissionPolicy,
   DenyAllPermissionPolicy,
   InteractivePermissionPolicy,
+  ProtectedPathError,
   WorkspaceEscapeError,
+  assertWritableWorkspacePath,
   assertWithinWorkspace,
   sanitizeShellEnv,
 } from "../src/core/permissions.js";
@@ -44,6 +46,18 @@ describe("permission policies", () => {
     expect(await policy.check(request("edit_file"))).toBe("allow");
     expect(await policy.check(request("edit_file"))).toBe("deny");
     expect(asked).toEqual(["run_shell", "edit_file", "edit_file"]);
+  });
+
+  test("limits a session grant to its scope", async () => {
+    const { policy, asked } = scripted("allow_session", "deny", "allow_session");
+    const scoped = (toolName: string, grantScope: string) =>
+      policy.check({ ...request(toolName), grantScope });
+    expect(await scoped("run_shell", "run_shell:ls")).toBe("allow_session");
+    expect(await scoped("run_shell", "run_shell:ls")).toBe("allow_session");
+    expect(await scoped("run_shell", "run_shell:rm -rf .")).toBe("deny");
+    expect(await scoped("edit_file", "edit_file:/work")).toBe("allow_session");
+    expect(await scoped("edit_file", "edit_file:/work")).toBe("allow_session");
+    expect(asked).toEqual(["run_shell", "run_shell", "edit_file"]);
   });
 
   test("prompts for unknown tools", async () => {
@@ -105,6 +119,45 @@ describe("assertWithinWorkspace", () => {
     ]) {
       expect(() => assertWithinWorkspace(root, target)).toThrow(WorkspaceEscapeError);
     }
+  });
+});
+
+describe("assertWritableWorkspacePath", () => {
+  let root: string;
+
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(path.join(tmpdir(), "mh-git-")));
+    mkdirSync(path.join(root, ".git/hooks"), { recursive: true });
+    mkdirSync(path.join(root, "linked/gitdata"), { recursive: true });
+    symlinkSync(path.join(root, ".git"), path.join(root, "alias"));
+    symlinkSync(path.join(root, "linked/gitdata"), path.join(root, "linked/.git"));
+  });
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  test("rejects .git components, including through symlinks", () => {
+    for (const target of [
+      ".git",
+      ".git/config",
+      ".GIT/config",
+      "nested/.git/hooks/pre-commit",
+      "alias/hooks/pre-commit",
+      "linked/.git/config",
+      path.join(root, ".git/config"),
+    ]) {
+      expect(() => assertWritableWorkspacePath(root, target)).toThrow(ProtectedPathError);
+    }
+    expect(() => assertWritableWorkspacePath(path.join(root, "linked"), "gitdata/config")).toThrow(
+      ProtectedPathError,
+    );
+  });
+
+  test("allows similar names and leaves reads unaffected", () => {
+    for (const target of [".gitignore", ".github/ci.yml", "a.git/x", ".git/../a.ts"]) {
+      expect(assertWritableWorkspacePath(root, target)).toBe(path.join(root, target));
+    }
+    expect(assertWithinWorkspace(root, ".git/config")).toBe(path.join(root, ".git/config"));
+    expect(() => assertWritableWorkspacePath(root, "../x")).toThrow(WorkspaceEscapeError);
   });
 });
 
