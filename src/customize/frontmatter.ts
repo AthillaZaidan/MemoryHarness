@@ -82,13 +82,3 @@ export function readText(
   const text = Array.isArray(value) ? value.join(", ") : value;
   return typeof text === "string" && text.trim() ? text.trim() : undefined;
 }
-
-export function readNames(
-  { attributes }: Pick<MarkdownDocument, "attributes">,
-  key: string,
-): string[] | undefined {
-  const value = attributes[key];
-  if (Array.isArray(value)) return [...value];
-  if (typeof value !== "string") return undefined;
-  return value.split(/[\s,]+/).filter(Boolean);
-}

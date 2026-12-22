@@ -8,7 +8,7 @@ import { ReplSession, type ReplSessionOptions } from "../src/cli/repl.js";
 import { AllowAllPermissionPolicy, DenyAllPermissionPolicy } from "../src/core/permissions.js";
 import type { AdapterRequest } from "../src/core/types.js";
 import { renderCommand, splitArguments } from "../src/customize/commands.js";
-import { parseMarkdownDocument, readNames, readText } from "../src/customize/frontmatter.js";
+import { parseMarkdownDocument, readText } from "../src/customize/frontmatter.js";
 import { loadCustomizations } from "../src/customize/index.js";
 import { createSkillTool, describeSkills, type Skill } from "../src/customize/skills.js";
 import { buildSystemPrompt } from "../src/runtime/system-prompt.js";
@@ -78,7 +78,7 @@ describe("frontmatter", () => {
       wrapped: "starts here and ends here",
     });
     expect(document.body).toBe("# Body\n---\nrest");
-    expect(readNames(document, "items")).toEqual(["one", "two"]);
+    expect(readText(document, "items")).toBe("one, two");
     expect(readText(document, "flag")).toBeUndefined();
   });
 
