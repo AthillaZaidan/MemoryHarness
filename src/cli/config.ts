@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parsePermissionRules, type PermissionRule } from "../core/permission-rules.js";
 import type { PermissionMode, PricingEntry } from "../core/types.js";
+import { SEARCH_PROVIDERS, type SearchSettings } from "../web/search.js";
 import { isLaneKind, type LaneKind } from "./repl.js";
 import type { Theme } from "./ui/caps.js";
 import { sanitizeLine, truncateWidth } from "./ui/width.js";
@@ -21,6 +22,7 @@ export interface WorkspaceConfig {
 export interface UserConfig extends WorkspaceConfig {
   permission?: PermissionMode;
   pricing?: Record<string, PricingEntry>;
+  search?: SearchSettings;
 }
 
 export interface LoadedConfig {
@@ -77,6 +79,16 @@ function isPricingEntry(value: unknown): boolean {
   );
 }
 
+function isSearchSettings(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  const { provider, url, ...rest } = value;
+  return (
+    Object.keys(rest).length === 0 &&
+    (provider === undefined || (SEARCH_PROVIDERS as readonly unknown[]).includes(provider)) &&
+    (url === undefined || (typeof url === "string" && /^https?:\/\//.test(url)))
+  );
+}
+
 const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
   lane: {
     expected: "a lane name",
@@ -110,6 +122,10 @@ const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
   pricing: {
     expected: "an object of complete pricing entries keyed by model id",
     accepts: (value) => isObject(value) && Object.values(value).every(isPricingEntry),
+  },
+  search: {
+    expected: `a provider (${SEARCH_PROVIDERS.join(", ")}) and, for searxng, a url`,
+    accepts: isSearchSettings,
   },
 };
 
