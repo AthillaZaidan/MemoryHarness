@@ -1028,6 +1028,12 @@ export class ReplSession {
         run: (rest) => this.manageTasks(rest),
       },
       {
+        name: "mcp",
+        usage: "/mcp [trust|login|logout|restart|tools <name>]",
+        summary: "Show the MCP servers, approve them, or sign in to them",
+        run: (rest) => this.manageMcp(rest),
+      },
+      {
         name: "skills",
         usage: "/skills",
         summary: "List the skills that the model and you can start",
@@ -1229,6 +1235,63 @@ export class ReplSession {
     this.print(sanitizeText(`${this.agents.describe(agent)}: ${description}\nSession: ${sessionId}`));
     if (activity) this.print(sanitizeLine(`Now: ${activity}`));
     if (report) this.print(renderMarkdown(report, { caps: this.screen.caps }));
+  }
+
+  private async manageMcp(rest: string): Promise<void> {
+    const { mcp } = this.options;
+    const { caps } = this.screen;
+    const [action, name] = rest.trim().split(/\s+/);
+    const show = (servers: readonly McpServerView[]): void =>
+      this.print(renderMcpServers(servers, caps));
+    if (!action) return show(mcp?.list() ?? []);
+    if (!mcp || !name) throw new Error(MCP_USAGE);
+    switch (action) {
+      case "tools": {
+        const server = mcp.list().find(({ config }) => config.name === name);
+        if (!server) throw new Error(`There is no MCP server "${name}".`);
+        return this.print(renderMcpTools(server, caps));
+      }
+      case "trust": {
+        const trusted = await this.withStatus("connecting", () => mcp.trust(name));
+        if (trusted.length === 0) throw new Error(`No MCP server "${name}" is waiting for approval.`);
+        return show(trusted);
+      }
+      case "restart":
+        return show([await this.withStatus("connecting", () => mcp.restart(name))]);
+      case "logout":
+        return this.print(
+          (await mcp.signOut(name)) ? `Signed out of ${name}.` : `${name} has no saved sign-in.`,
+        );
+      case "login":
+        return show([await this.signInToMcp(mcp, name)]);
+      default:
+        throw new Error(MCP_USAGE);
+    }
+  }
+
+  private async signInToMcp(mcp: McpHub, name: string): Promise<McpServerView> {
+    const pending = new AbortController();
+    this.turn = pending;
+    try {
+      return await signInFromTerminal(mcp, name, {
+        print: (text) => this.print(text),
+        ask: this.isInteractive
+          ? (question, signal) => this.withPrompt(() => this.io.ask(question, signal))
+          : undefined,
+        signal: pending.signal,
+      });
+    } finally {
+      this.turn = undefined;
+    }
+  }
+
+  private async withStatus<T>(status: string, run: () => Promise<T>): Promise<T> {
+    this.screen.setStatus(status);
+    try {
+      return await run();
+    } finally {
+      this.screen.setStatus(undefined);
+    }
   }
 
   private managePermissions(rest: string): void {
