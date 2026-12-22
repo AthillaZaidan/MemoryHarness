@@ -16,6 +16,7 @@ import {
 } from "../api-lane/factory.js";
 import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
+import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
 import {
   LaneManager,
   type ReturnStrategy,
@@ -271,9 +272,17 @@ function createAdapter(request: CreateLaneRequest, endpoint: string | undefined)
         systemRole: "system",
         sendReasoningEffort: false,
       });
-    default:
-      throw new Error(`Lane ${kind} does not use an API adapter`);
+    case "claude-cli":
+      return createClaudeCliAdapter({ cwd: store.projectRoot, modelId });
+    case "agy-cli":
+      return createAgyCliAdapter({ cwd: store.projectRoot, modelId });
   }
+}
+
+function hasNativeCliLane({ store, laneId }: CreateLaneRequest): boolean {
+  return recordsOf(store, "lane_create").some(
+    (record) => record.laneId === laneId && record.laneKind === "cli",
+  );
 }
 
 function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
@@ -284,7 +293,7 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
-  if (isCliLaneKind(kind)) {
+  if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
       id: laneId,
