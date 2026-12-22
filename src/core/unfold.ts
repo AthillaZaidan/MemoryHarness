@@ -1,3 +1,4 @@
+import { indexView, type IndexedView } from "./artifact-store.js";
 import type { ArtifactStore, ArtifactView, UnfoldArgs, UnfoldResult } from "./types.js";
 
 export const DEFAULT_UNFOLD_MAX_CHARS = 8192;
@@ -64,11 +65,43 @@ export function sliceUtf16Safe(
   return { slice: text.slice(start, end), start, end };
 }
 
-function buildOutline(lines: readonly string[], totalChars: number, view: ArtifactView): string {
-  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+class ViewLines {
+  private readonly indexed: IndexedView;
+
+  constructor(indexed: IndexedView) {
+    this.indexed = indexed;
+  }
+
+  get length(): number {
+    return this.indexed.lineStarts.length;
+  }
+
+  at(index: number): string {
+    const { text, lineStarts } = this.indexed;
+    const end = index + 1 < lineStarts.length ? lineStarts[index + 1]! - 1 : text.length;
+    return text.slice(lineStarts[index]!, end);
+  }
+}
+
+interface IndexedArtifactStore extends ArtifactStore {
+  readIndexedView(ref: string): Promise<IndexedView>;
+}
+
+function supportsIndexedViews(store: ArtifactStore): store is IndexedArtifactStore {
+  return typeof (store as Partial<IndexedArtifactStore>).readIndexedView === "function";
+}
+
+function buildOutline(lines: ViewLines, totalChars: number, view: ArtifactView): string {
+  let firstNonEmptyIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines.at(i).trim().length > 0) {
+      firstNonEmptyIdx = i;
+      break;
+    }
+  }
   let lastNonEmptyIdx = -1;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (lines[i]!.trim().length > 0) {
+    if (lines.at(i).trim().length > 0) {
       lastNonEmptyIdx = i;
       break;
     }
@@ -85,10 +118,10 @@ function buildOutline(lines: readonly string[], totalChars: number, view: Artifa
     `lines: ${lines.length}, chars: ${totalChars}, view: ${view}`,
   ];
   if (firstNonEmptyIdx !== -1) {
-    parts.push(`first: L${firstNonEmptyIdx + 1}: ${clip(lines[firstNonEmptyIdx]!)}`);
+    parts.push(`first: L${firstNonEmptyIdx + 1}: ${clip(lines.at(firstNonEmptyIdx))}`);
   }
   if (lastNonEmptyIdx !== -1 && lastNonEmptyIdx !== firstNonEmptyIdx) {
-    parts.push(`last: L${lastNonEmptyIdx + 1}: ${clip(lines[lastNonEmptyIdx]!)}`);
+    parts.push(`last: L${lastNonEmptyIdx + 1}: ${clip(lines.at(lastNonEmptyIdx))}`);
   }
   return parts.join("\n");
 }
@@ -96,7 +129,7 @@ function buildOutline(lines: readonly string[], totalChars: number, view: Artifa
 function formatRangeRead(
   ref: string,
   view: ArtifactView,
-  lines: readonly string[],
+  lines: ViewLines,
   totalChars: number,
   startLine: number,
   endLine: number,
@@ -121,7 +154,7 @@ function formatRangeRead(
   let nextCharOffset: number | undefined;
 
   for (let lineNum = startLine; lineNum <= endLine; lineNum += 1) {
-    const lineText = lines[lineNum - 1]!;
+    const lineText = lines.at(lineNum - 1);
     const offset = lineNum === startLine ? alignUtf16Start(lineText, charOffset) : 0;
     const isLongLine = lineText.length > LONG_LINE_THRESHOLD || offset > 0;
     const prefix = isLongLine && offset > 0 ? `L${lineNum}@${offset}: ` : `L${lineNum}: `;
@@ -189,7 +222,7 @@ function formatRangeRead(
 function formatPatternSearch(
   ref: string,
   view: ArtifactView,
-  lines: readonly string[],
+  lines: ViewLines,
   totalChars: number,
   pattern: string,
   startLine: number,
@@ -208,7 +241,7 @@ function formatPatternSearch(
   const LONG_WINDOW_RADIUS = 160;
 
   for (let lineNum = startLine; lineNum <= endLine; lineNum += 1) {
-    const lineText = lines[lineNum - 1]!;
+    const lineText = lines.at(lineNum - 1);
     const lowerLine = lineText.toLowerCase();
     let searchFrom = lineNum === startLine ? alignUtf16Start(lineText, charOffset) : 0;
 
@@ -329,10 +362,12 @@ export async function executeUnfold(
     throw new Error(`Unknown artifact ref: "${args.ref}"`);
   }
 
-  const viewText = await store.readViewText(args.ref);
-  const lines = viewText.length === 0 ? [] : viewText.split("\n");
+  const indexed = supportsIndexedViews(store)
+    ? await store.readIndexedView(args.ref)
+    : indexView(await store.readViewText(args.ref));
+  const lines = new ViewLines(indexed);
   const totalLines = lines.length;
-  const totalChars = viewText.length;
+  const totalChars = indexed.text.length;
 
   const startLine = Math.max(1, Math.floor(args.startLine ?? 1));
   const endLine =

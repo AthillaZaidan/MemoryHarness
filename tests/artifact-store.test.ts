@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  ArtifactViewCache,
   FileArtifactStore,
   formatJsonTokenPretty,
+  indexView,
   renderArtifactView,
   stripAnsiAndCr,
 } from "../src/core/artifact-store.js";
@@ -112,6 +114,51 @@ describe("formatJsonTokenPretty", () => {
     const raw = `${"[".repeat(depth)}${numbers}${"]".repeat(depth)}`;
     expect(formatJsonTokenPretty(raw)).toBeNull();
     expect(formatJsonTokenPretty(`[${numbers}]`)?.split("\n").length).toBe(5_002);
+  });
+});
+
+describe("indexView", () => {
+  test("records line starts matching a newline split", () => {
+    for (const text of ["", "a", "a\n", "\n\n", "one\ntwo\n\nfour"]) {
+      const expected = text === "" ? [] : text.split("\n");
+      const { lineStarts } = indexView(text);
+      expect(lineStarts.length).toBe(expected.length);
+      expected.forEach((line, i) => {
+        expect(text.startsWith(line, lineStarts[i])).toBe(true);
+        expect(i === 0 || text[lineStarts[i]! - 1] === "\n").toBe(true);
+      });
+    }
+  });
+});
+
+describe("ArtifactViewCache", () => {
+  const fingerprint = { size: 1, mtimeMs: 1, sha256: "a" };
+
+  test("evicts least recently used views once the byte limit is exceeded", () => {
+    const view = indexView("x".repeat(100));
+    const cost = 204;
+    const cache = new ArtifactViewCache(cost * 2);
+    cache.set("out_1", fingerprint, view);
+    cache.set("out_2", fingerprint, view);
+    expect(cache.get("out_1", fingerprint)).toBe(view);
+    cache.set("out_3", fingerprint, view);
+    expect(cache.get("out_2", fingerprint)).toBeUndefined();
+    expect(cache.get("out_1", fingerprint)).toBe(view);
+    expect(cache.get("out_3", fingerprint)).toBe(view);
+    expect(cache.bytes).toBe(cost * 2);
+
+    cache.set("out_4", fingerprint, indexView("x".repeat(1_000)));
+    expect(cache.get("out_4", fingerprint)).toBeUndefined();
+    expect(cache.bytes).toBe(cost * 2);
+  });
+
+  test("drops a view when any fingerprint field differs", () => {
+    for (const change of [{ size: 2 }, { mtimeMs: 2 }, { sha256: "b" }]) {
+      const cache = new ArtifactViewCache();
+      cache.set("out_1", fingerprint, indexView("text"));
+      expect(cache.get("out_1", { ...fingerprint, ...change })).toBeUndefined();
+      expect(cache.bytes).toBe(0);
+    }
   });
 });
 
@@ -237,6 +284,23 @@ describe("FileArtifactStore", () => {
     });
     writeFileSync(artifacts.resolveSafePath(entry.ref), "tampered content\n", "utf8");
     await expect(artifacts.readViewText(entry.ref)).rejects.toThrow(/tampering|mismatch/i);
+  });
+
+  test("detects tampering behind a warm cache even when size and mtime are restored", async () => {
+    const artifacts = new FileArtifactStore(createMockStore(createTempDir()));
+    const entry = await artifacts.writeArtifact({
+      kind: "output",
+      view: "text",
+      content: "original\n",
+    });
+    const path = artifacts.resolveSafePath(entry.ref);
+    const fixedTime = new Date("2026-01-01T00:00:00.000Z");
+    utimesSync(path, fixedTime, fixedTime);
+    expect(await artifacts.readViewText(entry.ref)).toBe("original\n");
+
+    writeFileSync(path, "tampered\n", "utf8");
+    utimesSync(path, fixedTime, fixedTime);
+    await expect(artifacts.readViewText(entry.ref)).rejects.toThrow(/tampering/i);
   });
 
   test("restores ledger entries and counters when reopened from SessionStore", async () => {

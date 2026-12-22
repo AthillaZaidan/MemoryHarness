@@ -6,6 +6,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -396,6 +397,89 @@ export function countLines(text: string): number {
   return count;
 }
 
+export interface IndexedView {
+  readonly text: string;
+  readonly lineStarts: Uint32Array;
+}
+
+export function indexView(text: string): IndexedView {
+  const lineStarts = new Uint32Array(countLines(text));
+  let newline = -1;
+  for (let line = 1; line < lineStarts.length; line += 1) {
+    newline = text.indexOf("\n", newline + 1);
+    lineStarts[line] = newline + 1;
+  }
+  return { text, lineStarts };
+}
+
+export interface ViewFingerprint {
+  size: number;
+  mtimeMs: number;
+  sha256: string;
+}
+
+export const VIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+export class ArtifactViewCache {
+  private readonly maxBytes: number;
+  private readonly slots = new Map<
+    string,
+    { fingerprint: ViewFingerprint; view: IndexedView; cost: number }
+  >();
+  private usedBytes = 0;
+
+  constructor(maxBytes: number = VIEW_CACHE_MAX_BYTES) {
+    this.maxBytes = maxBytes;
+  }
+
+  get bytes(): number {
+    return this.usedBytes;
+  }
+
+  get(ref: string, fingerprint: ViewFingerprint): IndexedView | undefined {
+    const slot = this.slots.get(ref);
+    if (slot === undefined) {
+      return undefined;
+    }
+    const cached = slot.fingerprint;
+    if (
+      cached.size !== fingerprint.size ||
+      cached.mtimeMs !== fingerprint.mtimeMs ||
+      cached.sha256 !== fingerprint.sha256
+    ) {
+      this.delete(ref);
+      return undefined;
+    }
+    this.slots.delete(ref);
+    this.slots.set(ref, slot);
+    return slot.view;
+  }
+
+  set(ref: string, fingerprint: ViewFingerprint, view: IndexedView): void {
+    this.delete(ref);
+    const cost = view.text.length * 2 + view.lineStarts.byteLength;
+    if (cost > this.maxBytes) {
+      return;
+    }
+    this.slots.set(ref, { fingerprint, view, cost });
+    this.usedBytes += cost;
+    for (const oldest of this.slots.keys()) {
+      if (this.usedBytes <= this.maxBytes) {
+        break;
+      }
+      this.delete(oldest);
+    }
+  }
+
+  delete(ref: string): void {
+    const slot = this.slots.get(ref);
+    if (slot !== undefined) {
+      this.slots.delete(ref);
+      this.usedBytes -= slot.cost;
+    }
+  }
+}
+
 export function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -463,6 +547,7 @@ function atomicWritePrivateFile(targetPath: string, bytes: Uint8Array): void {
 
 export class FileArtifactStore implements ArtifactStore {
   private readonly store: SessionStore;
+  private readonly viewCache: ArtifactViewCache;
   private readonly entries = new Map<string, ArtifactEntry>();
   private readonly counters = new Map<"out" | "br" | "cap" | "ep", number>([
     ["out", 0],
@@ -471,8 +556,9 @@ export class FileArtifactStore implements ArtifactStore {
     ["ep", 0],
   ]);
 
-  constructor(store: SessionStore) {
+  constructor(store: SessionStore, viewCache: ArtifactViewCache = new ArtifactViewCache()) {
     this.store = store;
+    this.viewCache = viewCache;
     this.ensureDirectories();
     this.loadFromLedger();
   }
@@ -648,19 +734,31 @@ export class FileArtifactStore implements ArtifactStore {
   }
 
   async readViewText(ref: string): Promise<string> {
+    return (await this.readIndexedView(ref)).text;
+  }
+
+  async readIndexedView(ref: string): Promise<IndexedView> {
     const entry = this.get(ref);
     if (entry === undefined) {
       throw new Error(`Unknown artifact ref: "${ref}"`);
     }
     const absPath = this.resolveSafePath(ref);
+    const { mtimeMs } = statSync(absPath);
     const bytes = readFileSync(absPath);
     const actualSha = sha256Hex(bytes);
     if (actualSha !== entry.sha256) {
+      this.viewCache.delete(ref);
       throw new Error(
         `Artifact integrity mismatch (possible tampering) for "${ref}": expected sha256 ${entry.sha256}, got ${actualSha}`,
       );
     }
-    const rawText = bytes.toString("utf8");
-    return renderArtifactView(rawText, entry.view);
+    const fingerprint = { size: bytes.byteLength, mtimeMs, sha256: actualSha };
+    const cached = this.viewCache.get(ref, fingerprint);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const view = indexView(renderArtifactView(bytes.toString("utf8"), entry.view));
+    this.viewCache.set(ref, fingerprint, view);
+    return view;
   }
 }

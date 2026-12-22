@@ -6,6 +6,7 @@ import { FileArtifactStore } from "../src/core/artifact-store.js";
 import { executeUnfold } from "../src/core/unfold.js";
 import {
   SCHEMA_VERSION,
+  type ArtifactStore,
   type SessionRecord,
   type SessionRecordInput,
   type SessionStore,
@@ -178,6 +179,47 @@ describe("executeUnfold", () => {
     expect(result.outline).toContain("HEADER LINE");
     expect(result.outline).toContain("FOOTER LINE");
     expect(result.outline).toContain("view: text");
+  });
+
+  test("reuses one cached view across repeated unfolds of a 5 MB JSON artifact", async () => {
+    const { store } = setupStore();
+    const content = JSON.stringify(
+      Array.from({ length: 50_000 }, (_, id) => ({ id, text: "y".repeat(90) })),
+    );
+    expect(content.length).toBeGreaterThan(5_000_000);
+    const entry = await store.writeArtifact({ kind: "output", view: "json_pretty", content });
+
+    const served: unknown[] = [];
+    const readIndexedView = store.readIndexedView.bind(store);
+    store.readIndexedView = async (ref) => {
+      const view = await readIndexedView(ref);
+      served.push(view);
+      return view;
+    };
+    store.readViewText = () => Promise.reject(new Error("unfold bypassed the indexed view"));
+
+    const first = await executeUnfold(store, { ref: entry.ref, startLine: 2, endLine: 3 });
+    const second = await executeUnfold(store, { ref: entry.ref, pattern: '"id": 49999' });
+    expect(first.content).toBe('L2:   {\nL3:     "id": 0,');
+    expect(second.content).toBe('L199999:     "id": 49999,');
+    expect(served.length).toBe(2);
+    expect(served[1]).toBe(served[0]);
+  });
+
+  test("works with stores that only expose readViewText", async () => {
+    const { store } = setupStore();
+    const entry = await store.writeArtifact({ kind: "output", view: "text", content: "a\nb\n" });
+    const plain: ArtifactStore = {
+      writeArtifact: (options) => store.writeArtifact(options),
+      registerExisting: (options) => store.registerExisting(options),
+      get: (ref) => store.get(ref),
+      list: (kind) => store.list(kind),
+      readViewText: (ref) => store.readViewText(ref),
+      resolveSafePath: (ref) => store.resolveSafePath(ref),
+    };
+    const result = await executeUnfold(plain, { ref: entry.ref });
+    expect(result.content).toBe("L1: a\nL2: b\nL3: ");
+    expect(result.totalLines).toBe(3);
   });
 
   test("rejects path traversal and unknown refs", async () => {
