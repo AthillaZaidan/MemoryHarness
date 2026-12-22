@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -18,6 +21,7 @@ import {
   type CodingToolsOptions,
 } from "../src/api-lane/tools.js";
 import { AllowAllPermissionPolicy, DenyAllPermissionPolicy } from "../src/core/permissions.js";
+import type { PermissionPolicy, PermissionRequest } from "../src/core/types.js";
 
 let base: string;
 let root: string;
@@ -153,6 +157,131 @@ describe("edit_file", () => {
     expect(content(".git/config")).toBe("original");
     expect(existsSync(path.join(root, ".git/hooks/pre-commit"))).toBe(false);
     expect((await run("read_file", { path: ".git/config" })).rawText).toBe("original");
+  });
+
+  const recording = (onCheck?: () => void) => {
+    const requests: PermissionRequest[] = [];
+    const permissions: PermissionPolicy = {
+      check: async (request) => {
+        requests.push(request);
+        onCheck?.();
+        return "allow";
+      },
+    };
+    return { requests, permissions };
+  };
+
+  test("fills an existing empty file", async () => {
+    writeFileSync(path.join(root, "empty.txt"), "");
+    const result = await run("edit_file", { path: "empty.txt", oldString: "", newString: "hi\n" });
+    expect(result.isError).toBe(false);
+    expect(content("empty.txt")).toBe("hi\n");
+  });
+
+  test("counts overlapping matches and reports their lines", async () => {
+    writeFileSync(path.join(root, "o.txt"), "x\naaa\ny\naa\n");
+    const args = { path: "o.txt", oldString: "aa", newString: "b" };
+    const ambiguous = await run("edit_file", args);
+    expect(ambiguous.rawText).toContain("matches 3 times (lines 2, 4)");
+    expect(content("o.txt")).toBe("x\naaa\ny\naa\n");
+    const all = await run("edit_file", { ...args, replaceAll: true });
+    expect(all.rawText).toContain("2 replacements");
+    expect(content("o.txt")).toBe("x\nba\ny\nb\n");
+  });
+
+  test("falls back to normalized matching and keeps the BOM and CRLF endings", async () => {
+    writeFileSync(
+      path.join(root, "w.txt"),
+      "\uFEFFfirst\r\nsay \u201Chi\u201D \u2014 it\u2019s  \r\nnext\r\nlast\r\n",
+    );
+    const result = await run("edit_file", {
+      path: "w.txt",
+      oldString: "first\nsay \"hi\" - it's\nnext",
+      newString: "one\ntwo",
+    });
+    expect(result.rawText).toContain("matched after normalizing");
+    expect(content("w.txt")).toBe("\uFEFFone\r\ntwo\r\nlast\r\n");
+    await run("edit_file", { path: "w.txt", oldString: "last", newString: "a\nb" });
+    expect(content("w.txt")).toBe("\uFEFFone\r\ntwo\r\na\r\nb\r\n");
+    await run("edit_file", { path: "w.txt", oldString: "\uFEFFone", newString: "1" });
+    expect(content("w.txt")).toBe("\uFEFF1\r\ntwo\r\na\r\nb\r\n");
+  });
+
+  test("normalized matching replaces trailing whitespace but keeps the line break", async () => {
+    writeFileSync(path.join(root, "t.txt"), "foo bar\nfoo  \t\nend\n");
+    const spaced = { path: "t.txt", oldString: "foo   ", newString: "x" };
+    expect((await run("edit_file", spaced)).isError).toBe(false);
+    expect(content("t.txt")).toBe("foo bar\nx\nend\n");
+    const blank = await run("edit_file", { path: "t.txt", oldString: "    ", newString: "x" });
+    expect(blank.rawText).toContain("was not found");
+  });
+
+  test("points at the closest region when nothing matches", async () => {
+    const result = await edit({ oldString: "one\ntwo\nfour", newString: "x" });
+    expect(result.rawText).toContain("was not found; closest region is lines 1-3:\none\ntwo\nthree");
+    expect((await edit({ oldString: "zebra", newString: "x" })).rawText).toEndWith("was not found");
+  });
+
+  test("asks with a workspace scope and a diff preview", async () => {
+    const { requests, permissions } = recording();
+    const result = await edit({ oldString: "two", newString: "2\n2.5" }, { permissions });
+    const diff = "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n one\n-two\n+2\n+2.5\n three";
+    expect(requests).toMatchObject([
+      { grantScope: `edit_file:${root}`, preview: { diff, added: 2, removed: 1 } },
+    ]);
+    expect(result.rawText).toBe(`Edited src/a.ts (1 replacement)\n${diff}`);
+    await run("edit_file", { path: "n.txt", oldString: "", newString: "hi" }, { permissions });
+    expect(requests[1]!.preview).toEqual({
+      diff: "--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,1 @@\n+hi\n\\ No newline at end of file",
+      added: 1,
+      removed: 0,
+    });
+  });
+
+  test("splits distant replacements into hunks with correct line numbers", async () => {
+    const lines = Array.from({ length: 30 }, (_, index) => `l${index + 1}`);
+    lines[1] = lines[27] = "same";
+    writeFileSync(path.join(root, "h.txt"), `${lines.join("\n")}\n`);
+    const { rawText } = await run("edit_file", {
+      path: "h.txt",
+      oldString: "same",
+      newString: "a\nb",
+      replaceAll: true,
+    });
+    expect(rawText.match(/@@.*@@/g)).toEqual(["@@ -1,5 +1,6 @@", "@@ -25,6 +26,7 @@"]);
+  });
+
+  test("rejects invalid edits before asking", async () => {
+    const { requests, permissions } = recording();
+    await edit({ oldString: "absent", newString: "x" }, { permissions });
+    expect((await edit({ oldString: "one", newString: "one" }, { permissions })).isError).toBe(true);
+    expect(requests).toEqual([]);
+  });
+
+  test("does not overwrite a file that changed while permission was pending", async () => {
+    const { permissions } = recording(() => writeFileSync(path.join(root, "src/a.ts"), "one new\n"));
+    const changed = await edit({ oldString: "one", newString: "1" }, { permissions });
+    expect(changed.rawText).toContain("file changed since");
+    expect(content()).toBe("one new\n");
+    const created = recording(() => writeFileSync(path.join(root, "n.txt"), "theirs"));
+    await run("edit_file", { path: "n.txt", oldString: "", newString: "ours" }, created);
+    expect(content("n.txt")).toBe("theirs");
+  });
+
+  test("writes atomically through symlinks, keeping the mode and leaving no temp file", async () => {
+    const file = path.join(root, "src/a.ts");
+    chmodSync(file, 0o755);
+    symlinkSync(file, path.join(root, "link.ts"));
+    const inode = statSync(file).ino;
+    await run("edit_file", { path: "link.ts", oldString: "one", newString: "1" });
+    expect(lstatSync(path.join(root, "link.ts")).isSymbolicLink()).toBe(true);
+    expect(content()).toStartWith("1\n");
+    expect(statSync(file).mode & 0o777).toBe(0o755);
+    expect(statSync(file).ino).not.toBe(inode);
+    expect(readdirSync(path.join(root, "src"))).toEqual(["a.ts"]);
+    chmodSync(file, 0o444);
+    expect((await edit({ oldString: "two", newString: "2" })).isError).toBe(true);
+    expect(content()).toContain("two");
   });
 
   test("refuses to corrupt files that are not valid UTF-8", async () => {

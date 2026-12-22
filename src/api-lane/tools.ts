@@ -1,14 +1,19 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, openSync, renameSync, writeSync } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, openSync, renameSync, writeSync } from "node:fs";
+import { access, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   assertWithinWorkspace,
   assertWritableWorkspacePath,
   sanitizeShellEnv,
 } from "../core/permissions.js";
-import type { PermissionPolicy, ToolCall, ToolDefinition } from "../core/types.js";
+import type {
+  PermissionPolicy,
+  PermissionRequest,
+  ToolCall,
+  ToolDefinition,
+} from "../core/types.js";
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
 export const MAX_SHELL_TIMEOUT_MS = 600_000;
@@ -18,6 +23,15 @@ const MAX_GREP_MATCHES = 5_000;
 const MAX_GLOB_RESULTS = 5_000;
 const MAX_GREP_LINE_CHARS = 500;
 const PIPE_DRAIN_GRACE_MS = 250;
+const DIFF_CONTEXT_LINES = 3;
+const MAX_DIFF_LCS_CELLS = 1_000_000;
+const MAX_DIFF_LINE_CHARS = 500;
+const MAX_PREVIEW_DIFF_LINES = 400;
+const MAX_RESULT_DIFF_LINES = 40;
+const MAX_REPORTED_MATCH_LINES = 10;
+const MAX_CLOSEST_SCAN_LINES = 50_000;
+const MAX_CLOSEST_REGION_LINES = 10;
+const MIN_CLOSEST_SIMILARITY = 0.3;
 const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set([".git", "node_modules"]);
 
 const text = (description: string) => ({ type: "string", description });
@@ -237,6 +251,405 @@ function countLines(content: Uint8Array): number {
   return lines;
 }
 
+interface TextEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+interface TextRange {
+  start: number;
+  end: number;
+}
+
+interface DiffLine {
+  kind: " " | "+" | "-";
+  text: string;
+}
+
+interface EditPlan {
+  exists: boolean;
+  before: Buffer;
+  after: string;
+  edits: TextEdit[];
+  normalized: boolean;
+  preview: NonNullable<PermissionRequest["preview"]>;
+  shortDiff: string;
+}
+
+const splitLines = (value: string): string[] => value.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+
+const plural = (amount: number, noun: string): string =>
+  `${amount} ${noun}${amount === 1 ? "" : "s"}`;
+
+function clip(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const kept = value.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
+  return `${kept}... [+${value.length - kept.length} chars]`;
+}
+
+function findOverlapping(content: string, needle: string): number[] {
+  const found: number[] = [];
+  for (let at = content.indexOf(needle); at !== -1; at = content.indexOf(needle, at + 1)) {
+    found.push(at);
+  }
+  return found;
+}
+
+function normalizeCharacter(character: string): string {
+  if (/[\u2018\u2019\u201A\u201B]/.test(character)) return "'";
+  if (/[\u201C\u201D\u201E\u201F]/.test(character)) return '"';
+  if (/[\u2010-\u2015\u2212]/.test(character)) return "-";
+  return character;
+}
+
+function normalizeText(content: string): { text: string; offsets: Uint32Array } {
+  const offsets = new Uint32Array(content.length + 1);
+  const pieces: string[] = [];
+  let length = 0;
+  let lineStart = 0;
+  while (lineStart < content.length) {
+    const newline = content.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? content.length : newline;
+    let textEnd = lineEnd;
+    const hasCarriageReturn = newline !== -1 && content[lineEnd - 1] === "\r" && lineEnd > lineStart;
+    if (hasCarriageReturn) textEnd -= 1;
+    const breakOffset = textEnd;
+    while (textEnd > lineStart && /[ \t]/.test(content[textEnd - 1]!)) textEnd -= 1;
+    for (let at = lineStart; at < textEnd; at += 1) offsets[length++] = at;
+    pieces.push(
+      content
+        .slice(lineStart, textEnd)
+        .replace(/[\u2010-\u2015\u2018-\u201F\u2212]/g, normalizeCharacter),
+    );
+    if (newline === -1) break;
+    offsets[length++] = breakOffset;
+    pieces.push("\n");
+    lineStart = newline + 1;
+  }
+  offsets[length] = content.length;
+  return { text: pieces.join(""), offsets: offsets.subarray(0, length + 1) };
+}
+
+function findNormalized(content: string, oldString: string): TextRange[] {
+  const needle = normalizeText(oldString).text;
+  if (needle.trim() === "") return [];
+  const { text: haystack, offsets } = normalizeText(content);
+  const mustEndLine = /[ \t]$/.test(oldString);
+  return findOverlapping(haystack, needle)
+    .filter((start) => {
+      const next = haystack[start + needle.length];
+      return !mustEndLine || next === undefined || next === "\n";
+    })
+    .map((start) => ({ start: offsets[start]!, end: offsets[start + needle.length]! }));
+}
+
+function dropOverlapping(ranges: readonly TextRange[]): TextRange[] {
+  const kept: TextRange[] = [];
+  for (const range of ranges) {
+    if (range.start >= (kept.at(-1)?.end ?? 0)) kept.push(range);
+  }
+  return kept;
+}
+
+function lineEndingOf(content: string): "\r\n" | "\n" {
+  const newlines = content.split("\n").length - 1;
+  const carriageReturns = content.split("\r\n").length - 1;
+  return carriageReturns * 2 > newlines ? "\r\n" : "\n";
+}
+
+function locateEdits(
+  content: string,
+  requestedOld: string,
+  requestedNew: string,
+): { ranges: TextRange[]; replacement: (range: TextRange) => string; normalized: boolean } {
+  const oldString = requestedOld.replace(/^\uFEFF(?=[^])/, "");
+  const newString = oldString === requestedOld ? requestedNew : requestedNew.replace(/^\uFEFF/, "");
+  const fileEnding = lineEndingOf(content);
+  const endingFor = ({ start, end }: TextRange): string =>
+    /\r?\n/.exec(content.slice(start, end))?.[0] ?? fileEnding;
+  const exact = findOverlapping(content, oldString).map((start) => ({
+    start,
+    end: start + oldString.length,
+  }));
+  if (exact.length > 0) {
+    return {
+      ranges: exact,
+      normalized: false,
+      replacement: (range) =>
+        endingFor(range) === "\r\n" && !oldString.includes("\r")
+          ? newString.replace(/\r?\n/g, "\r\n")
+          : newString,
+    };
+  }
+  return {
+    ranges: findNormalized(content, oldString),
+    normalized: true,
+    replacement: (range) => newString.replace(/\r?\n/g, endingFor(range)),
+  };
+}
+
+function applyEdits(content: string, edits: readonly TextEdit[], from = 0, to = content.length): string {
+  const pieces: string[] = [];
+  let cursor = from;
+  for (const { start, end, replacement } of edits) {
+    pieces.push(content.slice(cursor, start), replacement);
+    cursor = end;
+  }
+  pieces.push(content.slice(cursor, to));
+  return pieces.join("");
+}
+
+function describeMatchLines(content: string, ranges: readonly TextRange[]): string {
+  const lines: number[] = [];
+  let line = 1;
+  let newline = content.indexOf("\n");
+  for (const { start } of ranges) {
+    while (newline !== -1 && newline < start) {
+      line += 1;
+      newline = content.indexOf("\n", newline + 1);
+    }
+    if (lines.at(-1) === line) continue;
+    if (lines.length === MAX_REPORTED_MATCH_LINES) return `lines ${lines.join(", ")}, ...`;
+    lines.push(line);
+  }
+  return `${lines.length === 1 ? "line" : "lines"} ${lines.join(", ")}`;
+}
+
+function lineSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
+  if (left.size === 0 || right.size === 0) return 0;
+  let shared = 0;
+  for (const word of left) if (right.has(word)) shared += 1;
+  return (2 * shared) / (left.size + right.size);
+}
+
+function describeClosestRegion(content: string, oldString: string): string {
+  const wordsOf = (line: string): Set<string> =>
+    new Set(line.slice(0, MAX_DIFF_LINE_CHARS).match(/\w+|[^\s\w]/g) ?? []);
+  const wanted = oldString.trim().split("\n").slice(0, MAX_CLOSEST_REGION_LINES).map(wordsOf);
+  const lines = content.split("\n", MAX_CLOSEST_SCAN_LINES);
+  const candidates = lines.map(wordsOf);
+  let best = { score: 0, index: -1 };
+  for (let index = 0; index < candidates.length; index += 1) {
+    let score = 0;
+    for (let offset = 0; offset < wanted.length && index + offset < candidates.length; offset += 1) {
+      score += lineSimilarity(wanted[offset]!, candidates[index + offset]!);
+    }
+    if (score > best.score) best = { score, index };
+  }
+  if (best.score / wanted.length < MIN_CLOSEST_SIMILARITY) return "";
+  const region = lines.slice(best.index, best.index + wanted.length);
+  const excerpt = region.map((line) => clip(line.replace(/\r$/, ""), 200)).join("\n");
+  return `; closest region is lines ${best.index + 1}-${best.index + region.length}:\n${excerpt}`;
+}
+
+function diffLines(before: readonly string[], after: readonly string[]): DiffLine[] {
+  let head = 0;
+  while (head < before.length && head < after.length && before[head] === after[head]) head += 1;
+  let tail = 0;
+  while (
+    tail < before.length - head &&
+    tail < after.length - head &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+  const removed = before.slice(head, before.length - tail);
+  const added = after.slice(head, after.length - tail);
+  const as = (kind: DiffLine["kind"], lines: readonly string[]): DiffLine[] =>
+    lines.map((line) => ({ kind, text: line }));
+  const middle: DiffLine[] = [];
+  let left = 0;
+  let right = 0;
+  if (removed.length > 0 && added.length > 0 && removed.length * added.length <= MAX_DIFF_LCS_CELLS) {
+    const width = added.length + 1;
+    const common = new Uint32Array((removed.length + 1) * width);
+    for (let i = removed.length - 1; i >= 0; i -= 1) {
+      for (let j = added.length - 1; j >= 0; j -= 1) {
+        common[i * width + j] =
+          removed[i] === added[j]
+            ? common[(i + 1) * width + j + 1]! + 1
+            : Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
+      }
+    }
+    while (left < removed.length && right < added.length) {
+      if (removed[left] === added[right]) {
+        middle.push({ kind: " ", text: removed[left]! });
+        left += 1;
+        right += 1;
+      } else if (common[(left + 1) * width + right]! >= common[left * width + right + 1]!) {
+        middle.push({ kind: "-", text: removed[left]! });
+        left += 1;
+      } else {
+        middle.push({ kind: "+", text: added[right]! });
+        right += 1;
+      }
+    }
+  }
+  return [
+    ...as(" ", before.slice(0, head)),
+    ...middle,
+    ...as("-", removed.slice(left)),
+    ...as("+", added.slice(right)),
+    ...as(" ", before.slice(before.length - tail)),
+  ];
+}
+
+function diffEdits(content: string, edits: readonly TextEdit[]): DiffLine[] {
+  const groups: { from: number; to: number; edits: TextEdit[] }[] = [];
+  for (const edit of edits) {
+    const from = edit.start === 0 ? 0 : content.lastIndexOf("\n", edit.start - 1) + 1;
+    const newline = content.indexOf("\n", edit.end);
+    const to = newline === -1 ? content.length : newline + 1;
+    const open = groups.at(-1);
+    if (open && from < open.to) {
+      open.to = Math.max(open.to, to);
+      open.edits.push(edit);
+    } else {
+      groups.push({ from, to, edits: [edit] });
+    }
+  }
+  const lines: DiffLine[] = [];
+  const keep = (from: number, to: number): void => {
+    for (const line of splitLines(content.slice(from, to))) lines.push({ kind: " ", text: line });
+  };
+  let cursor = 0;
+  for (const group of groups) {
+    keep(cursor, group.from);
+    const changed = applyEdits(content, group.edits, group.from, group.to);
+    const compared = diffLines(splitLines(content.slice(group.from, group.to)), splitLines(changed));
+    for (const line of compared) lines.push(line);
+    cursor = group.to;
+  }
+  keep(cursor, content.length);
+  return lines;
+}
+
+function renderUnifiedDiff(target: string, created: boolean, lines: readonly DiffLine[]): string[] {
+  const rendered = [created ? "--- /dev/null" : `--- a/${target}`, `+++ b/${target}`];
+  const changes = lines.flatMap(({ kind }, index) => (kind === " " ? [] : [index]));
+  let oldLine = 1;
+  let newLine = 1;
+  let position = 0;
+  const advance = (until: number): void => {
+    for (; position < until; position += 1) {
+      if (lines[position]!.kind !== "+") oldLine += 1;
+      if (lines[position]!.kind !== "-") newLine += 1;
+    }
+  };
+  for (let index = 0; index < changes.length; ) {
+    const from = Math.max(0, changes[index]! - DIFF_CONTEXT_LINES);
+    let last = changes[index]!;
+    while (index < changes.length && changes[index]! - last <= DIFF_CONTEXT_LINES * 2 + 1) {
+      last = changes[index]!;
+      index += 1;
+    }
+    const hunk = lines.slice(from, last + DIFF_CONTEXT_LINES + 1);
+    advance(from);
+    const oldCount = hunk.filter(({ kind }) => kind !== "+").length;
+    const newCount = hunk.filter(({ kind }) => kind !== "-").length;
+    const oldStart = oldCount === 0 ? oldLine - 1 : oldLine;
+    const newStart = newCount === 0 ? newLine - 1 : newLine;
+    rendered.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    for (const { kind, text: line } of hunk) {
+      rendered.push(`${kind}${clip(line.replace(/\r?\n$/, ""), MAX_DIFF_LINE_CHARS)}`);
+      if (!line.endsWith("\n")) rendered.push("\\ No newline at end of file");
+    }
+  }
+  return rendered;
+}
+
+function limitDiff(lines: readonly string[], maxLines: number): string {
+  if (lines.length <= maxLines) return lines.join("\n");
+  return [
+    ...lines.slice(0, maxLines),
+    `[diff truncated: ${plural(lines.length - maxLines, "more line")}]`,
+  ].join("\n");
+}
+
+function planEdit(
+  target: string,
+  existing: Buffer | undefined,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean,
+): EditPlan {
+  const before = existing ?? Buffer.alloc(0);
+  let content: string;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(before);
+  } catch {
+    throw new ToolInputError("file is not valid UTF-8 text");
+  }
+  let edits: TextEdit[];
+  let normalized = false;
+  if (oldString === "") {
+    if (before.length > 0) {
+      throw new ToolInputError("file already exists; provide oldString to edit it");
+    }
+    edits = [{ start: 0, end: 0, replacement: newString }];
+  } else {
+    const located = locateEdits(content, oldString, newString);
+    const { ranges, replacement } = located;
+    if (ranges.length === 0) {
+      throw new ToolInputError(
+        `oldString was not found${describeClosestRegion(content, oldString)}`,
+      );
+    }
+    if (ranges.length > 1 && !replaceAll) {
+      throw new ToolInputError(
+        `oldString matches ${ranges.length} times (${describeMatchLines(content, ranges)}); add context to make it unique or set replaceAll`,
+      );
+    }
+    normalized = located.normalized;
+    edits = dropOverlapping(ranges).map((range) => ({ ...range, replacement: replacement(range) }));
+  }
+  const after = applyEdits(content, edits);
+  if (existing && after === content) throw new ToolInputError("the edit does not change the file");
+  const lines = diffEdits(content, edits);
+  const diff = renderUnifiedDiff(target, existing === undefined, lines);
+  return {
+    exists: existing !== undefined,
+    before,
+    after,
+    edits,
+    normalized,
+    preview: {
+      diff: limitDiff(diff, MAX_PREVIEW_DIFF_LINES),
+      added: lines.filter(({ kind }) => kind === "+").length,
+      removed: lines.filter(({ kind }) => kind === "-").length,
+    },
+    shortDiff: limitDiff(diff, MAX_RESULT_DIFF_LINES),
+  };
+}
+
+async function writeSynced(file: string, content: string, mode?: number): Promise<void> {
+  const handle = await open(file, "wx", mode);
+  try {
+    await handle.writeFile(content);
+    if (mode !== undefined) await handle.chmod(mode);
+    await handle.sync();
+  } catch (error) {
+    await rm(file, { force: true });
+    throw error;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function replaceFile(file: string, content: string): Promise<void> {
+  await access(file, constants.W_OK);
+  const { mode } = await stat(file);
+  const temporary = path.join(path.dirname(file), `.mh-${randomUUID()}.tmp`);
+  await writeSynced(temporary, content, mode & 0o7777);
+  try {
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
 async function* walkFiles(directory: string, signal?: AbortSignal): AsyncGenerator<string> {
   signal?.throwIfAborted();
   const entries = await readdir(directory, { withFileTypes: true }).catch(
@@ -277,7 +690,7 @@ export class CodingTools {
         case "read_file":
           return await this.readFile(call.args);
         case "edit_file":
-          return await this.editFile(call.args);
+          return await this.editFile(call.args, signal);
         case "grep":
           return await this.grep(call.args, signal);
         case "glob":
@@ -299,8 +712,15 @@ export class CodingTools {
     target: string,
     reason: string,
     args: Record<string, unknown>,
+    details: Pick<PermissionRequest, "grantScope" | "preview"> = {},
   ): Promise<void> {
-    const decision = await this.options.permissions.check({ toolName, target, reason, args });
+    const decision = await this.options.permissions.check({
+      toolName,
+      target,
+      reason,
+      args,
+      ...details,
+    });
     if (decision !== "allow" && decision !== "allow_session") {
       throw new ToolInputError(`permission denied for ${target}`);
     }
@@ -356,50 +776,58 @@ export class CodingTools {
     return { rawText: content, isError: false, path: target };
   }
 
-  private async editFile(args: Record<string, unknown>): Promise<ToolExecution> {
+  private resolveWritablePath(target: string): string {
+    return assertWritableWorkspacePath(this.options.workspaceRoot, target);
+  }
+
+  private async readIfPresent(resolved: string): Promise<Buffer | undefined> {
+    try {
+      return await this.readRegularFile(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  private async editFile(
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<ToolExecution> {
     const target = requireText(args, "path");
     const oldString = requireText(args, "oldString", true);
     const newString = requireText(args, "newString", true);
     const replaceAll = optionalFlag(args, "replaceAll");
-    assertWritableWorkspacePath(this.options.workspaceRoot, target);
-    await this.authorize("edit_file", target, "Modify a workspace file", args);
-    const resolved = assertWritableWorkspacePath(this.options.workspaceRoot, target);
+    const resolved = this.resolveWritablePath(target);
+    const existing =
+      oldString === "" ? await this.readIfPresent(resolved) : await this.readRegularFile(resolved);
+    const plan = planEdit(target, existing, oldString, newString, replaceAll);
+    await this.authorize("edit_file", target, "Modify a workspace file", args, {
+      grantScope: `edit_file:${this.resolvePath(".")}`,
+      preview: plan.preview,
+    });
+    signal?.throwIfAborted();
+
+    const current =
+      this.resolveWritablePath(target) === resolved ? await this.readIfPresent(resolved) : undefined;
+    if (plan.exists !== (current !== undefined) || (current && !current.equals(plan.before))) {
+      throw new ToolInputError("file changed since the edit was prepared; read it again and retry");
+    }
     const relative = this.relativePath(resolved);
-
-    if (oldString === "") {
-      await this.options.beforeEdit?.(relative);
-      await mkdir(path.dirname(resolved), { recursive: true });
-      await writeFile(resolved, newString, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "EEXIST") throw error;
-        throw new ToolInputError("file already exists; provide oldString to edit it");
-      });
-      await this.options.afterEdit?.(relative);
-      return { rawText: `Created ${target}`, isError: false, path: target };
-    }
-
-    const bytes = await this.readRegularFile(resolved);
-    let content: string;
-    try {
-      content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    } catch {
-      throw new ToolInputError("file is not valid UTF-8 text");
-    }
-    const parts = content.split(oldString);
-    const matches = parts.length - 1;
-    if (matches === 0) throw new ToolInputError("oldString was not found");
-    if (matches > 1 && !replaceAll) {
-      throw new ToolInputError(
-        `oldString matches ${matches} times; add context to make it unique or set replaceAll`,
-      );
-    }
     await this.options.beforeEdit?.(relative);
-    await writeFile(resolved, parts.join(newString));
+    if (plan.exists) {
+      await replaceFile(resolved, plan.after);
+    } else {
+      await mkdir(path.dirname(resolved), { recursive: true });
+      await writeSynced(resolved, plan.after);
+    }
     await this.options.afterEdit?.(relative);
-    return {
-      rawText: `Edited ${target} (${matches} replacement${matches === 1 ? "" : "s"})`,
-      isError: false,
-      path: target,
-    };
+    const summary = plan.exists
+      ? `Edited ${target} (${plural(plan.edits.length, "replacement")})`
+      : `Created ${target}`;
+    const note = plan.normalized
+      ? "\n[matched after normalizing whitespace, line endings, quotes, or dashes]"
+      : "";
+    return { rawText: `${summary}${note}\n${plan.shortDiff}`, isError: false, path: target };
   }
 
   private async grep(args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolExecution> {
