@@ -23,8 +23,13 @@ import {
   type SwitchMode,
   type TransferOptions,
 } from "../core/lane-manager.js";
-import { AllowAllPermissionPolicy, InteractivePermissionPolicy } from "../core/permissions.js";
+import {
+  RulePermissionPolicy,
+  type PromptDetails,
+} from "../core/permission-policy.js";
+import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
+import { ProjectGrants } from "../core/project-grants.js";
 import { FileSessionStore, resolveSessionDir } from "../core/session-store.js";
 import { loadPricingTable } from "../core/telemetry.js";
 import {
@@ -46,7 +51,7 @@ import {
 import { executeUnfold } from "../core/unfold.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import { createCompleter } from "./complete.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
 import {
   detectLane,
   ollamaBaseUrl,
@@ -148,6 +153,7 @@ export interface ReplSessionOptions extends LaneSettings {
   instructions?: WorkspaceInstructions;
   notices?: readonly string[];
   switchConfirmTokens?: number;
+  permissionRules?: { user: readonly PermissionRule[]; workspace: readonly PermissionRule[] };
 }
 
 export type SessionChange = Pick<
@@ -317,24 +323,6 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     modelId,
     clock,
   }).lane;
-}
-
-function createPermissionPolicy(
-  mode: PermissionMode,
-  prompt: (request: PermissionRequest) => Promise<PermissionDecision>,
-): PermissionPolicy {
-  switch (mode) {
-    case "yolo":
-      return new AllowAllPermissionPolicy();
-    case "auto-read":
-      return new InteractivePermissionPolicy(async () => "deny");
-    case "allow-session":
-      return new InteractivePermissionPolicy(async (request) =>
-        request.toolName === "edit_file" ? "allow_session" : prompt(request),
-      );
-    default:
-      return new InteractivePermissionPolicy(prompt);
-  }
 }
 
 const describeError = (error: unknown): string =>
@@ -553,7 +541,8 @@ export class ReplSession {
   private readonly services: SessionServices;
   private readonly clock: Clock;
   private readonly settings: LaneSettings & { permissionMode: PermissionMode };
-  private readonly permissions: PermissionPolicy;
+  private readonly permissions: RulePermissionPolicy;
+  private readonly grants: ProjectGrants;
   private readonly createLane: CreateLane;
   private readonly runEval: typeof runEvalSuite | undefined;
   private readonly targets = new Map<string, LaneTarget>();
@@ -576,9 +565,14 @@ export class ReplSession {
     const { effort, contextBudgetTokens } = options;
     this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens };
     this.services = getSessionServices(store, { clock: this.clock, pricingTable });
-    this.permissions = createPermissionPolicy(permissionMode, (request) =>
-      this.askPermission(request),
-    );
+    this.grants = new ProjectGrants(options);
+    this.permissions = new RulePermissionPolicy({
+      mode: permissionMode,
+      userRules: options.permissionRules?.user,
+      workspaceRules: options.permissionRules?.workspace,
+      grants: this.grants,
+      prompt: (request, details) => this.askPermission(request, details),
+    });
     this.manager = new LaneManager({
       store,
       artifacts: this.services.artifacts,
@@ -830,6 +824,12 @@ export class ReplSession {
         run: (focus) => this.compact(focus),
       },
       {
+        name: "permissions",
+        usage: "/permissions [mode <mode> | remove <n>]",
+        summary: "Show or change the permission mode and this project's saved approvals",
+        run: (rest) => this.managePermissions(rest),
+      },
+      {
         name: "stats",
         aliases: ["cost"],
         usage: "/stats",
@@ -885,7 +885,10 @@ export class ReplSession {
     return this.io.input?.isInteractive ?? false;
   }
 
-  private async askPermission(request: PermissionRequest): Promise<PermissionDecision> {
+  private async askPermission(
+    request: PermissionRequest,
+    { grants }: PromptDetails,
+  ): Promise<PermissionDecision> {
     const { io, screen } = this;
     screen.setStatus(undefined);
     const input = io.input ?? {
@@ -898,7 +901,8 @@ export class ReplSession {
       input,
       write: (text) => screen.stream(text),
       caps: screen.caps,
-      signal: this.turn?.signal,
+      signal: request.signal ?? this.turn?.signal,
+      grants,
     });
   }
 
@@ -930,6 +934,43 @@ export class ReplSession {
         );
       })
       .finally(() => this.screen.setStatus(undefined));
+  }
+
+  private managePermissions(rest: string): void {
+    const [action, value] = rest.trim().split(/\s+/);
+    if (action === "mode") {
+      if (!PERMISSION_MODES.includes(value as PermissionMode)) {
+        throw new Error(`Usage: /permissions mode <${PERMISSION_MODES.join("|")}>`);
+      }
+      this.permissions.setMode(value as PermissionMode);
+      this.print(`Permission mode: ${value}`);
+      return;
+    }
+    if (action === "remove") {
+      const removed = this.grants.remove(Number(value) - 1);
+      if (!removed) throw new Error("Usage: /permissions remove <n>, with a number from the list");
+      this.print(`Removed: ${sanitizeText(`${removed.tool} ${removed.pattern}`)}`);
+      return;
+    }
+    if (action) throw new Error("Usage: /permissions [mode <mode> | remove <n>]");
+    this.print(this.renderPermissions());
+  }
+
+  private renderPermissions(): string {
+    const { user = [], workspace = [] } = this.options.permissionRules ?? {};
+    const describe = ({ tool, pattern, action }: PermissionRule): string =>
+      sanitizeText(`${action.padEnd(5)} ${tool} ${pattern}`);
+    const section = (title: string, lines: readonly string[]): string[] =>
+      lines.length > 0 ? ["", title, ...lines.map((line) => `  ${line}`)] : [];
+    return [
+      `Permission mode: ${this.permissions.mode}`,
+      ...section("Rules from ~/.memoryharness/config.json", user.map(describe)),
+      ...section("Rules from .memoryharness.json", workspace.map(describe)),
+      ...section(
+        "Always allowed in this project",
+        this.grants.list().map((rule, index) => `${index + 1}. ${describe(rule)}`),
+      ),
+    ].join("\n");
   }
 
   private startOver(): SessionChange {
@@ -1285,7 +1326,7 @@ export type RunReplOptions = Omit<ReplSessionOptions, "io" | "instructions"> & {
 
 export function applyConfig(options: RunReplOptions): RunReplOptions {
   const { projectRoot, homeDir, notices = [] } = options;
-  const { config, warnings } = loadConfig({ workspace: projectRoot, homeDir });
+  const { config, user, workspace, warnings } = loadConfig({ workspace: projectRoot, homeDir });
   const defaults = loadPricingTable();
   return {
     ...options,
@@ -1294,6 +1335,10 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     effort: options.effort ?? config.effort,
     contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
     theme: options.theme ?? config.theme,
+    permissionRules: options.permissionRules ?? {
+      user: readPermissionRules(user),
+      workspace: readPermissionRules(workspace),
+    },
     pricingTable:
       options.pricingTable ??
       (config.pricing && { ...defaults, models: { ...defaults.models, ...config.pricing } }),
