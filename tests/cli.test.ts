@@ -187,6 +187,33 @@ describe("arguments", () => {
     expect(parseCliArgs(["--version"])).toEqual({ command: "version" });
   });
 
+  test("parses headless, resume, and report options", () => {
+    const argv = ["-p", "hi", "--json", "--continue", "--permission", "yolo", "--cache-retention=1h"];
+    expect(parseCliArgs([...argv, "--plain", "--no-color", "--dir", "/tmp"])).toEqual({
+      command: "repl",
+      prompt: "hi",
+      json: true,
+      continueLatest: true,
+      permissionMode: "yolo",
+      cacheRetention: "1h",
+      plain: true,
+      noColor: true,
+      dir: "/tmp",
+    });
+    expect(parseCliArgs(["--resume", "a"])).toMatchObject({ resumeId: "a" });
+    expect(parseCliArgs(["doctor", "--dir", "/tmp"])).toEqual({ command: "doctor", dir: "/tmp" });
+    expect(parseCliArgs(["sessions", "-h"])).toEqual({ command: "help" });
+    for (const invalid of [
+      ["--permission", "never"],
+      ["--cache-retention", "2h"],
+      ["--json"],
+      ["--continue", "--resume", "a"],
+      ["doctor", "--json"],
+    ]) {
+      expect(() => parseCliArgs(invalid)).toThrow(CliUsageError);
+    }
+  });
+
   test("rejects unknown commands, unknown flags, and empty values", () => {
     for (const argv of [["serve"], ["--nope"], ["bench", "extra"], ["--lane"], ["--session="]]) {
       expect(() => parseCliArgs(argv)).toThrow(CliUsageError);
@@ -234,6 +261,16 @@ describe("runCli", () => {
     expect(await runCli(["bench", "--arms", ","], streams)).toBe(2);
     expect(await runCli(["--lane", "nope"], streams)).toBe(2);
     expect(await runCli(["--dir", path.join(baseDir, "missing")], streams)).toBe(2);
+    for (const argv of [
+      ["--model", "nope-model"],
+      ["--lane", "sim", "--model", "foo"],
+      ["--session", "../x"],
+      ["--resume", "missing"],
+      ["--continue"],
+      ["--lane", "agy-cli", "--permission", "yolo"],
+    ]) {
+      expect(await runCli([...argv, "--dir", root], streams)).toBe(2);
+    }
     expect(text.error).toContain("--scenarios does not accept S9");
     expect(text.error).toContain('Unknown lane "nope"');
     expect(text.output).toBe("");

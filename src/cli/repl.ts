@@ -46,7 +46,13 @@ import { executeUnfold } from "../core/unfold.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import { createCompleter } from "./complete.js";
 import { loadConfig } from "./config.js";
-import { ollamaBaseUrl, pickOllamaModel, probeOllama } from "./detect-lane.js";
+import {
+  detectLane,
+  ollamaBaseUrl,
+  pickOllamaModel,
+  probeOllama,
+  type DetectedLane,
+} from "./detect-lane.js";
 import { renderDoctorReport, runDoctor } from "./doctor.js";
 import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
@@ -91,7 +97,7 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
 
 const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
 const SWITCH_CONFIRM_TOKENS = 10_000;
-const SHUTDOWN_GRACE_MS = 2_000;
+const SHUTDOWN_GRACE_MS = 5_000;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -150,6 +156,13 @@ export type SessionChange = Pick<
 export type CommandOutcome = "continue" | "exit" | SessionChange;
 export type InterruptOutcome = "aborted" | "busy" | "idle";
 
+export class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageError";
+  }
+}
+
 export function isLaneKind(value: string): value is LaneKind {
   return (LANE_KINDS as readonly string[]).includes(value);
 }
@@ -160,7 +173,7 @@ export function isCliLaneKind(kind: LaneKind): boolean {
 
 export function assertPermissionMode(kind: LaneKind, mode: PermissionMode | undefined): void {
   if (mode !== "yolo" || !isCliLaneKind(kind)) return;
-  throw new Error(
+  throw new UsageError(
     `Permission mode yolo is not available on ${kind}. Use ask, auto-read, or allow-session.`,
   );
 }
@@ -502,8 +515,12 @@ function planResume(store: SessionStore): ResumePlan | undefined {
   return { activeKey, lanes };
 }
 
+export function isSessionId(text: string): boolean {
+  return /^[\w-][\w.-]*$/.test(text);
+}
+
 export function hasSession(projectRoot: string, sessionId: string, baseDir?: string): boolean {
-  if (!/^[\w-][\w.-]*$/.test(sessionId)) return false;
+  if (!isSessionId(sessionId)) return false;
   const logPath = path.join(resolveSessionDir(projectRoot, sessionId, baseDir), "session.jsonl");
   return statSync(logPath, { throwIfNoEntry: false })?.isFile() ?? false;
 }
@@ -516,10 +533,17 @@ interface Command {
   run(rest: string): Promise<CommandOutcome | void> | CommandOutcome | void;
 }
 
+export interface PromptResult {
+  stopReason: string;
+  text: string;
+  error?: string;
+}
+
 export class ReplSession {
   readonly store: FileSessionStore;
   readonly manager: LaneManager;
   readonly notices: string[] = [];
+  declinedLane: string | undefined;
 
   private readonly io: ReplIo;
   private readonly screen: Screen;
@@ -605,10 +629,36 @@ export class ReplSession {
       `MemoryHarness session ${this.store.sessionId} in ${this.store.projectRoot}`,
       `Lane ${lane.id} (${lane.modelId}). Type /help for commands.`,
       ...(isSimulated ? ["The sim lane is offline: replies are canned and costs are simulated."] : []),
-      ...this.notices,
-      ...this.cliPermissionHint(),
+      ...this.startupNotes,
       "",
     ].join("\n");
+  }
+
+  get startupNotes(): string[] {
+    return [...this.notices, ...this.cliPermissionHint()];
+  }
+
+  async runOnce(text: string, onEvent: (event: LaneEvent) => void): Promise<PromptResult> {
+    const turn = new AbortController();
+    this.turn = turn;
+    this.busy = true;
+    const answer: string[] = [];
+    const result: PromptResult = { stopReason: "error", text: "" };
+    try {
+      for await (const event of this.manager.runTurn({ text }, turn.signal)) {
+        onEvent(event);
+        if (event.type === "tool_call") answer.length = 0;
+        else if (event.type === "text") {
+          answer.push(event.text);
+          result.text = answer.join("\n\n");
+        } else if (event.type === "error" && !event.retryable) result.error = event.message;
+        else if (event.type === "turn_end") result.stopReason = event.stopReason;
+      }
+      return result;
+    } finally {
+      this.turn = undefined;
+      this.busy = false;
+    }
   }
 
   async handleLine(line: string): Promise<CommandOutcome> {
@@ -678,6 +728,7 @@ export class ReplSession {
     await this.manager.activate(plan.activeKey);
     this.notices.push(`Resumed on lane ${plan.activeKey}.`);
     if (requested && laneKey(requested) !== plan.activeKey) {
+      this.declinedLane = laneKey(requested);
       this.notices.push(`To move to ${laneKey(requested)}, use /switch ${laneKey(requested)}.`);
     }
   }
@@ -1218,6 +1269,7 @@ export class ReplSession {
 export interface ReplStreams {
   input: NodeJS.ReadableStream;
   output: NodeJS.WritableStream & TermStream;
+  signal?: AbortSignal;
 }
 
 export type RunReplOptions = Omit<ReplSessionOptions, "io" | "instructions"> & {
@@ -1244,9 +1296,154 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
   };
 }
 
+export type SessionMode = "terminal" | "piped" | "headless";
+
+function describeDetection({ kind, modelId, reason, available, baseUrl }: DetectedLane): string {
+  if (!available) return `Lane ${kind} from the ${reason} is not ready. Run mh doctor to see why.`;
+  if (kind === "sim" && reason === "no model provider was found") {
+    return [
+      "No model provider was found, so this session uses the offline sim lane. To reach a real model:",
+      "  - set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY",
+      "  - or sign in with claude or agy",
+      "  - or start Ollama with a chat model",
+      "Run mh doctor to check each one.",
+    ].join("\n");
+  }
+  return `Using ${baseUrl ? "ollama" : kind} with ${modelId} (${reason}).`;
+}
+
+export async function chooseLane(
+  options: RunReplOptions,
+  mode: SessionMode,
+): Promise<RunReplOptions> {
+  const { projectRoot, homeDir, lane, modelId } = options;
+  if (lane !== undefined || modelId !== undefined) return options;
+  const { user, workspace } = loadConfig({ workspace: projectRoot, homeDir });
+  const isConfigured = [user, workspace].some(({ lane, model }) => lane ?? model);
+  if (mode === "piped" && !isConfigured) return options;
+  const detected = await detectLane({
+    workspaceConfig: workspace,
+    userConfig: user,
+    interactive: mode !== "headless",
+  });
+  const notice = describeDetection(detected);
+  return {
+    ...options,
+    lane: detected.baseUrl ? "ollama" : detected.kind,
+    modelId: detected.modelId,
+    endpoint: detected.baseUrl,
+    notices: [...(options.notices ?? []), notice],
+  };
+}
+
+export interface HeadlessStreams {
+  output: NodeJS.WritableStream;
+  error: NodeJS.WritableStream;
+  signal?: AbortSignal;
+}
+
+const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
+const COMPLETED_STOP_REASONS: ReadonlySet<string> = new Set(["end_turn", "stop_sequence"]);
+
+export async function runHeadless(
+  options: RunReplOptions & { prompt: string; json?: boolean },
+  { output, error: log, signal }: HeadlessStreams,
+): Promise<number> {
+  const { prompt, json = false, ...rest } = options;
+  const configured = applyConfig(rest);
+  const { projectRoot, homeDir } = configured;
+  const emit = (value: object): void => {
+    if (json) output.write(`${JSON.stringify({ v: 1, ...value })}\n`);
+  };
+  const report = (text: string): void => void log.write(`mh: ${sanitizeText(text)}\n`);
+  const usage = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: 0 };
+  let session: ReplSession | undefined;
+  let interruptCode: number | undefined;
+  let forcedQuit: NodeJS.Timeout | undefined;
+  const quitNow = (): void => {
+    killAllChildProcesses("SIGKILL");
+    process.exit(interruptCode ?? 1);
+  };
+  const stop = (): void => {
+    session?.interrupt();
+    forcedQuit ??= setTimeout(quitNow, SHUTDOWN_GRACE_MS);
+  };
+  const onSignal = (name: NodeJS.Signals): void => {
+    if (interruptCode !== undefined) return quitNow();
+    interruptCode = SIGNAL_EXIT_CODES[name as keyof typeof SIGNAL_EXIT_CODES];
+    stop();
+  };
+  const signals = Object.keys(SIGNAL_EXIT_CODES) as NodeJS.Signals[];
+  for (const name of signals) process.on(name, onSignal);
+  signal?.addEventListener("abort", stop, { once: true });
+  const finish = (result: PromptResult): number => {
+    const isComplete = COMPLETED_STOP_REASONS.has(result.stopReason);
+    const exitCode = interruptCode ?? (isComplete ? 0 : 1);
+    if (!json && result.text) output.write(`${sanitizeText(result.text)}\n`);
+    if (exitCode !== 0 && !signal?.aborted) report(result.error ?? `turn ended early: ${result.stopReason}`);
+    const sessionId = session?.store.sessionId;
+    emit({ type: "result", ok: exitCode === 0, exitCode, sessionId, ...result, usage });
+    return exitCode;
+  };
+  try {
+    session = await ReplSession.open({
+      ...configured,
+      instructions: loadInstructions({ workspace: projectRoot, homeDir }),
+      io: {
+        write: (text) => void log.write(text),
+        ask: async () => {
+          report("denied: nobody can approve this. Use --permission allow-session or yolo.");
+          return undefined;
+        },
+      },
+    });
+    if (session.declinedLane) {
+      throw new UsageError(
+        `Session ${session.store.sessionId} runs on ${session.manager.activeKey}. Omit --lane and --model, or start a new session on ${session.declinedLane}.`,
+      );
+    }
+    for (const note of session.startupNotes) report(note);
+    const { activeLane, store } = session;
+    emit({
+      type: "session",
+      sessionId: store.sessionId,
+      projectRoot: store.projectRoot,
+      laneId: activeLane.id,
+      modelId: activeLane.modelId,
+    });
+    if (interruptCode !== undefined || signal?.aborted) {
+      return finish({ stopReason: "aborted", text: "" });
+    }
+    const result = await session.runOnce(prompt, (event) => {
+      emit(event);
+      if (event.type === "error" && event.retryable) report(`retrying after ${event.message}`);
+      if (event.type !== "usage") return;
+      const { inputUncached, cacheWrite, cacheRead, outputTokens } = event.usage;
+      usage.requests += 1;
+      usage.inputTokens += inputUncached + cacheWrite + cacheRead;
+      usage.cacheReadTokens += cacheRead;
+      usage.outputTokens += outputTokens;
+      usage.costUsd += event.costUsd;
+    });
+    return finish(result);
+  } catch (error) {
+    if (error instanceof UsageError) throw error;
+    return finish({ stopReason: "error", text: "", error: describeError(error) });
+  } finally {
+    for (const name of signals) process.off(name, onSignal);
+    signal?.removeEventListener("abort", stop);
+    await terminateAllChildProcesses();
+    await session?.close();
+    clearTimeout(forcedQuit);
+  }
+}
+
 export async function runRepl(
   options: RunReplOptions,
-  { input: source, output }: ReplStreams = { input: process.stdin, output: process.stdout },
+  { input: source, output, signal: closed }: ReplStreams = {
+    input: process.stdin,
+    output: process.stdout,
+  },
 ): Promise<number> {
   const configured = applyConfig(options);
   const { projectRoot, homeDir, baseDir } = configured;
@@ -1281,7 +1478,7 @@ export async function runRepl(
   };
   let forcedQuit: NodeJS.Timeout | undefined;
   const onTerminate = (signal: NodeJS.Signals): void => {
-    exitCode = signal === "SIGHUP" ? 129 : 143;
+    exitCode = SIGNAL_EXIT_CODES[signal as keyof typeof SIGNAL_EXIT_CODES];
     session?.interrupt();
     input.close();
     forcedQuit ??= setTimeout(quitNow, SHUTDOWN_GRACE_MS);
@@ -1314,6 +1511,11 @@ export async function runRepl(
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
   process.on("SIGHUP", onTerminate);
+  const onClosed = (): void => {
+    session?.interrupt();
+    input.close();
+  };
+  closed?.addEventListener("abort", onClosed, { once: true });
   try {
     session = await open();
     write(session.banner);
@@ -1340,6 +1542,7 @@ export async function runRepl(
     process.off("SIGINT", onInterrupt);
     process.off("SIGTERM", onTerminate);
     process.off("SIGHUP", onTerminate);
+    closed?.removeEventListener("abort", onClosed);
     input.close();
     await terminateAllChildProcesses();
     await session?.close();

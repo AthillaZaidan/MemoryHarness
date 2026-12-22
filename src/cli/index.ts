@@ -3,20 +3,43 @@ import { readFileSync, statSync } from "node:fs";
 import nodeModule from "node:module";
 import path from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import type { TermStream } from "./ui/caps.js";
+import type { PermissionMode } from "../core/types.js";
 import type { EvalArm, ScenarioId } from "../eval/harness.js";
 
 const HELP = `mh - MemoryHarness, a local coding agent with branching context
 
 Usage:
-  mh [--lane <lane>] [--model <id>] [--session <id>] [--dir <workspace>]
+  mh [options]                 Start an interactive session
+  mh -p <prompt> [options]     Run one prompt and print the answer
+  mh sessions                  List this project's sessions
+  mh doctor                    Check the runtime, configuration, and model access
   mh bench [--scenarios S1,S2] [--arms A,B1,B2,B3] [--no-conformance] [--json]
   mh --help | --version
 
 Session options:
-  --lane <lane>       sim (default), anthropic, gemini, openai, claude-cli, agy-cli
-  --model <id>        Model for the lane; without --lane, the model picks the lane
-  --session <id>      Resume a session, or name a new one
-  --dir <workspace>   Workspace directory (default: current directory)
+  --lane <lane>             sim, anthropic, gemini, openai, ollama, claude-cli, agy-cli
+                            (default: the first one that is ready)
+  --model <id>              Model for the lane; without --lane, the model picks the lane
+  --continue                Resume the latest session in this workspace
+  --resume <id>             Resume an existing session
+  --session <id>            Resume a session, or name a new one
+  --dir <workspace>         Workspace directory (default: current directory)
+  --permission <mode>       ask (default), auto-read, allow-session, yolo
+  --cache-retention <time>  Prompt cache lifetime on the anthropic lane: 5m (default) or 1h
+  --plain                   No colors, spinner, or cursor movement
+  --no-color                No colors
+
+Permission modes:
+  ask             Ask before each edit and shell command; without a terminal, deny them
+  auto-read       Read-only: deny edits and shell commands without asking
+  allow-session   Approve file edits; still ask before shell commands
+  yolo            Approve everything (API lanes only)
+
+Headless options:
+  -p, --print <prompt>      Print only the final answer; logs go to stderr. Piped input
+                            of up to 1 MiB is added to the prompt.
+  --json                    With -p, print one JSON object per line: session, events, result
 
 Bench options:
   --scenarios <list>  Scenarios to run, S1 to S6 (default: all)
@@ -25,20 +48,41 @@ Bench options:
   --json              Print the report as JSON instead of Markdown
 
 API lanes read ANTHROPIC_API_KEY, GEMINI_API_KEY or GOOGLE_API_KEY, and
-OPENAI_API_KEY. Set OPENAI_BASE_URL to use another OpenAI-compatible server.
-CLI lanes use the installed claude and agy commands.
+OPENAI_API_KEY. Set OPENAI_BASE_URL to use another OpenAI-compatible server, and
+OLLAMA_HOST to reach Ollama elsewhere. CLI lanes use the installed claude and agy
+commands. Defaults come from ~/.memoryharness/config.json and .memoryharness.json.
 
-Exit codes: 0 success, 1 failure or failed bench gate, 2 invalid usage.
+Exit codes: 0 success, 1 failure or failed bench gate, 2 invalid usage, 130 interrupted.
 `;
 
+const MAX_PIPED_BYTES = 1 << 20;
+const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
+const CACHE_RETENTIONS = ["5m", "1h"] as const;
+const CLOSED_STREAM_CODES: ReadonlySet<string | undefined> = new Set([
+  "EPIPE",
+  "EIO",
+  "ERR_STREAM_DESTROYED",
+]);
+
 const HELP_OPTION = { help: { type: "boolean", short: "h" } } as const;
+const DISPLAY_OPTIONS = {
+  dir: { type: "string" },
+  plain: { type: "boolean" },
+  "no-color": { type: "boolean" },
+} as const;
+const REPORT_OPTIONS = { ...HELP_OPTION, ...DISPLAY_OPTIONS } as const;
 const SESSION_OPTIONS = {
-  ...HELP_OPTION,
+  ...REPORT_OPTIONS,
   version: { type: "boolean", short: "v" },
   lane: { type: "string" },
   model: { type: "string" },
   session: { type: "string" },
-  dir: { type: "string" },
+  continue: { type: "boolean" },
+  resume: { type: "string" },
+  permission: { type: "string" },
+  "cache-retention": { type: "string" },
+  print: { type: "string", short: "p" },
+  json: { type: "boolean" },
 } as const;
 const BENCH_OPTIONS = {
   ...HELP_OPTION,
@@ -55,6 +99,25 @@ export class CliUsageError extends Error {
   }
 }
 
+interface DisplayOptions {
+  dir: string;
+  plain?: boolean;
+  noColor?: boolean;
+}
+
+export interface SessionCommand extends DisplayOptions {
+  command: "repl";
+  lane?: string;
+  modelId?: string;
+  sessionId?: string;
+  resumeId?: string;
+  continueLatest?: boolean;
+  permissionMode?: PermissionMode;
+  cacheRetention?: (typeof CACHE_RETENTIONS)[number];
+  prompt?: string;
+  json?: boolean;
+}
+
 export type CliCommand =
   | { command: "help" }
   | { command: "version" }
@@ -65,7 +128,8 @@ export type CliCommand =
       includeConformance: boolean;
       json: boolean;
     }
-  | { command: "repl"; lane?: string; modelId?: string; sessionId?: string; dir: string };
+  | ({ command: "doctor" | "sessions" } & DisplayOptions)
+  | SessionCommand;
 
 export interface CliStreams {
   input: NodeJS.ReadableStream;
@@ -88,6 +152,14 @@ function parseOptions<T extends ParseArgsOptionsConfig>(args: string[], options:
   return values;
 }
 
+function pickValue<T extends string>(
+  option: string,
+  value: string | undefined,
+  known: readonly T[],
+): T | undefined {
+  return chooseFrom(option, value === undefined ? undefined : [value], known)?.[0];
+}
+
 export function parseCliArgs(argv: readonly string[]): CliCommand {
   if (argv[0] === "bench") {
     const values = parseOptions(argv.slice(1), BENCH_OPTIONS);
@@ -101,22 +173,48 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     };
   }
   const first = argv[0];
+  if (first === "doctor" || first === "sessions") {
+    const values = parseOptions(argv.slice(1), REPORT_OPTIONS);
+    if (values.help) return { command: "help" };
+    return { command: first, ...readDisplayOptions(values) };
+  }
   if (first !== undefined && !first.startsWith("-")) {
     throw new CliUsageError(`Unknown command "${first}"`);
   }
   const values = parseOptions([...argv], SESSION_OPTIONS);
   if (values.help) return { command: "help" };
   if (values.version) return { command: "version" };
+  const targets = [values.session, values.resume, values.continue].filter(Boolean);
+  if (targets.length > 1) {
+    throw new CliUsageError("Use only one of --session, --resume, and --continue");
+  }
+  if (values.json && values.print === undefined) throw new CliUsageError("--json needs -p");
   return {
     command: "repl",
     lane: values.lane,
     modelId: values.model,
     sessionId: values.session,
-    dir: path.resolve(values.dir ?? "."),
+    resumeId: values.resume,
+    continueLatest: values.continue,
+    permissionMode: pickValue("permission", values.permission, PERMISSION_MODES),
+    cacheRetention: pickValue("cache-retention", values["cache-retention"], CACHE_RETENTIONS),
+    prompt: values.print,
+    json: values.json,
+    ...readDisplayOptions(values),
   };
 }
 
+function readDisplayOptions(values: {
+  dir?: string;
+  plain?: boolean;
+  "no-color"?: boolean;
+}): DisplayOptions {
+  const { dir = ".", plain, "no-color": noColor } = values;
+  return { dir: path.resolve(dir), plain, noColor };
+}
+
 function enableTypeScriptImports(): void {
+  if (!import.meta.url.endsWith(".ts")) return;
   const sourceRoot = new URL("../", import.meta.url).href;
   nodeModule.registerHooks?.({
     resolve: (specifier, context, nextResolve) => {
@@ -166,40 +264,157 @@ async function runBench(
   return report.passed ? 0 : 1;
 }
 
-async function startRepl(
-  { lane, modelId, sessionId, dir }: Extract<CliCommand, { command: "repl" }>,
-  { input, output }: CliStreams,
-): Promise<number> {
-  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new CliUsageError(`--dir is not a directory: ${dir}`);
+function requireDirectory(dir: string): void {
+  if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+  throw new CliUsageError(`--dir is not a directory: ${dir}`);
+}
+
+async function readPipedInput(input: NodeJS.ReadableStream & { isTTY?: boolean }): Promise<string> {
+  if (input.isTTY) return "";
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of input) {
+    const buffer = Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_PIPED_BYTES) {
+      throw new CliUsageError("Piped input is larger than 1 MiB. Save it to a file and name the file.");
+    }
+    chunks.push(buffer);
   }
-  const { isLaneKind, LANE_KINDS, runRepl } = await import("./repl.js");
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function appendPipedInput(prompt: string, piped: string): string {
+  if (!piped.trim()) return prompt;
+  const content = piped.replace(/<(\/?stdin>)/gi, "&lt;$1").trimEnd();
+  return `${prompt}\n\n<stdin>\n${content}\n</stdin>`;
+}
+
+async function findSessionId(command: SessionCommand): Promise<string | undefined> {
+  const { dir, sessionId, resumeId, continueLatest } = command;
+  const { hasSession, isSessionId } = await import("./repl.js");
+  if (sessionId !== undefined && !isSessionId(sessionId)) {
+    throw new CliUsageError(`Invalid session id: ${JSON.stringify(sessionId)}`);
+  }
+  if (resumeId !== undefined && !hasSession(dir, resumeId)) {
+    throw new CliUsageError(`No session ${JSON.stringify(resumeId)} here. Run mh sessions.`);
+  }
+  if (!continueLatest) return sessionId ?? resumeId;
+  const { findLatestSession } = await import("./sessions.js");
+  const latest = findLatestSession({ projectRoot: dir });
+  if (!latest) throw new CliUsageError("There is no session to continue in this workspace");
+  return latest.sessionId;
+}
+
+async function readTarget({ lane, modelId, permissionMode }: SessionCommand) {
+  const { assertPermissionMode, isLaneKind, LANE_KINDS, resolveLaneTarget } = await import(
+    "./repl.js"
+  );
   if (lane !== undefined && !isLaneKind(lane)) {
     throw new CliUsageError(`Unknown lane "${lane}". Use ${LANE_KINDS.join(", ")}.`);
   }
-  return runRepl({ projectRoot: dir, lane, modelId, sessionId }, { input, output });
+  if (lane === undefined && modelId === undefined) return {};
+  const text = [lane, modelId].filter((part) => part !== undefined).join(":");
+  try {
+    const target = resolveLaneTarget(text);
+    assertPermissionMode(target.kind, permissionMode);
+    return { lane: target.kind, modelId };
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function startSession(
+  command: SessionCommand,
+  { input, output, error }: CliStreams,
+  signal: AbortSignal,
+): Promise<number> {
+  const { dir, prompt, json, plain, noColor, permissionMode, cacheRetention } = command;
+  requireDirectory(dir);
+  const { chooseLane, hasSession, runHeadless, runRepl } = await import("./repl.js");
+  const target = await readTarget(command);
+  const sessionId = await findSessionId(command);
+  const piped = prompt === undefined ? "" : await readPipedInput(input);
+  const options = {
+    projectRoot: dir,
+    sessionId,
+    permissionMode,
+    cacheRetention,
+    plain,
+    noColor,
+    ...target,
+  };
+  const isResumed = sessionId !== undefined && hasSession(dir, sessionId);
+  const isTerminal = [input, output].every((stream) => (stream as { isTTY?: boolean }).isTTY);
+  const mode = prompt !== undefined ? "headless" : isTerminal ? "terminal" : "piped";
+  const chosen = isResumed ? options : await chooseLane(options, mode);
+  return prompt === undefined
+    ? runRepl(chosen, { input, output, signal })
+    : runHeadless(
+        { ...chosen, prompt: appendPipedInput(prompt, piped), json },
+        { output, error, signal },
+      );
+}
+
+async function runReport(
+  { command, dir, plain, noColor }: Extract<CliCommand, { command: "doctor" | "sessions" }>,
+  output: NodeJS.WritableStream,
+): Promise<number> {
+  requireDirectory(dir);
+  const { detectTermCaps } = await import("./ui/caps.js");
+  const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
+  if (command === "sessions") {
+    const { listSessions, renderSessionList } = await import("./sessions.js");
+    output.write(`${renderSessionList(listSessions({ projectRoot: dir }), { caps })}\n`);
+    return 0;
+  }
+  const { renderDoctorReport, runDoctor } = await import("./doctor.js");
+  const report = await runDoctor({ workspace: dir });
+  output.write(`${renderDoctorReport(report, { caps })}\n`);
+  return report.ok ? 0 : 1;
+}
+
+async function dispatch(
+  command: CliCommand,
+  streams: CliStreams,
+  signal: AbortSignal,
+): Promise<number> {
+  switch (command.command) {
+    case "help":
+      streams.output.write(HELP);
+      return 0;
+    case "version":
+      streams.output.write(`${readVersion()}\n`);
+      return 0;
+  }
+  enableTypeScriptImports();
+  switch (command.command) {
+    case "bench":
+      return runBench(command, streams.output);
+    case "repl":
+      return startSession(command, streams, signal);
+    default:
+      return runReport(command, streams.output);
+  }
 }
 
 export async function runCli(
   argv: readonly string[],
   streams: CliStreams = { input: process.stdin, output: process.stdout, error: process.stderr },
 ): Promise<number> {
+  const closed = new AbortController();
+  const onStreamError = (error: NodeJS.ErrnoException): void => {
+    if (!CLOSED_STREAM_CODES.has(error.code)) throw error;
+    closed.abort();
+  };
+  streams.output.on("error", onStreamError);
+  streams.error.on("error", onStreamError);
   try {
-    const command = parseCliArgs(argv);
-    if (command.command === "help") {
-      streams.output.write(HELP);
-      return 0;
-    }
-    if (command.command === "version") {
-      streams.output.write(`${readVersion()}\n`);
-      return 0;
-    }
-    enableTypeScriptImports();
-    return command.command === "bench"
-      ? await runBench(command, streams.output)
-      : await startRepl(command, streams);
+    const exitCode = await dispatch(parseCliArgs(argv), streams, closed.signal);
+    return closed.signal.aborted && exitCode === 1 ? 0 : exitCode;
   } catch (error) {
-    const isUsageError = error instanceof CliUsageError;
+    const isUsageError =
+      error instanceof CliUsageError || (error instanceof Error && error.name === "UsageError");
     streams.error.write(`mh: ${error instanceof Error ? error.message : String(error)}\n`);
     if (isUsageError) streams.error.write("Run mh --help for usage.\n");
     return isUsageError ? 2 : 1;
