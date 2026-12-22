@@ -1,0 +1,277 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  CORE_TOOL_DEFINITIONS,
+  CodingTools,
+  type CodingToolsOptions,
+} from "../src/api-lane/tools.js";
+import { AllowAllPermissionPolicy, DenyAllPermissionPolicy } from "../src/core/permissions.js";
+
+let base: string;
+let root: string;
+
+beforeEach(() => {
+  base = realpathSync(mkdtempSync(path.join(tmpdir(), "mh-tools-")));
+  root = path.join(base, "work");
+  mkdirSync(path.join(root, "src"), { recursive: true });
+  mkdirSync(path.join(root, "node_modules"));
+  writeFileSync(path.join(root, "src/a.ts"), "one\ntwo\nthree\n");
+  writeFileSync(path.join(root, "node_modules/dep.ts"), "two\n");
+  writeFileSync(path.join(base, "secret.ts"), "two secret\n");
+  symlinkSync(base, path.join(root, "escape"));
+});
+
+afterEach(() => rmSync(base, { recursive: true, force: true }));
+
+const run = (
+  name: string,
+  args: Record<string, unknown>,
+  options: Partial<CodingToolsOptions> = {},
+  signal?: AbortSignal,
+) =>
+  new CodingTools({
+    workspaceRoot: root,
+    permissions: new AllowAllPermissionPolicy(),
+    ...options,
+  }).execute({ id: "c", name, args }, signal);
+
+const isAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("declares nine immutable tools in a fixed order", () => {
+  expect(CORE_TOOL_DEFINITIONS.map((tool) => tool.name)).toEqual([
+    "read_file",
+    "edit_file",
+    "grep",
+    "glob",
+    "run_shell",
+    "branch",
+    "fold",
+    "discard",
+    "unfold",
+  ]);
+  expect(Object.isFrozen(CORE_TOOL_DEFINITIONS)).toBe(true);
+  expect(Object.isFrozen(CORE_TOOL_DEFINITIONS[0]!.inputSchema["properties"])).toBe(true);
+});
+
+describe("read_file", () => {
+  test("returns content verbatim or an inclusive line range", async () => {
+    expect((await run("read_file", { path: "src/a.ts" })).rawText).toBe("one\ntwo\nthree\n");
+    expect((await run("read_file", { path: "src/a.ts", startLine: 2, endLine: 3 })).rawText).toBe(
+      "two\nthree",
+    );
+    expect((await run("read_file", { path: "src/a.ts", startLine: 9 })).isError).toBe(true);
+  });
+
+  test("rejects escapes, directories, and invalid arguments", async () => {
+    for (const args of [
+      { path: "../secret.ts" },
+      { path: "escape/secret.ts" },
+      { path: "src" },
+      { path: "missing" },
+      {},
+      { path: "src/a.ts", startLine: 0 },
+    ]) {
+      const result = await run("read_file", args);
+      expect(result.isError).toBe(true);
+      expect(result.rawText).not.toContain("two secret");
+    }
+  });
+
+  test("summarizes binary files", async () => {
+    writeFileSync(path.join(root, "b.bin"), Buffer.from([1, 0, 2]));
+    expect((await run("read_file", { path: "b.bin" })).rawText).toMatch(
+      /^Binary file: 3 bytes, sha256=[0-9a-f]{64}$/,
+    );
+  });
+});
+
+describe("edit_file", () => {
+  const edit = (args: Record<string, unknown>, options?: Partial<CodingToolsOptions>) =>
+    run("edit_file", { path: "src/a.ts", ...args }, options);
+  const content = (file = "src/a.ts") => readFileSync(path.join(root, file), "utf8");
+
+  test("replaces literal text without interpreting replacement patterns", async () => {
+    const result = await edit({ oldString: "two", newString: "$& $1" });
+    expect(result.isError).toBe(false);
+    expect(content()).toBe("one\n$& $1\nthree\n");
+  });
+
+  test("requires a unique match unless replaceAll is set", async () => {
+    expect((await edit({ oldString: "e", newString: "E" })).rawText).toContain("3 times");
+    expect(content()).toBe("one\ntwo\nthree\n");
+    await edit({ oldString: "e", newString: "E", replaceAll: true });
+    expect(content()).toBe("onE\ntwo\nthrEE\n");
+    expect((await edit({ oldString: "absent", newString: "" })).isError).toBe(true);
+  });
+
+  test("creates new files but never overwrites with an empty oldString", async () => {
+    await run("edit_file", { path: "new/dir/b.ts", oldString: "", newString: "hi" });
+    expect(content("new/dir/b.ts")).toBe("hi");
+    expect((await edit({ oldString: "", newString: "gone" })).rawText).toContain("already exists");
+    expect(content()).toBe("one\ntwo\nthree\n");
+  });
+
+  test("denied or escaping edits touch nothing", async () => {
+    const denied = await edit(
+      { oldString: "one", newString: "x" },
+      { permissions: new DenyAllPermissionPolicy() },
+    );
+    expect(denied.rawText).toContain("permission denied");
+    expect(content()).toBe("one\ntwo\nthree\n");
+    await run("edit_file", { path: "escape/evil.ts", oldString: "", newString: "x" });
+    expect(existsSync(path.join(base, "evil.ts"))).toBe(false);
+  });
+
+  test("refuses to corrupt files that are not valid UTF-8", async () => {
+    writeFileSync(path.join(root, "latin.txt"), Buffer.from([0x61, 0xe9, 0x62]));
+    const result = await run("edit_file", { path: "latin.txt", oldString: "a", newString: "b" });
+    expect(result.rawText).toContain("not valid UTF-8");
+  });
+
+  test("notifies baseline hooks around the write", async () => {
+    const seen: string[] = [];
+    await edit(
+      { oldString: "one", newString: "1" },
+      {
+        beforeEdit: (rel) => void seen.push(`before ${rel} ${content().slice(0, 3)}`),
+        afterEdit: (rel) => void seen.push(`after ${rel} ${content().slice(0, 1)}`),
+      },
+    );
+    expect(seen).toEqual(["before src/a.ts one", "after src/a.ts 1"]);
+  });
+});
+
+describe("grep and glob", () => {
+  test("search literally, skipping ignored directories and symlinks", async () => {
+    writeFileSync(path.join(root, "src/b.ts"), "a.*b TWO\n");
+    expect((await run("grep", { pattern: "two" })).rawText).toBe("src/a.ts:2: two");
+    expect((await run("grep", { pattern: "two", ignoreCase: true })).rawText).toBe(
+      "src/a.ts:2: two\nsrc/b.ts:1: a.*b TWO",
+    );
+    expect((await run("grep", { pattern: ".*", path: "src", glob: "b.*" })).rawText).toStartWith(
+      "src/b.ts:1:",
+    );
+    expect((await run("grep", { pattern: "zzz" })).rawText).toBe("No matches found.");
+    expect((await run("grep", { pattern: "two", path: "escape" })).isError).toBe(true);
+  });
+
+  test("windows very long matching lines", async () => {
+    writeFileSync(path.join(root, "long.txt"), `${"x".repeat(9_000)}NEEDLE${"y".repeat(9_000)}`);
+    const { rawText } = await run("grep", { pattern: "NEEDLE" });
+    expect(rawText).toContain("NEEDLE");
+    expect(rawText.length).toBeLessThan(700);
+  });
+
+  test("lists matching files in sorted order", async () => {
+    writeFileSync(path.join(root, "z.ts"), "");
+    expect((await run("glob", { pattern: "**/*.ts" })).rawText).toBe("src/a.ts\nz.ts");
+    expect((await run("glob", { pattern: "../**" })).rawText).toBe("No files matched.");
+  });
+});
+
+describe("run_shell", () => {
+  test("reports output and exit codes from the workspace root", async () => {
+    const ok = await run("run_shell", { command: "pwd; echo err >&2" });
+    expect(ok).toMatchObject({ isError: false, exitCode: 0 });
+    expect(ok.rawText).toContain(root);
+    expect(ok.rawText).toContain("err");
+    const failed = await run("run_shell", { command: "printf bad; exit 3" });
+    expect(failed).toMatchObject({ isError: true, exitCode: 3, rawText: "bad\n[exit code 3]" });
+    expect((await run("run_shell", { command: "true" })).rawText).toBe("(no output)");
+  });
+
+  test("strips provider keys and closes stdin", async () => {
+    const env = { PATH: process.env["PATH"], ANTHROPIC_API_KEY: "sk-secret", KEEP: "kept" };
+    const result = await run("run_shell", { command: "cat; env" }, { env });
+    expect(result.rawText).toContain("KEEP=kept");
+    expect(result.rawText).not.toContain("sk-secret");
+  });
+
+  test("does not run denied commands", async () => {
+    await run(
+      "run_shell",
+      { command: "touch ran" },
+      { permissions: new DenyAllPermissionPolicy() },
+    );
+    expect(existsSync(path.join(root, "ran"))).toBe(false);
+  });
+
+  test("kills the whole process group on timeout", async () => {
+    const result = await run("run_shell", {
+      command: "sleep 30 & echo $!; wait",
+      timeoutMs: 300,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.rawText).toContain("timed out after 300 ms");
+    await Bun.sleep(50);
+    expect(isAlive(Number.parseInt(result.rawText, 10))).toBe(false);
+  });
+
+  test("kills the process group on abort", async () => {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 200);
+    const started = Date.now();
+    const result = await run("run_shell", { command: "sleep 30" }, {}, abort.signal);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.isError).toBe(true);
+    expect(result.rawText).toContain("interrupted by user");
+  });
+
+  test("returns when the shell exits even if a background child holds the pipes", async () => {
+    const result = await run("run_shell", { command: "sleep 5 & echo $!" });
+    expect(result.exitCode).toBe(0);
+    expect(result.rawText).toContain("background processes");
+    process.kill(Number.parseInt(result.rawText, 10), "SIGKILL");
+  });
+
+  test("streams to a partial file, then renames it into place", async () => {
+    const partialPath = path.join(base, "out_1.partial");
+    const finalPath = path.join(base, "out_1.txt");
+    const result = await run(
+      "run_shell",
+      { command: `echo first; test -s ${partialPath} || sleep 0.2; test -s ${partialPath}` },
+      { beginShellCapture: async () => ({ ref: "out_1", partialPath, finalPath }) },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(partialPath)).toBe(false);
+    expect(readFileSync(finalPath, "utf8")).toBe(result.rawText);
+    expect(statSync(finalPath).mode & 0o777).toBe(0o600);
+    expect(result.capture).toMatchObject({ ref: "out_1", path: finalPath, bytes: 6, lines: 1 });
+  });
+
+  test("caps captured output and flags the dropped bytes", async () => {
+    const result = await run(
+      "run_shell",
+      { command: "head -c 3000000 /dev/zero | tr '\\0' x" },
+      { shellCaptureCapBytes: 1024 * 1024 },
+    );
+    expect(result.rawText).toContain("[capture capped at 1 MB; 1951424 bytes dropped]");
+    expect(result.rawText.length).toBeLessThan(1024 * 1024 + 200);
+  });
+});
+
+test("unknown tools and pre-aborted calls return errors", async () => {
+  expect((await run("nope", {})).isError).toBe(true);
+  expect((await run("glob", { pattern: "*" }, {}, AbortSignal.abort())).rawText).toContain(
+    "interrupted",
+  );
+});
