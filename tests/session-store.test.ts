@@ -437,6 +437,28 @@ describe("commit-point replay", () => {
   });
 });
 
+test("replays retained turns after a committed epoch compaction", async () => {
+  const inEpoch2 = (record: SessionRecordInput) => ({ ...record, epoch: 2 }) as SessionRecordInput;
+  const store = await reopenWith([
+    node("u", null, { role: "user", text: "hi" }),
+    head("trunk", "u"),
+    head("active", "u"),
+    inEpoch2(node("root2", null, { role: "user", text: "summary" })),
+    inEpoch2(node("kept", "root2", { role: "user", text: "latest" })),
+    {
+      kind: "epoch_compact",
+      laneId: LANE,
+      newEpoch: 2,
+      previousHeadNodeId: "u",
+      newRootNodeId: "root2",
+      epochArtifactRef: "ep_1",
+      summary: "summary",
+    },
+  ]);
+  expect(heads(store)).toEqual({ trunk: "kept", active: "kept" });
+  await store.close();
+});
+
 describe("active-head repair", () => {
   test("repairs a dangling branch call only on the branch, leaving trunk at A", async () => {
     const store = await reopenWith([

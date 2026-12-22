@@ -140,6 +140,10 @@ export class ContextNodeTree {
     return this.heads.trunk === null ? [] : this.getPathTo(this.heads.trunk);
   }
 
+  getEpochNodes(epoch: number): ContextNode[] {
+    return [...this.nodes.values()].filter((node) => node.epoch === epoch);
+  }
+
   getUnansweredToolCallIds(): string[] {
     return findUnansweredToolCallIds(this.getActivePath());
   }

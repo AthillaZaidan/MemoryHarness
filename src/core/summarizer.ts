@@ -10,6 +10,12 @@ const MAX_CARRIED_CHARS = 4_000;
 const MAX_LEDGER_ITEMS = 20;
 const MAX_LEDGER_CHARS = 1_500;
 const MAX_RESULT_CHARS = 1_000;
+const MAX_FOCUS_CHARS = 2_000;
+const MAX_FILES = 100;
+const MAX_FILE_CHARS = 400;
+const OMITTED_FILES = /^- \(\d+ earlier files omitted\)$/;
+const FILES_READ_TITLE = "Files read";
+const FILES_MODIFIED_TITLE = "Files modified";
 
 export function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -141,28 +147,96 @@ function summarizeLedger(items: readonly string[]): string[] {
   ];
 }
 
+export interface FileActivity {
+  read: string[];
+  modified: string[];
+}
+
+function splitCarriedSummary(root: ContextNode | undefined): { text: string; files: FileActivity } {
+  const files: FileActivity = { read: [], modified: [] };
+  if (!root || root.parentId !== null || root.epoch <= 1) return { text: "", files };
+  const kept: string[] = [];
+  let target: string[] | undefined;
+  for (const line of root.irView.text.split("\n")) {
+    if (line === `${FILES_READ_TITLE}:`) target = files.read;
+    else if (line === `${FILES_MODIFIED_TITLE}:`) target = files.modified;
+    else if (target && line.startsWith("- ")) {
+      if (!OMITTED_FILES.test(line)) target.push(line.slice(2));
+    } else if (!target || line !== "(none)") {
+      target = undefined;
+      kept.push(line);
+    }
+  }
+  return { text: kept.join("\n"), files };
+}
+
+export function collectFileActivity(
+  nodes: readonly ContextNode[],
+  earlier: FileActivity = { read: [], modified: [] },
+): FileActivity {
+  const read = new Set(earlier.read);
+  const modified = new Set(earlier.modified);
+  const touch = (files: Set<string>, file: string): void => {
+    files.delete(file);
+    files.add(file);
+  };
+  const failed = new Set(
+    nodes.flatMap((node) =>
+      (node.irView.toolResults ?? []).filter((item) => item.isError).map((item) => item.toolUseId),
+    ),
+  );
+  for (const { id, name, args } of nodes.flatMap((node) => node.irView.toolCalls ?? [])) {
+    const file = args["path"];
+    if (typeof file !== "string" || !file || failed.has(id)) continue;
+    if (name === "read_file") touch(read, file);
+    if (name === "edit_file") touch(modified, file);
+  }
+  return { read: [...read].filter((file) => !modified.has(file)), modified: [...modified] };
+}
+
+function summarizeFiles(files: readonly string[]): string[] {
+  const kept = files.slice(-MAX_FILES);
+  const omitted = files.length - kept.length;
+  return [
+    ...(omitted > 0 ? [`- (${omitted} earlier files omitted)`] : []),
+    ...kept.map((file) => `- ${truncateText(file.replace(/[\r\n]+/g, " "), MAX_FILE_CHARS)}`),
+  ];
+}
+
+export interface EpochSummaryOptions {
+  focus?: string;
+  fileNodes?: readonly ContextNode[];
+}
+
 export function summarizeEpochDeterministic(
   nodes: readonly ContextNode[],
   epochArtifactRef: string,
   foldSummaries: readonly string[],
   negativeMemory: readonly string[],
+  options: EpochSummaryOptions = {},
 ): string {
-  const root = nodes[0];
-  const carried =
-    root && root.parentId === null && root.epoch > 1
-      ? section("Carried forward from the previous epoch", [
-          truncateText(root.irView.text, MAX_CARRIED_CHARS),
-        ])
-      : [];
+  const previous = splitCarriedSummary(nodes[0]);
+  const files = collectFileActivity(options.fileNodes ?? nodes, previous.files);
+  const focus = options.focus?.trim();
+  const carried = previous.text
+    ? section("Carried forward from the previous epoch", [
+        truncateText(previous.text, MAX_CARRIED_CHARS),
+      ])
+    : [];
   const latestResults = nodes.findLast((node) => node.irView.toolResults?.length)?.irView
     .toolResults;
   return [
     `Context compacted. Full earlier transcript: unfold({ ref: "${epochArtifactRef}" })`,
+    ...(focus
+      ? section("Focus requested for this summary", [truncateText(focus, MAX_FOCUS_CHARS)])
+      : []),
     ...carried,
     ...section("User messages", summarizeUserMessages(nodes)),
     ...section("Branch findings", summarizeLedger(foldSummaries)),
     ...section("Rejected approaches", summarizeLedger(negativeMemory)),
     ...section("Commands run", listCommands(nodes)),
+    ...section(FILES_READ_TITLE, summarizeFiles(files.read)),
+    ...section(FILES_MODIFIED_TITLE, summarizeFiles(files.modified)),
     ...section("Last assistant text", [lastAssistantText(nodes)]),
     ...section(
       "Latest tool results",

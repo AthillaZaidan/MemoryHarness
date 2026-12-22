@@ -153,6 +153,43 @@ describe("deterministic summaries", () => {
     expect(summary).toContain("Carried forward from the previous epoch:\nORIGINAL OBJECTIVE");
   });
 
+  test("epoch summary extracts file lists and carries them across epochs", () => {
+    const touch = (id: string, name: string, path: string, isError = false) => [
+      node(`a_${id}`, { role: "assistant", text: "", toolCalls: [{ id, name, args: { path } }] }),
+      node(`r_${id}`, {
+        role: "user",
+        text: "",
+        toolResults: [{ toolUseId: id, content: "", isError }],
+      }),
+    ];
+    const first = summarizeEpochDeterministic(
+      [
+        ...touch("0", "read_file", "(auth)/page.tsx"),
+        ...touch("1", "read_file", "read.ts"),
+        ...touch("2", "read_file", "both.ts"),
+        ...touch("3", "edit_file", "both.ts"),
+        ...touch("4", "edit_file", "failed.ts", true),
+      ],
+      "ep_1",
+      [],
+      [],
+    );
+    expect(first).toContain("Files read:\n- (auth)/page.tsx\n- read.ts\nFiles modified:\n- both.ts\nLast");
+    expect(first).not.toContain("failed.ts");
+
+    const root = node("r2", { role: "user", text: first }, { parentId: null, epoch: 2 });
+    const second = summarizeEpochDeterministic(
+      [root, ...touch("5", "edit_file", "read.ts")],
+      "ep_2",
+      [],
+      [],
+      { focus: " the parser " },
+    );
+    expect(second).toContain("Files read:\n- (auth)/page.tsx\nFiles modified:\n- both.ts\n- read.ts\nLast");
+    expect(second.split("Files modified:")).toHaveLength(2);
+    expect(second).toContain("Focus requested for this summary:\nthe parser");
+  });
+
   test("epoch summary stays bounded for long histories", () => {
     const many = Array.from({ length: 2_000 }, (_, index) =>
       node(`n_${index}`, { role: "user", text: `m${index} ${"x".repeat(5_000)}` }),

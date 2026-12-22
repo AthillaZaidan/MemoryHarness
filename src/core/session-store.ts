@@ -587,6 +587,14 @@ function collectPath(nodes: Map<string, NodeAppendRecord>, headId: string): Node
   return result.reverse();
 }
 
+function lastNodeOfEpoch(
+  nodes: ReadonlyMap<string, NodeAppendRecord>,
+  epoch: number,
+): string | undefined {
+  const last = [...nodes.values()].at(-1);
+  return last?.epoch === epoch ? last.nodeId : undefined;
+}
+
 export function recoverActivePath(store: SessionStore, laneId: string): string[] {
   const notices: string[] = [];
   const nodes = new Map<string, NodeAppendRecord>();
@@ -616,7 +624,7 @@ export function recoverActivePath(store: SessionStore, laneId: string): string[]
         break;
       case "epoch_compact":
         commit = {
-          nodeId: record.newRootNodeId,
+          nodeId: lastNodeOfEpoch(nodes, record.newEpoch) ?? record.newRootNodeId,
           label: `epoch_compact ${record.epochArtifactRef}`,
           missing: new Set(["trunk", "active"]),
         };

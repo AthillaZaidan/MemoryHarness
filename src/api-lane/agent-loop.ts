@@ -41,6 +41,8 @@ const DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_MS = 500;
 const DEFAULT_MAX_STEPS_PER_TURN = 200;
+const MAX_RETAINED_TOKENS = 20_000;
+const RETAINED_BUDGET_SHARE = 0.25;
 const MAX_RETRY_DELAY_MS = 60_000;
 const RETRY_JITTER = 0.25;
 const WAITING_STATUS_DELAY_MS = 50;
@@ -49,6 +51,9 @@ const UNFOLD_TURN_CAP_BYTES = 32 * 1024;
 const UNFOLD_NOTICE_BYTES = 256;
 const MAX_NOTICE_REF_BYTES = 80;
 
+const CONTEXT_OVERFLOW_STATUSES: ReadonlySet<number> = new Set([400, 413]);
+const CONTEXT_OVERFLOW_MESSAGE =
+  /(?:prompt|input) is too long|context[_ ]length[_ ]exceeded|maximum context length|exceeds?\b.{0,60}\bcontext (?:window|length|size)|input token count.{0,60}exceeds|request_too_large/i;
 const ACCOUNT_STATUSES: ReadonlySet<number> = new Set([401, 402, 403, 429]);
 
 const TRANSIENT_CODES: ReadonlySet<string> = new Set([
@@ -130,7 +135,20 @@ export interface ApiLaneOptions {
 type SendOutcome =
   | { kind: "ok"; request: AdapterRequest; response: AdapterResponse }
   | { kind: "aborted" }
-  | { kind: "failed"; message: string; code?: string; pausesBranch: boolean };
+  | {
+      kind: "failed";
+      message: string;
+      code?: string;
+      pausesBranch: boolean;
+      contextOverflow: boolean;
+    };
+
+type Retention = "recent_turns" | "pending_prompt";
+
+export interface CompactionResult {
+  epochArtifactRef: string;
+  summary: string;
+}
 
 type EventStream<T> = AsyncGenerator<LaneEvent, T, undefined>;
 
@@ -166,6 +184,23 @@ function isAccountError(error: unknown): boolean {
   const shape = asErrorShape(error);
   const status = readStatus(shape);
   return (status !== undefined && ACCOUNT_STATUSES.has(status)) || shape.code === "missing_api_key";
+}
+
+export function isContextOverflowError(error: unknown): boolean {
+  const status = readStatus(asErrorShape(error));
+  if (status === 413) return true;
+  if (status !== undefined && !CONTEXT_OVERFLOW_STATUSES.has(status)) return false;
+  return CONTEXT_OVERFLOW_MESSAGE.test(errorMessage(error));
+}
+
+function isUserPrompt(node: ContextNode): boolean {
+  const { text, toolResults = [] } = node.irView;
+  return (
+    node.role === "user" &&
+    node.parentId !== null &&
+    toolResults.length === 0 &&
+    text.trim() !== ""
+  );
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -360,6 +395,27 @@ export class ApiLane implements Lane {
     return outcome;
   }
 
+  async compactNow(focus?: string): Promise<CompactionResult | null> {
+    if (this.running) throw new Error("Cannot compact while a turn is running");
+    if (this.tree.getUnansweredToolCallIds().length > 0) {
+      throw new Error("Cannot compact while a tool call is waiting for its result");
+    }
+    if (!this.canCompact()) return null;
+    this.running = true;
+    try {
+      if (this.branches.activeBranch) {
+        const { toolResult } = await this.branches.autoFold("manual_compaction");
+        this.recordToolResult(`t_${this.store.getLastSeq() + 1}`, toolResult);
+      }
+      const result = await this.compactEpoch("recent_turns", focus);
+      this.estimatedTokens = this.estimateContextTokens();
+      this.recordProgress();
+      return result;
+    } finally {
+      this.running = false;
+    }
+  }
+
   async *runTurn(input: LaneTurnInput, signal?: AbortSignal): AsyncIterable<LaneEvent> {
     if (this.running) throw new Error(`Lane ${this.id} is already running a turn`);
     this.running = true;
@@ -370,7 +426,7 @@ export class ApiLane implements Lane {
       try {
         const text = await this.composeUserText(input);
         this.branches.resumeActiveBranch();
-        yield* this.compactIfNeeded(turnId, this.adapter.estimateTokens(text));
+        yield* this.compactIfNeeded(turnId, "recent_turns", this.adapter.estimateTokens(text));
         this.appendNode({ role: "user", text });
         this.recordEvent(turnId, { type: "user", text: input.text });
         stopReason = yield* this.runSteps(turnId, signal);
@@ -473,13 +529,23 @@ export class ApiLane implements Lane {
 
   private async *runSteps(turnId: string, signal?: AbortSignal): EventStream<string> {
     const maxSteps = this.options.maxStepsPerTurn ?? DEFAULT_MAX_STEPS_PER_TURN;
+    let compactedForOverflow = false;
     for (let step = 0; step < maxSteps; step += 1) {
       if (signal?.aborted) return yield* this.pauseForAbort();
-      if (step > 0) yield* this.compactIfNeeded(turnId);
+      if (step > 0) yield* this.compactIfNeeded(turnId, "pending_prompt");
 
       const sent = yield* this.send(signal);
       if (sent.kind === "aborted") return yield* this.pauseForAbort();
       if (sent.kind === "failed") {
+        if (sent.contextOverflow && this.branches.activeBranch) {
+          yield* this.autoFold(turnId, "context_overflow");
+          continue;
+        }
+        if (sent.contextOverflow && !compactedForOverflow && this.canCompact()) {
+          compactedForOverflow = true;
+          yield* this.compactWithStatus("pending_prompt");
+          continue;
+        }
         yield { type: "error", message: sent.message, retryable: false, code: sent.code };
         if (!this.branches.activeBranch) return "error";
         if (sent.pausesBranch) {
@@ -490,6 +556,7 @@ export class ApiLane implements Lane {
         continue;
       }
 
+      compactedForOverflow = false;
       const { response } = sent;
       yield this.recordUsage(sent.request, response);
       this.branches.recordStep(response.usage);
@@ -578,6 +645,7 @@ export class ApiLane implements Lane {
           message: response.text || "Provider returned an error response",
           code: "provider_error",
           pausesBranch: false,
+          contextOverflow: isContextOverflowError(response.text),
         };
       } catch (error) {
         if (signal?.aborted) return { kind: "aborted" };
@@ -586,7 +654,13 @@ export class ApiLane implements Lane {
         const code = errorCode(error);
         const transient = isTransientError(error);
         if (!transient || attempt >= maxRetries) {
-          return { kind: "failed", message, code, pausesBranch: transient || isAccountError(error) };
+          return {
+            kind: "failed",
+            message,
+            code,
+            pausesBranch: transient || isAccountError(error),
+            contextOverflow: !transient && isContextOverflowError(error),
+          };
         }
         retryInMs = this.retryDelayMs(error, attempt);
         yield { type: "error", message, retryable: true, code };
@@ -909,6 +983,10 @@ export class ApiLane implements Lane {
     this.estimatedTokens = this.estimateContextTokens();
     if (stopReason === "error" || stopReason === "aborted") return;
     this.lastSeenSeq = seq;
+    this.recordProgress();
+  }
+
+  private recordProgress(): void {
     this.store.append({
       kind: "lane_update",
       laneId: this.id,
@@ -975,7 +1053,11 @@ export class ApiLane implements Lane {
     return tokens + this.staticTokens;
   }
 
-  private async *compactIfNeeded(turnId: string, incomingTokens = 0): EventStream<void> {
+  private async *compactIfNeeded(
+    turnId: string,
+    retention: Retention,
+    incomingTokens = 0,
+  ): EventStream<void> {
     const overBudget = (): boolean =>
       this.estimateContextTokens() + incomingTokens > this.contextBudgetTokens;
     if (!overBudget()) return;
@@ -983,10 +1065,37 @@ export class ApiLane implements Lane {
       yield* this.autoFold(turnId, "context_budget");
       if (!overBudget()) return;
     }
-    if (this.tree.getTrunkPath().length > 1) await this.compactEpoch();
+    if (this.canCompact()) yield* this.compactWithStatus(retention);
   }
 
-  private async compactEpoch(): Promise<void> {
+  private canCompact(): boolean {
+    return this.tree.getTrunkPath().some((node) => node.role === "assistant");
+  }
+
+  private async *compactWithStatus(retention: Retention): EventStream<void> {
+    yield { type: "status", phase: "compacting" };
+    await this.compactEpoch(retention);
+  }
+
+  private findRetainedStart(nodes: readonly ContextNode[], retention: Retention): number {
+    const earliest = nodes[0]!.epoch > 1 ? 2 : 1;
+    const last = nodes.length - 1;
+    if (retention === "pending_prompt") {
+      return last >= earliest && isUserPrompt(nodes[last]!) ? last : nodes.length;
+    }
+    const limit = Math.min(MAX_RETAINED_TOKENS, this.contextBudgetTokens * RETAINED_BUDGET_SHARE);
+    let start = nodes.length;
+    let tokens = 0;
+    for (let index = last; index >= earliest; index -= 1) {
+      const node = nodes[index]!;
+      tokens += this.adapter.estimateTokens(nodeText(node));
+      if (tokens > limit) break;
+      if (isUserPrompt(node)) start = index;
+    }
+    return start;
+  }
+
+  private async compactEpoch(retention: Retention, focus?: string): Promise<CompactionResult> {
     const nodes = this.tree.getTrunkPath();
     const head = nodes.at(-1)!;
     const artifact = await this.options.artifacts.writeArtifact({
@@ -999,16 +1108,18 @@ export class ApiLane implements Lane {
     ensureArtifactRecorded(this.store, artifact);
     const foldSummaries: string[] = [];
     const negativeMemory: string[] = [];
-    for (const record of this.store.getRecords()) {
-      if (record.kind !== "branch_close" || record.laneId !== this.id) continue;
+    for (const record of recordsOfLane(this.store, this.id)) {
+      if (record.kind !== "branch_close") continue;
       if (record.exit === "discard") negativeMemory.push(record.reason ?? record.summary);
       else foldSummaries.push(record.summary);
     }
+    const retainedStart = this.findRetainedStart(nodes, retention);
     const summary = summarizeEpochDeterministic(
-      nodes,
+      nodes.slice(0, retainedStart),
       artifact.ref,
       foldSummaries,
       negativeMemory,
+      { focus, fileNodes: this.tree.getEpochNodes(head.epoch) },
     );
     const newEpoch = head.epoch + 1;
     const root = this.tree.appendNode({
@@ -1018,6 +1129,7 @@ export class ApiLane implements Lane {
       provider: this.provider,
       modelId: this.modelId,
     });
+    const newHead = this.copyWithoutProviderBlocks(nodes.slice(retainedStart), root);
     this.store.append({
       kind: "epoch_compact",
       laneId: this.id,
@@ -1027,6 +1139,24 @@ export class ApiLane implements Lane {
       epochArtifactRef: artifact.ref,
       summary,
     });
-    this.tree.moveBothHeads(root.nodeId, `epoch ${newEpoch}`);
+    this.tree.moveBothHeads(newHead.nodeId, `epoch ${newEpoch}`);
+    return { epochArtifactRef: artifact.ref, summary };
+  }
+
+  private copyWithoutProviderBlocks(
+    nodes: readonly ContextNode[],
+    parent: ContextNode,
+  ): ContextNode {
+    return nodes.reduce(
+      (previous, { irView, provider, modelId, linkedBranchId }) =>
+        this.tree.appendNode({
+          parentId: previous.nodeId,
+          irView,
+          provider,
+          modelId,
+          linkedBranchId,
+        }),
+      parent,
+    );
   }
 }

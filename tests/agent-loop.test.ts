@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ApiLane, isTransientError, type ApiLaneOptions } from "../src/api-lane/agent-loop.js";
+import {
+  ApiLane,
+  isContextOverflowError,
+  isTransientError,
+  type ApiLaneOptions,
+} from "../src/api-lane/agent-loop.js";
 import { CORE_TOOL_DEFINITIONS, CodingTools } from "../src/api-lane/tools.js";
 import { AllowAllPermissionPolicy } from "../src/core/permissions.js";
 import { FileSessionStore } from "../src/core/session-store.js";
@@ -852,6 +857,122 @@ describe("epoch compaction", () => {
     await collect(lane, "second");
     expect(adapter.requests[1]!.nodes.map((n) => n.epoch)).toEqual([2, 2]);
     expect(adapter.requests[1]!.nodes[1]!.irView.text).toBe("second");
+  });
+});
+
+describe("manual compaction", () => {
+  const thinking = { type: "thinking", thinking: "", signature: "SIG" };
+  const signed = (reply: Reply): Reply => ({ ...reply, rawProviderBlocks: [thinking] });
+
+  test("keeps recent turns verbatim without provider blocks", async () => {
+    const { lane, adapter } = makeLane([
+      { text: "old answer" },
+      signed(uses(call("c1", "read_file", { path: "a.txt" }))),
+      signed({ text: "recent answer" }),
+      { text: "next" },
+    ]);
+    await collect(lane, "old question");
+    await collect(lane, "recent question");
+    const result = await lane.compactNow("the parser");
+    expect(result).toMatchObject({ epochArtifactRef: "ep_1" });
+    for (const part of ["old question", "old answer", "the parser", "- a.txt"]) {
+      expect(result!.summary).toContain(part);
+    }
+    expect(result!.summary).not.toContain("recent question");
+    const path = lane.tree.getActivePath();
+    expect(path.map((n) => n.irView.text)).toEqual([
+      result!.summary,
+      "recent question",
+      "",
+      "",
+      "recent answer",
+    ]);
+    expect(path.every((n) => n.epoch === 2 && n.rawProviderBlocks.length === 0)).toBe(true);
+    expect(findPairingErrors(path)).toEqual([]);
+
+    await collect(lane, "go on");
+    expect(adapter.requests.at(-1)!.serializedPayload).not.toContain("SIG");
+    const before = lane.tree.getActivePath();
+    await store.close();
+    store = openStore();
+    expect(makeLane([]).lane.tree.getActivePath()).toEqual(before);
+  });
+
+  test("summarizes a turn that is larger than the retained window", async () => {
+    const { lane } = makeLane([{ text: "a" }, { text: "y".repeat(100_000) }]);
+    await collect(lane, "first");
+    await collect(lane, "second");
+    const result = await lane.compactNow();
+    expect(result!.summary).toContain("(latest) second");
+    expect(lane.tree.getActivePath()).toHaveLength(1);
+    expect(await lane.compactNow()).toBeNull();
+    expect(records("epoch_compact")).toHaveLength(1);
+  });
+
+  test("folds an open branch first and lists files edited inside it", async () => {
+    const edit = call("e1", "edit_file", { path: "a.txt", oldString: "alpha", newString: "beta" });
+    const { lane } = makeLane([openBranch, uses(edit), httpError(401)]);
+    await collect(lane);
+    expect(lane.activeBranch?.paused).toBe(true);
+    const result = await lane.compactNow();
+    expect(records("branch_close")[0]).toMatchObject({ reason: "manual_compaction" });
+    expect(result!.summary).toContain("Files modified:\n- a.txt");
+    expect(findPairingErrors(lane.tree.getTrunkPath())).toEqual([]);
+  });
+
+  test("refuses to run during a turn and does nothing on an empty lane", async () => {
+    const { lane } = makeLane([{}]);
+    expect(await lane.compactNow()).toBeNull();
+    for await (const event of lane.runTurn({ text: "go" })) {
+      if (event.type === "usage") await expect(lane.compactNow()).rejects.toThrow("running");
+    }
+  });
+});
+
+describe("context overflow", () => {
+  const overflow = () => Object.assign(new Error("prompt is too long: 9 > 5"), { status: 400 });
+
+  test("compacts once, keeps the prompt, and retries", async () => {
+    const { lane, adapter } = makeLane([{ text: "one" }, overflow(), { text: "two" }]);
+    await collect(lane, "first");
+    const events = await collect(lane, "second");
+    expect(stopReason(events)).toBe("end_turn");
+    expect(events.filter((e) => e.type === "error")).toEqual([]);
+    expect(events[0]).toEqual({ type: "status", phase: "compacting" });
+    expect(adapter.requests.at(-1)!.nodes.map((n) => n.epoch)).toEqual([2, 2]);
+    expect(adapter.requests.at(-1)!.nodes[1]!.irView.text).toBe("second");
+  });
+
+  test("gives up when the compacted request still does not fit", async () => {
+    const { lane, adapter } = makeLane([{ text: "one" }, overflow(), overflow()]);
+    await collect(lane, "first");
+    const events = await collect(lane, "second");
+    expect(stopReason(events)).toBe("error");
+    expect(adapter.requests).toHaveLength(3);
+    expect(records("epoch_compact")).toHaveLength(1);
+  });
+
+  test("folds an open branch before compacting trunk", async () => {
+    const { lane } = makeLane([openBranch, overflow(), overflow(), { text: "ok" }]);
+    expect(stopReason(await collect(lane))).toBe("end_turn");
+    expect(records("branch_close")[0]).toMatchObject({ reason: "context_overflow" });
+    expect(records("epoch_compact")).toHaveLength(1);
+  });
+
+  test("recognizes each provider's wording", () => {
+    for (const message of [
+      "This model's maximum context length is 128000 tokens.",
+      "Your input exceeds the context window of this model.",
+      "The input token count (2000000) exceeds the maximum number of tokens allowed",
+      "the request exceeds the available context size",
+    ]) {
+      expect(isContextOverflowError(Object.assign(new Error(message), { status: 400 }))).toBe(true);
+    }
+    expect(isContextOverflowError(httpError(413))).toBe(true);
+    expect(isContextOverflowError(httpError(400))).toBe(false);
+    expect(
+      isContextOverflowError(Object.assign(new Error("prompt is too long"), { status: 429 })),
+    ).toBe(false);
   });
 });
 
