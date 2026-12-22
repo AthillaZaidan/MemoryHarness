@@ -1,6 +1,8 @@
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { runConformanceSuite, type ConformanceReport } from "./conformance.js";
 import {
   EVAL_ARMS,
+  isFailedGate,
   type ArmMetrics,
   type EvalArm,
   type GateResult,
@@ -33,6 +35,7 @@ export interface EvalSuiteOptions {
   scenarios?: readonly ScenarioId[];
   arms?: readonly EvalArm[];
   includeConformance?: boolean;
+  signal?: AbortSignal;
 }
 
 export const SCENARIO_IDS: readonly ScenarioId[] = ["S1", "S2", "S3", "S4", "S5", "S6"];
@@ -64,10 +67,16 @@ export function listScenarioResults(report: EvalReport): ScenarioResult[] {
 export async function runEvalSuite(options: EvalSuiteOptions = {}): Promise<EvalReport> {
   const ids = pick("scenario", options.scenarios ?? SCENARIO_IDS, SCENARIO_IDS);
   const arms = pick("arm", options.arms ?? EVAL_ARMS, EVAL_ARMS);
+  const { signal } = options;
   const scenarios: EvalScenarioResults = {};
-  for (const id of ids) Object.assign(scenarios, { [id]: await RUNNERS[id](arms) });
+  for (const id of ids) {
+    await yieldToEventLoop();
+    signal?.throwIfAborted();
+    Object.assign(scenarios, { [id]: await RUNNERS[id](arms) });
+  }
   const conformance =
-    options.includeConformance === false ? undefined : await runConformanceSuite();
+    options.includeConformance === false ? undefined : await runConformanceSuite(signal);
+  signal?.throwIfAborted();
   const results = Object.values(scenarios) as ScenarioResult[];
   return {
     scenarios,
@@ -88,7 +97,7 @@ function table(headers: readonly string[], rows: readonly (readonly string[])[])
 }
 
 function armRow(result: ScenarioResult, metrics: ArmMetrics): string[] {
-  const failedGates = result.gates.filter((entry) => !entry.passed).length;
+  const failedGates = result.gates.filter(isFailedGate).length;
   return [
     result.id,
     metrics.arm,
@@ -182,12 +191,14 @@ export function formatEvalReportMarkdown(report: EvalReport): string {
       result.id,
       entry.name,
       entry.detail,
-      status(entry.passed),
+      entry.skipped ? "SKIPPED" : status(entry.passed),
     ]),
   );
+  const skipped = results.flatMap(({ gates }) => gates.filter((entry) => entry.skipped)).length;
+  const skippedNote = skipped > 0 ? ` (${skipped} gate${skipped === 1 ? "" : "s"} skipped)` : "";
   return [
     "# MemoryHarness evaluation",
-    `Overall: **${status(report.passed)}**. Offline run with simulated caching and scripted replies.`,
+    `Overall: **${status(report.passed)}**${skippedNote}. Offline run with simulated caching and scripted replies.`,
     ...(armRows.length > 0
       ? [
           "## Arm comparison",

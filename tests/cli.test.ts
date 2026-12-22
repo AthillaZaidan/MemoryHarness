@@ -613,7 +613,21 @@ describe("ReplSession", () => {
     });
     expect(await type("/bench s1, S6")).toContain("Overall: **PASS**");
     await type("/bench");
-    expect(seen).toEqual([{ scenarios: ["S1", "S6"] }, { scenarios: undefined }]);
+    expect(seen.map((options) => options?.scenarios)).toEqual([["S1", "S6"], undefined]);
+    expect(seen[0]!.signal!.aborted).toBe(false);
+  });
+
+  test("Ctrl-C cancels a running benchmark", async () => {
+    await open({
+      runEval: async (options) => {
+        expect(session.interrupt()).toBe("aborted");
+        options!.signal!.throwIfAborted();
+        return { scenarios: {}, passed: true };
+      },
+    });
+    const text = await type("/bench");
+    expect(text).toContain("Benchmark cancelled.");
+    expect(text).not.toContain("Overall");
   });
 
   test("releases the session lock when opening fails", async () => {

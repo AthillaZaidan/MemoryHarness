@@ -158,6 +158,7 @@ export interface GateResult {
   name: string;
   passed: boolean;
   detail: string;
+  skipped?: boolean;
 }
 
 export interface ScenarioResult {
@@ -170,6 +171,14 @@ export interface ScenarioResult {
 
 export function gate(name: string, passed: boolean, detail: string | number): GateResult {
   return { name, passed, detail: String(detail) };
+}
+
+export function skippedGate(name: string, needs: readonly EvalArm[]): GateResult {
+  return { name, passed: false, skipped: true, detail: `needs arm ${needs.join(" and ")}` };
+}
+
+export function isFailedGate({ passed, skipped }: GateResult): boolean {
+  return !passed && !skipped;
 }
 
 export function summarizeScenario(
@@ -191,21 +200,18 @@ export function summarizeScenario(
       : []),
     ...ownGates,
   ];
-  return { id, title, arms, gates, passed: gates.every((entry) => entry.passed) };
+  return { id, title, arms, gates, passed: !gates.some(isFailedGate) };
 }
 
 export function trunkReductionGates(arms: readonly ArmMetrics[]): GateResult[] {
   const baseline = arms.find((metrics) => metrics.arm === "A");
-  if (!baseline) return [];
   return arms
     .filter((metrics) => armOffloads(metrics.arm))
     .map(({ arm, peakTrunkContext }) => {
+      const name = `${arm} peak trunk context is at least 40% below A`;
+      if (!baseline) return skippedGate(name, ["A"]);
       const reduction = 1 - peakTrunkContext / baseline.peakTrunkContext;
-      return gate(
-        `${arm} peak trunk context is at least 40% below A`,
-        reduction >= 0.4,
-        `${(reduction * 100).toFixed(1)}%`,
-      );
+      return gate(name, reduction >= 0.4, `${(reduction * 100).toFixed(1)}%`);
     });
 }
 
@@ -221,6 +227,7 @@ export function openEvalSession(options: EvalSessionOptions): EvalSession {
     sessionId: options.sessionId ?? "eval",
     baseDir: stateDir(workspace),
     clock,
+    fsync: false,
   });
   const artifacts = new FileArtifactStore(store);
   const snapshots = new WorkspaceSnapshotService({ store, artifactStore: artifacts });

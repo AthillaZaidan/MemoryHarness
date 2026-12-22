@@ -1198,10 +1198,22 @@ export class ReplSession {
     const { formatEvalReportMarkdown, runEvalSuite } = await import("../eval/runner.js");
     const scenarios = parseList(rest);
     this.print("Running the offline suite...");
-    const report = await (this.runEval ?? runEvalSuite)({
-      scenarios: scenarios.length > 0 ? (scenarios as EvalSuiteOptions["scenarios"]) : undefined,
-    });
-    this.print(formatEvalReportMarkdown(report));
+    const running = new AbortController();
+    this.turn = running;
+    this.screen.setStatus("running the offline suite");
+    try {
+      const report = await (this.runEval ?? runEvalSuite)({
+        scenarios: scenarios.length > 0 ? (scenarios as EvalSuiteOptions["scenarios"]) : undefined,
+        signal: running.signal,
+      });
+      this.print(formatEvalReportMarkdown(report));
+    } catch (error) {
+      if (!running.signal.aborted) throw error;
+      this.print("Benchmark cancelled.");
+    } finally {
+      this.turn = undefined;
+      this.screen.setStatus(undefined);
+    }
   }
 
   private renderHelp(): string {

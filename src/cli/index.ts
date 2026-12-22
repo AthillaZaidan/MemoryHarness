@@ -253,15 +253,26 @@ async function runBench(
   const { EVAL_ARMS } = await import("../eval/harness.js");
   const pick = <T extends string>(option: "scenarios" | "arms", known: readonly T[]) =>
     chooseFrom(option, options[option] === undefined ? undefined : parseList(options[option]), known);
-  const report = await runEvalSuite({
-    scenarios: pick<ScenarioId>("scenarios", SCENARIO_IDS),
-    arms: pick<EvalArm>("arms", EVAL_ARMS),
-    includeConformance: options.includeConformance,
-  });
-  output.write(
-    options.json ? `${JSON.stringify(report, null, 2)}\n` : formatEvalReportMarkdown(report),
-  );
-  return report.passed ? 0 : 1;
+  const interrupted = new AbortController();
+  const onInterrupt = (): void => interrupted.abort();
+  process.once("SIGINT", onInterrupt);
+  try {
+    const report = await runEvalSuite({
+      scenarios: pick<ScenarioId>("scenarios", SCENARIO_IDS),
+      arms: pick<EvalArm>("arms", EVAL_ARMS),
+      includeConformance: options.includeConformance,
+      signal: interrupted.signal,
+    });
+    output.write(
+      options.json ? `${JSON.stringify(report, null, 2)}\n` : formatEvalReportMarkdown(report),
+    );
+    return report.passed ? 0 : 1;
+  } catch (error) {
+    if (interrupted.signal.aborted) return 130;
+    throw error;
+  } finally {
+    process.off("SIGINT", onInterrupt);
+  }
 }
 
 function requireDirectory(dir: string): void {

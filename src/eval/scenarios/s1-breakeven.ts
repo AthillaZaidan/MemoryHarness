@@ -8,6 +8,7 @@ import {
   payloadLines,
   summarizeScenario,
   toolCall,
+  skippedGate,
   withEvalSession,
   type ArmMetrics,
   type EvalArm,
@@ -191,13 +192,13 @@ export async function runScenarioS1(arms: readonly EvalArm[] = EVAL_ARMS): Promi
       metrics,
       [
         gate("every sweep size is valid with no avoidable misses", sweepProblems === 0, sweepProblems),
-        ...breakEven.map(({ explorationTokens, relativeError }) =>
-          gate(
-            `break-even within 10% of formula at D=${explorationTokens}`,
-            relativeError <= TOLERANCE,
-            `${(relativeError * 100).toFixed(1)}% off`,
-          ),
-        ),
+        ...EXPLORATION_TOKENS.map((explorationTokens) => {
+          const name = `break-even within 10% of formula at D=${explorationTokens}`;
+          const measured = breakEven.find((entry) => entry.explorationTokens === explorationTokens);
+          if (!measured) return skippedGate(name, ["A", "B1"]);
+          const { relativeError } = measured;
+          return gate(name, relativeError <= TOLERANCE, `${(relativeError * 100).toFixed(1)}% off`);
+        }),
       ],
     ),
     surface,

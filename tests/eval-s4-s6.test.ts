@@ -97,6 +97,33 @@ describe("eval runner", () => {
     expect(markdown).not.toContain("## Conformance");
   }, 30_000);
 
+  test("reports the gates it cannot measure without arm A", async () => {
+    const arms = ["B1", "B2"] as const;
+    const report = await runEvalSuite({ scenarios: ["S1", "S3"], arms, includeConformance: false });
+    const skipped = [report.scenarios.S1!, report.scenarios.S3!].flatMap(({ gates }) =>
+      gates.filter((entry) => entry.skipped),
+    );
+    expect(skipped.map(({ passed, detail }) => [passed, detail])).toEqual([
+      ...Array(3).fill([false, "needs arm A and B1"]),
+      [false, "needs arm A"],
+    ]);
+    expect(report.passed).toBe(true);
+    const markdown = formatEvalReportMarkdown(report);
+    expect(markdown).toContain("Overall: **PASS** (4 gates skipped)");
+    expect(markdown).toContain(
+      "| S3 | B2 peak trunk context is at least 40% below A | needs arm A | SKIPPED |",
+    );
+  }, 30_000);
+
+  test("stops when the signal aborts", async () => {
+    await expect(runEvalSuite({ signal: AbortSignal.abort() })).rejects.toThrow("abort");
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 0);
+    await expect(runEvalSuite({ scenarios: ["S6", "S5"], signal: abort.signal })).rejects.toThrow(
+      "abort",
+    );
+  }, 30_000);
+
   test("rejects unknown scenarios and empty selections", async () => {
     await expect(runEvalSuite({ scenarios: ["S9" as "S1"] })).rejects.toThrow("Unknown scenario: S9");
     await expect(runEvalSuite({ arms: [] })).rejects.toThrow("Choose at least one arm");

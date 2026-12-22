@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { INTERRUPTED_TOOL_MESSAGE, resolveSessionDir } from "../core/session-store.js";
 import type { AdapterRequest, SessionRecord } from "../core/types.js";
 import {
@@ -463,9 +464,11 @@ function finish(
   return { id, name, passed: failures.length === 0, casesChecked, failures };
 }
 
-export async function runConformanceSuite(): Promise<ConformanceReport> {
+export async function runConformanceSuite(signal?: AbortSignal): Promise<ConformanceReport> {
   const checks: ConformanceCheck[] = [];
   for (const check of [checkPrefixes, checkPostFold, checkPairing, checkCrashRecovery, checkReplay]) {
+    await yieldToEventLoop();
+    signal?.throwIfAborted();
     checks.push(await check());
   }
   return { passed: checks.every((check) => check.passed), checks };
