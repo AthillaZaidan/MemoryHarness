@@ -1,0 +1,62 @@
+{
+  "updatedAt": "2026-12-22",
+  "currency": "USD",
+  "models": {
+    "claude-sonnet-5-6": {
+      "provider": "anthropic",
+      "modelId": "claude-sonnet-5-6",
+      "inputPerMTok": 2.0,
+      "outputPerMTok": 10.0,
+      "cacheWrite5mPerMTok": 2.5,
+      "cacheWrite1hPerMTok": 4.0,
+      "cacheReadPerMTok": 0.1,
+      "verifiedAt": "2026-12-22",
+      "notes": "Verified 2026-12-22: 0.05x read, 1.25x 5m write, 2.0x 1h write."
+    },
+    "claude-opus-5-6": {
+      "provider": "anthropic",
+      "modelId": "claude-opus-5-6",
+      "inputPerMTok": 5.0,
+      "outputPerMTok": 25.0,
+      "cacheWrite5mPerMTok": 6.25,
+      "cacheWrite1hPerMTok": 10.0,
+      "cacheReadPerMTok": 0.25,
+      "verifiedAt": "2026-12-22",
+      "notes": "Dated estimate/reference as of 2026-12-22: 0.05x read, 1.25x 5m write, 2.0x 1h write."
+    },
+    "gemini-4-pro": {
+      "provider": "gemini",
+      "modelId": "gemini-4-pro",
+      "inputPerMTok": 1.25,
+      "outputPerMTok": 10.0,
+      "cacheWrite5mPerMTok": 1.5625,
+      "cacheReadPerMTok": 0.0625,
+      "cacheWriteEffectiveDate": "2027-01-12",
+      "cacheWriteBeforeDatePerMTok": 1.25,
+      "verifiedAt": "2026-12-22",
+      "notes": "Dated reference as of 2026-12-22: cache write 1.0x until 2027-01-12, 1.25x effective 2027-01-12."
+    },
+    "gemini-4": {
+      "provider": "gemini",
+      "modelId": "gemini-4",
+      "inputPerMTok": 1.25,
+      "outputPerMTok": 10.0,
+      "cacheWrite5mPerMTok": 1.5625,
+      "cacheReadPerMTok": 0.0625,
+      "cacheWriteEffectiveDate": "2027-01-12",
+      "cacheWriteBeforeDatePerMTok": 1.25,
+      "verifiedAt": "2026-12-22",
+      "notes": "Dated alias matching gemini-4-pro: cache write 1.0x until 2027-01-12, 1.25x effective 2027-01-12."
+    },
+    "gpt-5-6": {
+      "provider": "openai",
+      "modelId": "gpt-5-6",
+      "inputPerMTok": 2.0,
+      "outputPerMTok": 8.0,
+      "cacheWrite5mPerMTok": 2.5,
+      "cacheReadPerMTok": 0.2,
+      "verifiedAt": "2026-12-22",
+      "notes": "Dated reference as of 2026-12-22: 0.1x read, 1.25x write."
+    }
+  }
+}
