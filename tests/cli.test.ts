@@ -571,6 +571,27 @@ describe("ReplSession", () => {
     expect(await type("/permissions mode nope")).toContain("Usage: /permissions mode");
   });
 
+  test("continues on its own when a background command ends", async () => {
+    const seen: string[] = [];
+    const steps = [calls("c1", "run_shell", { command: "sleep 1.2; echo built", background: true })];
+    await open({
+      permissionMode: "yolo",
+      createLane: scripted((request) => {
+        seen.push(request.nodes.at(-1)!.irView.text);
+        return steps.shift() ?? { stopReason: "end_turn", text: "done" };
+      }),
+    });
+    await type("build it");
+    expect(await type("/tasks")).toContain("bg_1  running for");
+    await new Promise<void>((resolve) => void session.onNotice(resolve));
+    output = "";
+    await session.runNotices();
+    expect(stripAnsi(output)).toContain("bg_1 exited with code 0");
+    expect(seen.at(-1)).toContain("the user did not type this");
+    expect(seen.at(-1)).toContain("built");
+    expect(session.hasNotices).toBe(false);
+  });
+
   test("/compact, /export, /cost, and /sessions work on the current session", async () => {
     await open();
     expect(await type("/compact")).toContain("Nothing to compact yet");
