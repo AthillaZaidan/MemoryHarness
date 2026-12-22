@@ -483,6 +483,7 @@ export interface ProviderAdapter {
   ): Promise<AdapterResponse>;
   parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse;
   estimateTokens(text: string): number;
+  dispose?(): void;
 }
 
 export interface LaneTurnInput {
@@ -538,6 +539,7 @@ export interface Lane {
   warmth(now?: number): Warmth;
   runTurn(input: LaneTurnInput, signal?: AbortSignal): AsyncIterable<LaneEvent>;
   compactNow?(focus?: string): Promise<{ epochArtifactRef: string; summary: string } | null>;
+  close?(): void;
 }
 
 export interface Capsule {

@@ -387,6 +387,10 @@ export class ApiLane implements Lane {
     return now - this.lastActiveAt < this.ttlMs ? "likely_warm" : "likely_cold";
   }
 
+  close(): void {
+    this.adapter.dispose?.();
+  }
+
   async closePausedBranch(exit: "fold" | "discard", reason?: string): Promise<BranchCloseOutcome> {
     if (this.running) throw new Error("Cannot close a branch while a turn is running");
     const outcome = await this.branches.closePausedBranch(exit, reason);
