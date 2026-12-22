@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { resolveSessionDir } from "../core/session-store.js";
+import { resolveSessionDir, withoutUndoneTurns } from "../core/session-store.js";
 import { SCHEMA_VERSION, type SessionRecord, type TurnEventRecord } from "../core/types.js";
 import { isLaneKind, type LaneKind } from "./repl.js";
 import { layoutWidth, style, type TermCaps } from "./ui/caps.js";
@@ -52,8 +52,9 @@ function findActiveLane(records: readonly SessionRecord[]) {
 
 export function summarizeSession(
   sessionId: string,
-  records: readonly SessionRecord[],
+  all: readonly SessionRecord[],
 ): SessionSummary {
+  const records = withoutUndoneTurns(all);
   const events = records.filter((record): record is TurnEventRecord => record.kind === "turn_event");
   const prompts = events.filter(({ type }) => type === "user");
   const title = prompts.map(({ text }) => sanitizeLine(text ?? "")).find(Boolean) ?? "(untitled)";
