@@ -546,10 +546,29 @@ describe("ReplSession", () => {
     answers = ["y"];
     const text = await type("go");
     expect(questions).toEqual([
-      "Allow? [y] once  [s] session (run_shell:echo hi)  [n] deny: ",
+      "Allow? [y] once  [s] session (run_shell:echo hi)  [p] always in this project (echo *)  [n] deny: ",
     ]);
     expect(text).toMatch(/running run_shell echo hi\n/);
     expect(text).toMatch(/ok run_shell .* exit 0/);
+  });
+
+  test("keeps project approvals across sessions and lists them", async () => {
+    const steps = [
+      calls("c1", "run_shell", { command: "echo hi" }),
+      calls("c2", "run_shell", { command: "echo again" }),
+    ];
+    const createLane = scripted(() => steps.shift() ?? { stopReason: "end_turn", text: "done" });
+    await open({ createLane });
+    answers = ["p"];
+    expect(await type("go")).toContain("ok run_shell");
+    expect(questions).toHaveLength(1);
+    await session.close();
+    await open({ sessionId: "second" });
+    expect(await type("/permissions")).toContain("1. allow run_shell echo *");
+    expect(await type("/permissions remove 1")).toContain("Removed: run_shell echo *");
+    expect(await type("/permissions")).not.toContain("echo *");
+    expect(await type("/permissions mode yolo")).toContain("Permission mode: yolo");
+    expect(await type("/permissions mode nope")).toContain("Usage: /permissions mode");
   });
 
   test("/compact, /export, /cost, and /sessions work on the current session", async () => {
