@@ -27,6 +27,11 @@ export class FakeArtifactStore implements ArtifactStore {
 
   constructor(store?: SessionStore) {
     this.store = store;
+    for (const record of store?.getRecords() ?? []) {
+      if (record.kind !== "artifact_register") continue;
+      const { artifactKind: kind, ...fields } = record;
+      this.entries.set(record.ref, { ...fields, kind });
+    }
   }
 
   async writeArtifact(options: WriteArtifactOptions): Promise<ArtifactEntry> {
