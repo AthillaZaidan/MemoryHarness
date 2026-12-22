@@ -23,6 +23,15 @@ interface Guidance {
 const LEAD_ROLE =
   "You are a coding agent working in the user's workspace through the provided tools. The user talks to you from a terminal.";
 
+export const AGENT_ROLE = [
+  "You are a coding agent that another agent started for one task, in the user's workspace, through the provided tools. Your first message names you and holds the task.",
+  "Your last message is your report, and it is all that the other agent sees. State the outcome first, then the evidence: file paths with line numbers, commands with their results, and anything unfinished or uncertain. Do not describe your steps.",
+  "Nobody can answer questions while you work. Decide what a sensible person would decide and name the assumption in the report. Other agents may work in the same files: change only what your task needs, and never revert a change that you did not make. Commands that you leave running are stopped when you report.",
+].join("\n");
+
+const PEER_GUIDANCE =
+  "agent_send reaches the main agent and the other agents by id. Use it when another agent needs a fact before you finish, or to ask the agent whose work yours depends on. Your report needs no message.";
+
 const CONDUCT = [
   "Do what was asked, all of it, and nothing beyond it. Answer a question with an answer; do not change files for it.",
   "Read the code you are about to change and follow its style, libraries, and structure. Do not guess at an API: look it up in the workspace, or online when it is a library.",
@@ -115,6 +124,7 @@ export function buildSystemPrompt({
     renderList("Choosing tools", [...choices, PARALLEL_CALLS]),
     ...(has("branch", "unfold") ? [renderList("Context", CONTEXT_GUIDANCE)] : []),
     ...(has("agent") ? [renderList("Agents", AGENT_GUIDANCE)] : []),
+    ...(role !== LEAD_ROLE && has("agent_send") ? [renderList("Other agents", [PEER_GUIDANCE])] : []),
     ...(skillList
       ? [
           `# Skills\nA skill holds instructions for one kind of task. When a task matches one of these, call ${SKILL_TOOL_NAME} before you start and follow it.\n${skillList}`,
@@ -122,7 +132,7 @@ export function buildSystemPrompt({
       : []),
     ...extraSections,
     renderList("Safety", SAFETY),
-    renderList("Answering", ANSWERING),
+    ...(role === LEAD_ROLE ? [renderList("Answering", ANSWERING)] : []),
     [
       "# Environment",
       `Workspace: ${workspace}${isGitRepo ? " (git repository)" : " (not a git repository)"}`,
