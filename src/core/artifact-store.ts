@@ -538,9 +538,9 @@ export class FileArtifactStore implements ArtifactStore {
         : Buffer.from(options.content);
 
     const sha256 = sha256Hex(bytes);
-    const rawText = Buffer.from(bytes).toString("utf8");
-    const viewText = renderArtifactView(rawText, options.view);
-    const lines = countLines(viewText);
+    const lines =
+      options.lines ??
+      countLines(options.viewText ?? renderArtifactView(bytes.toString("utf8"), options.view));
 
     // Atomic write-before-reference: partial -> rename BEFORE ledger append.
     atomicWritePrivateFile(absPath, bytes);

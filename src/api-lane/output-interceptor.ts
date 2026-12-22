@@ -1,7 +1,6 @@
 import {
   countLines,
   formatJsonTokenPretty,
-  renderArtifactView,
   sha256Hex,
   stripAnsiAndCr,
 } from "../core/artifact-store.js";
@@ -351,14 +350,24 @@ function buildPreview(params: {
   capped: boolean;
   view: ArtifactView;
   viewText: string;
+  lineCount: number;
   isBinary: boolean;
   budgetBytes: number;
   longLineThreshold: number;
 }): string {
-  const { ref, raw, rawBytes, capped, view, viewText, isBinary, budgetBytes, longLineThreshold } =
-    params;
+  const {
+    ref,
+    raw,
+    rawBytes,
+    capped,
+    view,
+    viewText,
+    lineCount,
+    isBinary,
+    budgetBytes,
+    longLineThreshold,
+  } = params;
   const lines = viewText.length === 0 ? [] : viewText.split("\n");
-  const lineCount = countLines(viewText);
   const capNote = capped ? " | [capture capped at 10 MB]" : "";
   const footer = buildPointerFooter(ref);
 
@@ -667,7 +676,8 @@ export async function interceptToolOutputs(
     const cleaned = item.isBinary ? "" : stripAnsiAndCr(rawText);
     const jsonPretty = item.isBinary ? null : formatJsonTokenPretty(cleaned);
     const view: ArtifactView = jsonPretty !== null ? "json_pretty" : "text";
-    const viewText = item.isBinary ? "" : renderArtifactView(rawText, view);
+    const viewText = jsonPretty ?? cleaned;
+    const lineCount = countLines(viewText);
 
     const predictedRef = predictNextOutRef(store);
     const previewSent = buildPreview({
@@ -677,6 +687,7 @@ export async function interceptToolOutputs(
       capped: item.capped,
       view,
       viewText,
+      lineCount,
       isBinary: item.isBinary,
       budgetBytes: item.allocatedPreviewBytes,
       longLineThreshold: config.longLineThreshold,
@@ -686,6 +697,7 @@ export async function interceptToolOutputs(
       kind: "output",
       view,
       content: item.cappedBytes,
+      ...(item.isBinary ? {} : { viewText, lines: lineCount }),
       refPrefix: "out",
       tool: item.raw.toolName,
       command: item.raw.command,

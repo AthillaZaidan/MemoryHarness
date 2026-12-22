@@ -188,6 +188,31 @@ describe("FileArtifactStore", () => {
     expect(entry.lines).toBe(5);
   });
 
+  test("honors caller-supplied view text and line counts without altering stored bytes", async () => {
+    const sessionDir = createTempDir();
+    const artifacts = new FileArtifactStore(createMockStore(sessionDir));
+    const content = '{"a":1}';
+
+    const fromText = await artifacts.writeArtifact({
+      kind: "output",
+      view: "json_pretty",
+      content,
+      viewText: "one\ntwo\nthree\nfour",
+    });
+    const fromLines = await artifacts.writeArtifact({
+      kind: "output",
+      view: "json_pretty",
+      content,
+      viewText: "ignored",
+      lines: 9,
+    });
+
+    expect(fromText.lines).toBe(4);
+    expect(fromLines.lines).toBe(9);
+    expect(fromText.sha256).toBe(fromLines.sha256);
+    expect(await artifacts.readViewText(fromText.ref)).toBe('{\n  "a": 1\n}');
+  });
+
   test("rejects unknown refs and path traversal attempts", async () => {
     const sessionDir = createTempDir();
     const store = createMockStore(sessionDir);

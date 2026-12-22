@@ -10,6 +10,7 @@ import {
   type SessionRecord,
   type SessionRecordInput,
   type SessionStore,
+  type WriteArtifactOptions,
 } from "../src/core/types.js";
 
 const tempDirs: string[] = [];
@@ -49,6 +50,30 @@ afterEach(() => {
 });
 
 describe("interceptToolOutputs", () => {
+  test("hands rendered view text and line counts to the artifact store", async () => {
+    const { store } = createHarness();
+    const captured: WriteArtifactOptions[] = [];
+    const write = store.writeArtifact.bind(store);
+    store.writeArtifact = (options) => {
+      captured.push(options);
+      return write(options);
+    };
+    const json = JSON.stringify(Array.from({ length: 5_000 }, (_, i) => `item_${i}`));
+    const base = { toolName: "run_shell", isError: false, exitCode: 0 };
+    const results = await interceptToolOutputs(store, [
+      { ...base, toolUseId: "json", content: json },
+      { ...base, toolUseId: "text", content: "\x1b[31mred\x1b[0m\n".repeat(5_000) },
+    ]);
+
+    expect(captured.map((options) => options.view)).toEqual(["json_pretty", "text"]);
+    for (const [index, options] of captured.entries()) {
+      const viewText = await store.readViewText(results[index]!.artifactRefs![0]!);
+      expect(options.viewText).toBe(viewText);
+      expect(options.lines).toBe(viewText.split("\n").length);
+      expect(results[index]?.lines).toBe(options.lines);
+    }
+  });
+
   test("passes small outputs inline verbatim", async () => {
     const { store } = createHarness();
     const [res] = await interceptToolOutputs(store, [
