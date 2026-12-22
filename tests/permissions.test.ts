@@ -173,3 +173,24 @@ test("sanitizeShellEnv strips provider keys without mutating the input", () => {
   expect(sanitizeShellEnv(env)).toEqual({ PATH: "/bin" });
   expect(env.OPENAI_API_KEY).toBe("4");
 });
+
+test("sanitizeShellEnv strips provider settings and token-like names", () => {
+  const secrets = [
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_ORG_ID",
+    "GEMINI_PROJECT",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "OPENROUTER_REFERER",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "MISTRAL_API_KEY",
+    "STRIPE_SECRET_KEY",
+    "NPM_TOKEN",
+    "npm_config_api_token",
+  ];
+  const kept = { HOME: "/h", GITHUB_ACTIONS: "1", TOKENIZERS_PARALLELISM: "0", MY_AWS_NOTE: "n" };
+  const env = { ...kept, ...Object.fromEntries(secrets.map((name) => [name, "secret"])) };
+  expect(sanitizeShellEnv(env)).toEqual(kept);
+});

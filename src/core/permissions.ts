@@ -12,13 +12,8 @@ const AUTO_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "discard",
 ]);
 
-const PROVIDER_KEY_NAMES: ReadonlySet<string> = new Set([
-  "ANTHROPIC_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "OPENAI_API_KEY",
-  "OPENROUTER_API_KEY",
-]);
+const SECRET_ENV_NAME =
+  /^(?:(?:ANTHROPIC|OPENAI|GEMINI|GOOGLE|OPENROUTER|AWS)_.*|GITHUB_TOKEN|GH_TOKEN|.*_(?:API_KEY|SECRET_KEY|TOKEN))$/i;
 
 export type PermissionPrompt = (req: PermissionRequest) => Promise<PermissionDecision>;
 
@@ -139,5 +134,5 @@ export function assertWithinWorkspace(workspaceRoot: string, targetPath: string)
 }
 
 export function sanitizeShellEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !PROVIDER_KEY_NAMES.has(key)));
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !SECRET_ENV_NAME.test(key)));
 }
