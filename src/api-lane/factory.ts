@@ -168,7 +168,8 @@ class ShellCaptureSpool {
           ...this.publish(capture),
           kind,
           view,
-          lines: countLines(renderArtifactView(content, view)),
+          lines:
+            options.lines ?? countLines(options.viewText ?? renderArtifactView(content, view)),
           tool,
           command,
           exitCode,
@@ -177,7 +178,11 @@ class ShellCaptureSpool {
       },
     };
     try {
-      return await interceptToolOutputs(publishing, outputs, this.config);
+      const results = await interceptToolOutputs(publishing, outputs, this.config);
+      return results.map((result, index) => {
+        const { startLine } = outputs[index]!;
+        return startLine === undefined ? result : { ...result, startLine };
+      });
     } finally {
       for (const leftover of this.pending) rmSync(leftover, { force: true });
       this.pending.clear();

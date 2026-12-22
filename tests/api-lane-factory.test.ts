@@ -132,6 +132,17 @@ describe("git workspace", () => {
     expect(await wired.artifacts.readViewText("out_3")).toStartWith("c\n");
   });
 
+  test("carries the first line number of a read into its result", async () => {
+    writeFileSync(path.join(root, "n.txt"), "1\n2\n3\n");
+    wire([
+      uses(["read_file", { path: "n.txt", startLine: 2 }], ["run_shell", { command: "echo x" }]),
+      says("ok"),
+    ]);
+    const [read, shell] = results(await run());
+    expect(read).toMatchObject({ content: "2\n3", startLine: 2 });
+    expect(shell).not.toHaveProperty("startLine");
+  });
+
   test("bounds reads and searches by default", async () => {
     writeFileSync(path.join(root, "big.txt"), "file line\n".repeat(3_000));
     wire([
