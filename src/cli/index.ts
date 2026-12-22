@@ -4,6 +4,7 @@ import nodeModule from "node:module";
 import path from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import type { TermStream } from "./ui/caps.js";
+import type { McpCommand } from "./mcp-commands.js";
 import type { PermissionMode } from "../core/types.js";
 import type { EvalArm, ScenarioId } from "../eval/harness.js";
 
@@ -13,6 +14,7 @@ Usage:
   mh [options]                 Start an interactive session
   mh -p <prompt> [options]     Run one prompt and print the answer
   mh sessions                  List this project's sessions
+  mh mcp <action>              List, add, remove, approve, or sign in to MCP servers
   mh doctor                    Check the runtime, configuration, and model access
   mh bench [--scenarios S1,S2] [--arms A,B1,B2,B3] [--no-conformance] [--json]
   mh --help | --version
@@ -41,6 +43,16 @@ Headless options:
                             of up to 1 MiB is added to the prompt.
   --json                    With -p, print one JSON object per line: session, events, result
 
+MCP actions:
+  mh mcp list                          Connect to each server and show its status
+  mh mcp add <name> <url>              Add a remote server
+  mh mcp add <name> -- <command...>    Add a local server
+  mh mcp remove | trust | login | logout <name>
+  --scope <scope>     With add: user (default) or project, which writes .mcp.json
+  --env <NAME=VALUE>  With add: an environment variable for a local server; repeatable
+  --header <N: V>     With add: a header for a remote server; repeatable
+  --sse               With add: use the older SSE transport
+
 Bench options:
   --scenarios <list>  Scenarios to run, S1 to S6 (default: all)
   --arms <list>       Arms to compare: A, B1, B2, B3 (default: all)
@@ -58,6 +70,7 @@ Exit codes: 0 success, 1 failure or failed bench gate, 2 invalid usage, 130 inte
 const MAX_PIPED_BYTES = 1 << 20;
 const PIPE_NOTICE_DELAY_MS = 3_000;
 const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
+const MCP_ACTIONS = ["list", "add", "remove", "trust", "login", "logout"] as const;
 const CACHE_RETENTIONS = ["5m", "1h"] as const;
 const CLOSED_STREAM_CODES: ReadonlySet<string | undefined> = new Set([
   "EPIPE",
@@ -84,6 +97,13 @@ const SESSION_OPTIONS = {
   "cache-retention": { type: "string" },
   print: { type: "string", short: "p" },
   json: { type: "boolean" },
+} as const;
+const MCP_OPTIONS = {
+  ...REPORT_OPTIONS,
+  scope: { type: "string" },
+  env: { type: "string", multiple: true },
+  header: { type: "string", multiple: true },
+  sse: { type: "boolean" },
 } as const;
 const BENCH_OPTIONS = {
   ...HELP_OPTION,
@@ -130,6 +150,7 @@ export type CliCommand =
       json: boolean;
     }
   | ({ command: "doctor" | "sessions" } & DisplayOptions)
+  | ({ command: "mcp"; request: Omit<McpCommand, "projectRoot"> } & DisplayOptions)
   | SessionCommand;
 
 export interface CliStreams {
@@ -153,6 +174,39 @@ function parseOptions<T extends ParseArgsOptionsConfig>(args: string[], options:
   return values;
 }
 
+function readMcpAction(text: string): McpCommand["action"] {
+  const action = MCP_ACTIONS.find((candidate) => candidate === text);
+  if (action) return action;
+  throw new CliUsageError(`Unknown action "mh mcp ${text}". Use ${MCP_ACTIONS.join(", ")}.`);
+}
+
+function parseMcpArgs(args: string[]): CliCommand {
+  let parsed;
+  try {
+    parsed = parseArgs({ args, options: MCP_OPTIONS, strict: true, allowPositionals: true });
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
+  const { values, positionals } = parsed;
+  if (values.help) return { command: "help" };
+  const [first = "list", name, ...words] = positionals;
+  const action = readMcpAction(first);
+  if (action !== "list" && !name) throw new CliUsageError(`mh mcp ${action} needs a server name`);
+  if (action === "add" && words.length === 0) {
+    throw new CliUsageError("mh mcp add needs a URL, or -- and a command");
+  }
+  if (words.length > 0 && action !== "add") {
+    throw new CliUsageError(`mh mcp ${action} takes one server name`);
+  }
+  const scope = pickValue("scope", values.scope, ["user", "project"] as const) ?? "user";
+  const { env = [], header: headers = [], sse: isSse } = values;
+  return {
+    command: "mcp",
+    request: { action, name, words, scope, env, headers, isSse },
+    ...readDisplayOptions(values),
+  };
+}
+
 function pickValue<T extends string>(
   option: string,
   value: string | undefined,
@@ -174,6 +228,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     };
   }
   const first = argv[0];
+  if (first === "mcp") return parseMcpArgs(argv.slice(1));
   if (first === "doctor" || first === "sessions") {
     const values = parseOptions(argv.slice(1), REPORT_OPTIONS);
     if (values.help) return { command: "help" };
@@ -397,6 +452,17 @@ async function runReport(
   return report.ok ? 0 : 1;
 }
 
+async function runMcp(
+  { request, dir, plain, noColor }: Extract<CliCommand, { command: "mcp" }>,
+  { input, output }: CliStreams,
+): Promise<number> {
+  requireDirectory(dir);
+  const { detectTermCaps } = await import("./ui/caps.js");
+  const { runMcpCommand } = await import("./mcp-commands.js");
+  const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
+  return runMcpCommand({ ...request, projectRoot: dir }, { input, output, caps });
+}
+
 async function dispatch(
   command: CliCommand,
   streams: CliStreams,
@@ -414,6 +480,8 @@ async function dispatch(
   switch (command.command) {
     case "bench":
       return runBench(command, streams.output);
+    case "mcp":
+      return runMcp(command, streams);
     case "repl":
       return startSession(command, streams, signal);
     default:
