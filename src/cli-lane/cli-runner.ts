@@ -69,7 +69,7 @@ export type SpawnImpl = (
   options: CliSpawnOptions,
 ) => CliChildProcess;
 
-const nodeSpawn: SpawnImpl = (command, args, options) => spawn(command, args, options);
+export const nodeSpawn: SpawnImpl = (command, args, options) => spawn(command, args, options);
 
 export class CliBinaryNotFoundError extends Error {
   readonly code = "cli_not_found";
@@ -177,7 +177,7 @@ export function verifyArtifactIntegrity(
   return issues;
 }
 
-class LineScanner {
+export class LineScanner {
   private partial: string[] = [];
 
   push(chunk: string): string[] {
