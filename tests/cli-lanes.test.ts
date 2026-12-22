@@ -206,6 +206,41 @@ const VENDORS = {
   agy: { create: AgyCliLane, turn: agyTurn, sessionId: "conv-1" },
 } as const;
 
+const deadResume = (vendor: keyof typeof VENDORS): Script =>
+  vendor === "claude"
+    ? {
+        messages: [
+          {
+            type: "result",
+            subtype: "error_during_execution",
+            is_error: true,
+            session_id: "sess-claude",
+            total_cost_usd: 0,
+            usage: { input_tokens: 0, output_tokens: 0 },
+            errors: ["No conversation found with session ID: sess-claude"],
+            startup_failure_reason: "resume_target_not_found",
+          },
+        ],
+        stderr: "No conversation found with session ID: sess-claude",
+        exitCode: 1,
+      }
+    : {
+        messages: [
+          {
+            event: "result",
+            result: {
+              conversation_id: "conv-1",
+              status: "ERROR",
+              response: "",
+              error: 'conversation "conv-1" not found',
+              usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 },
+            },
+          },
+        ],
+        stderr: 'error: conversation "conv-1" not found',
+        exitCode: 1,
+      };
+
 let baseDir: string;
 let root: string;
 let store: FileSessionStore;
@@ -459,8 +494,13 @@ describe.each(["claude", "agy"] as const)("%s lifecycle", (vendor) => {
     expect(events.at(-1)).toMatchObject({ type: "turn_end", stopReason: "error" });
     expect(records("turn_event").at(-1)).toMatchObject({ type: "turn_end", text: "error" });
     expect(records("usage_record")).toHaveLength(1);
-    expect(records("lane_update")).toHaveLength(0);
-    expect(lane.vendorSessionId).toBeUndefined();
+    expect(records("lane_update")).toHaveLength(1);
+    expect(records("lane_update")[0]).toMatchObject({
+      vendorSessionId: sessionId,
+      lastSeenSeq: 0,
+      lastActiveAt: 0,
+    });
+    expect(lane.vendorSessionId).toBe(sessionId);
     expect(lane.lastSeenSeq).toBe(0);
     expect(lane.warmth()).toBe("unknown");
   });
@@ -468,7 +508,7 @@ describe.each(["claude", "agy"] as const)("%s lifecycle", (vendor) => {
   test("a clean exit without a result message is not accepted", async () => {
     const { lane } = makeLane(vendor, [{ messages: ["not json", ...turn().slice(0, 2)] }]);
     expect(errorCodes(await collect(lane))).toEqual(["cli_incomplete"]);
-    expect(records("lane_update")).toHaveLength(0);
+    expect(lane.lastSeenSeq).toBe(0);
   });
 
   test("warmth is recomputed against the ttl", async () => {
@@ -503,7 +543,52 @@ describe.each(["claude", "agy"] as const)("%s lifecycle", (vendor) => {
     for await (const _ of lane.runTurn({ text: "again" })) break;
     expect(calls.map((call) => call.killed[0])).toEqual(["SIGTERM", "SIGTERM"]);
     expect(records("turn_event").at(-1)).toMatchObject({ type: "turn_end", text: "aborted" });
-    expect(records("lane_update")).toHaveLength(0);
+    expect(calls[1]!.args).toContain(sessionId);
+    expect(records("lane_update").map((r) => r.lastSeenSeq)).toEqual([0]);
+  });
+
+  test("an abandoned first turn keeps its vendor session", async () => {
+    const { lane } = makeLane(vendor, [{ messages: turn().slice(0, 4), hang: true }]);
+    for await (const _ of lane.runTurn({ text: "go" })) break;
+    expect(records("lane_update")).toHaveLength(1);
+    expect(makeLane(vendor, []).lane).toMatchObject({ vendorSessionId: sessionId, lastSeenSeq: 0 });
+  });
+
+  test("a dead resume target is cleared and retried once without --resume", async () => {
+    const { lane, calls } = makeLane(vendor, [
+      { messages: turn() },
+      deadResume(vendor),
+      { messages: turn() },
+    ]);
+    await collect(lane, { text: "remember the blue door" });
+    const events = await collect(lane, { text: "continue" });
+    expect(errorCodes(events)).toEqual([]);
+    expect(events).toContainEqual({ type: "status", phase: "retrying" });
+    expect(events.at(-1)).toMatchObject({ stopReason: "end_turn" });
+    expect(calls[1]!.args).toContain("--resume");
+    expect(calls[1]!.stdin).not.toContain("blue door");
+    expect(calls[2]!.args).not.toContain("--resume");
+    expect(calls[2]!.stdin).toContain("blue door");
+    expect(records("usage_record")).toHaveLength(2);
+    expect(records("turn_event").filter((r) => r.type === "user")).toHaveLength(2);
+    expect(lane.vendorSessionId).toBe(sessionId);
+  });
+
+  test("a failed recovery is reported once and stays cleared", async () => {
+    const { lane, calls } = makeLane(vendor, [
+      { messages: turn() },
+      deadResume(vendor),
+      { exitCode: 2, stderr: "offline" },
+      { messages: turn() },
+    ]);
+    await collect(lane, { text: "remember the blue door" });
+    const accepted = lane.lastSeenSeq;
+    expect(errorCodes(await collect(lane))).toEqual(["cli_exit"]);
+    expect(makeLane(vendor, []).lane.vendorSessionId).toBeUndefined();
+    expect(lane.lastSeenSeq).toBe(accepted);
+    await collect(lane);
+    expect(calls[3]!.args).not.toContain("--resume");
+    expect(calls[3]!.stdin).toContain("blue door");
   });
 
   test("reports artifacts the CLI changed", async () => {

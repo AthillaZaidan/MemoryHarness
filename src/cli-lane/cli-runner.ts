@@ -3,6 +3,8 @@ import { accessSync, constants, mkdirSync, readFileSync, statSync } from "node:f
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { sha256Hex } from "../core/artifact-store.js";
+import { CapsuleCompiler } from "../core/capsule.js";
+import { WorkspaceSnapshotService } from "../core/snapshot.js";
 import { TelemetryTracker } from "../core/telemetry.js";
 import {
   systemClock,
@@ -28,6 +30,9 @@ const EXIT_DRAIN_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
 const DEFAULT_AUTH_SILENCE_MS = 20_000;
 const AUTH_REQUIRED_RE = /Authentication required/i;
+const DEAD_RESUME_RE =
+  /resume_target_not_found|no conversation found with session id|conversation \S+ not found/i;
+const DEAD_RESUME_CODE = "cli_resume_target_missing";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -277,6 +282,13 @@ export async function* streamCliProcess(
   }
 }
 
+const ABANDONED_OUTCOME: CliProcessOutcome = {
+  exitCode: null,
+  signal: null,
+  stderrTail: "",
+  ignoredLines: 0,
+};
+
 export type CliStreamItem =
   | { type: "text"; text: string }
   | { type: "tool_call"; toolCall: ToolCall }
@@ -380,18 +392,16 @@ export abstract class CliLane implements Lane {
     this.running = true;
     const turnId = `t_${this.store.getLastSeq() + 1}`;
     let settled = false;
+    let parser = this.createParser(turnId);
     try {
       this.recordEvent(turnId, { type: "user", text: input.text });
-      const parser = this.createParser(turnId);
-      let failure: TurnFailure | undefined;
-      try {
-        const outcome = yield* this.streamTurn(turnId, input, parser, signal);
-        failure = this.findFailure(outcome, parser.finish(), signal);
-      } catch (error) {
-        failure = {
-          message: error instanceof Error ? error.message : String(error),
-          code: error instanceof CliBinaryNotFoundError ? error.code : "cli_failed",
-        };
+      let failure = yield* this.attemptTurn(turnId, input, parser, signal);
+      if (failure?.code === DEAD_RESUME_CODE) {
+        this.vendorSessionId = undefined;
+        this.recordProgress();
+        parser = this.createParser(turnId);
+        yield { type: "status", phase: "retrying" };
+        failure = yield* this.attemptTurn(turnId, input, parser, signal, true);
       }
       const summary = parser.finish();
       if (summary.usage) yield this.recordUsage(summary.usage, summary);
@@ -401,11 +411,15 @@ export abstract class CliLane implements Lane {
       const stopReason = failure ? (signal?.aborted ? "aborted" : "error") : "end_turn";
       const { seq } = this.recordEvent(turnId, { type: "turn_end", text: stopReason });
       settled = true;
-      if (!failure) this.acceptTurn(seq, summary);
+      if (failure) this.keepVendorSession(summary.sessionId);
+      else this.acceptTurn(seq, summary);
       yield { type: "turn_end", stopReason, lastSeq: this.store.getLastSeq() };
     } finally {
       this.running = false;
-      if (!settled) this.recordEvent(turnId, { type: "turn_end", text: "aborted" });
+      if (!settled) {
+        this.recordEvent(turnId, { type: "turn_end", text: "aborted" });
+        this.keepVendorSession(parser.finish().sessionId);
+      }
     }
   }
 
@@ -464,17 +478,53 @@ export abstract class CliLane implements Lane {
     return existing;
   }
 
+  private async *attemptTurn(
+    turnId: string,
+    input: LaneTurnInput,
+    parser: CliStreamParser,
+    signal: AbortSignal | undefined,
+    recovering = false,
+  ): AsyncGenerator<LaneEvent, TurnFailure | undefined, undefined> {
+    let emitted = false;
+    try {
+      const stream = this.streamTurn(turnId, input, parser, signal, recovering);
+      let step = await stream.next();
+      try {
+        while (!step.done) {
+          emitted = true;
+          yield step.value;
+          step = await stream.next();
+        }
+      } finally {
+        if (!step.done) await stream.return(ABANDONED_OUTCOME);
+      }
+      const failure = this.findFailure(step.value, parser.finish(), signal);
+      const resumeIsDead =
+        failure?.code.startsWith("cli_") === true &&
+        !emitted &&
+        this.vendorSessionId !== undefined &&
+        DEAD_RESUME_RE.test(failure.message);
+      return resumeIsDead ? { ...failure, code: DEAD_RESUME_CODE } : failure;
+    } catch (error) {
+      return {
+        message: error instanceof Error ? error.message : String(error),
+        code: error instanceof CliBinaryNotFoundError ? error.code : "cli_failed",
+      };
+    }
+  }
+
   private async *streamTurn(
     turnId: string,
     input: LaneTurnInput,
     parser: CliStreamParser,
     signal: AbortSignal | undefined,
+    recovering: boolean,
   ): AsyncGenerator<LaneEvent, CliProcessOutcome, undefined> {
     const binary = resolveBinaryOnPath(this.binaryName, this.options.binaryPath);
     for (const name of ["outputs", "branches"] as const) {
       mkdirSync(this.artifactDir(name), { recursive: true, mode: 0o700 });
     }
-    const invocation = this.buildInvocation(await this.composePrompt(input));
+    const invocation = this.buildInvocation(await this.composePrompt(input, recovering));
     const messages = streamCliProcess({
       ...invocation,
       binary,
@@ -494,16 +544,21 @@ export abstract class CliLane implements Lane {
         }
       }
     } finally {
-      await messages.return({ exitCode: null, signal: null, stderrTail: "", ignoredLines: 0 });
+      await messages.return(ABANDONED_OUTCOME);
     }
   }
 
-  private async composePrompt(input: LaneTurnInput): Promise<string> {
+  private async composePrompt(input: LaneTurnInput, recovering: boolean): Promise<string> {
     const { capsuleRef, deltaText, changedFiles } = input;
     const parts: string[] = [];
     if (capsuleRef) {
       const capsule = await this.options.artifacts.readViewText(capsuleRef);
       parts.push(`[Handoff capsule ${capsuleRef}]\n${capsule}`);
+    }
+    const lostHistory =
+      this.vendorSessionId === undefined && (recovering || this.lastSeenSeq > 0);
+    if (lostHistory && !capsuleRef) {
+      parts.push(`[Handoff capsule]\n${await this.renderRecoveryCapsule()}`);
     }
     if (deltaText) parts.push(`[Changes since this lane was last active]\n${deltaText}`);
     if (changedFiles?.length) {
@@ -515,6 +570,16 @@ export abstract class CliLane implements Lane {
       );
     }
     return [...parts, input.text].join("\n\n");
+  }
+
+  private renderRecoveryCapsule(): Promise<string> {
+    const { store } = this;
+    return new CapsuleCompiler().previewCapsuleText({
+      store,
+      artifacts: this.options.artifacts,
+      snapshots: new WorkspaceSnapshotService({ store }),
+      targetKind: "cli",
+    });
   }
 
   private findFailure(
@@ -560,6 +625,16 @@ export abstract class CliLane implements Lane {
     this.lastSeenSeq = turnEndSeq;
     this.lastActiveAt = this.clock.now();
     this.estimatedTokens = summary.contextTokens ?? this.estimatedTokens;
+    this.recordProgress();
+  }
+
+  private keepVendorSession(sessionId: string | undefined): void {
+    if (sessionId === undefined || sessionId === this.vendorSessionId) return;
+    this.vendorSessionId = sessionId;
+    this.recordProgress();
+  }
+
+  private recordProgress(): void {
     this.store.append({
       kind: "lane_update",
       laneId: this.id,
