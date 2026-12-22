@@ -783,7 +783,7 @@ export class ReplSession {
       {
         name: "branch",
         usage: "/branch <goal>",
-        summary: "Ask the model to explore a goal in a branch (API lanes)",
+        summary: "Ask the model to explore a goal in a branch",
         run: (goal) => this.branch(goal),
       },
       {
@@ -826,7 +826,7 @@ export class ReplSession {
       {
         name: "compact",
         usage: "/compact [focus]",
-        summary: "Summarize the conversation into a new epoch (API lanes)",
+        summary: "Summarize the conversation into a new epoch",
         run: (focus) => this.compact(focus),
       },
       {
@@ -917,7 +917,7 @@ export class ReplSession {
   private compact(rest: string): void | Promise<void> {
     const lane = this.activeLane;
     if (!(lane instanceof ApiLane)) {
-      throw new Error(`/compact needs an API lane. ${lane.id} is managed by its vendor CLI.`);
+      throw new Error(`/compact cannot run on ${lane.id}: its vendor CLI manages the transcript.`);
     }
     this.screen.setStatus("compacting");
     return lane
@@ -1047,7 +1047,7 @@ export class ReplSession {
     const lane = this.activeLane;
     if (lane.kind === "cli") {
       throw new Error(
-        `/branch needs an API lane. ${lane.id} is a CLI lane, and its vendor CLI manages the transcript. Use /switch to move to an API lane.`,
+        `/branch cannot run on ${lane.id}: this session started before mh managed CLI transcripts. Start a new session to branch.`,
       );
     }
     if (lane instanceof ApiLane && lane.activeBranch) {

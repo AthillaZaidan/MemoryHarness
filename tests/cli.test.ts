@@ -390,7 +390,7 @@ describe("ReplSession", () => {
     expect(first).toContain("Switch Cost Guard: switch sim -> claude-cli: fresh lane + capsule");
     expect(first).toContain("Now on claude-cli_1 (fresh_capsule, cap_1)");
     expect(mocks[0]!.inputs[0]!.capsuleRef).toBe("cap_1");
-    expect(await type("/branch goal")).toContain("needs an API lane");
+    expect(await type("/branch goal")).toContain("cannot run on claude-cli_1");
     expect(await type("/tree")).toContain("the vendor CLI holds the transcript");
     expect(await type("/switch claude-cli")).toContain("already active");
     expect(await type("/switch sim --resume")).toContain("Now on sim_1 (resume_delta)");
@@ -564,7 +564,7 @@ describe("ReplSession", () => {
     expect(await type("/export notes.md")).toContain("already exists");
     await type("/model claude-cli");
     expect(session.manager.activeKey).toBe("claude-cli");
-    expect(await type("/compact")).toContain("needs an API lane");
+    expect(await type("/compact")).toContain("cannot run on claude-cli_1");
   });
 
   test("/clear and /resume ask for another session", async () => {
