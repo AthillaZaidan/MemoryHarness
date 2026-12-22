@@ -533,6 +533,33 @@ test("vendor-reported failures stay failures even with exit code 0", async () =>
   expect(records("lane_update")).toHaveLength(0);
 });
 
+test("claude failures report the vendor cause instead of the result subtype", async () => {
+  const failed = { type: "result", subtype: "error_during_execution", is_error: true };
+  const { lane } = makeLane("claude", [
+    {
+      messages: [{ ...failed, errors: ["model overloaded"], startup_failure_reason: "no_capacity" }],
+      stderr: "trace: upstream 529",
+      exitCode: 1,
+    },
+    { messages: [failed], stderr: "socket hang up", exitCode: 1 },
+    {
+      messages: [{ ...failed, errors: ["model overloaded"] }],
+      stderr: "mcp server linear: Authentication required",
+      exitCode: 1,
+    },
+  ]);
+  const failures: LaneEvent[] = [];
+  for (let turn = 0; turn < 3; turn += 1) {
+    failures.push(...(await collect(lane)).filter((event) => event.type === "error"));
+  }
+  expect(failures.map((event) => event.type === "error" && event.message)).toEqual([
+    "model overloaded; no_capacity: trace: upstream 529",
+    "claude reported error_during_execution: socket hang up",
+    "model overloaded: mcp server linear: Authentication required",
+  ]);
+  expect(errorCodes(failures)).toEqual(["cli_error", "cli_error", "cli_error"]);
+});
+
 test("resolveBinaryOnPath searches PATH in order and honours overrides", () => {
   const original = process.env["PATH"];
   const first = path.join(baseDir, "first");

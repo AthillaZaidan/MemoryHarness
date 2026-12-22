@@ -28,6 +28,16 @@ function readUsage(value: unknown): NormalizedUsage | undefined {
   };
 }
 
+function describeFailure(message: JsonObject): string {
+  const errors: unknown[] = Array.isArray(message["errors"]) ? message["errors"] : [];
+  const causes = [
+    readText(message["result"]),
+    ...errors.map((error) => (typeof error === "string" ? error : JSON.stringify(error))),
+    readText(message["startup_failure_reason"]),
+  ];
+  return [...new Set(causes.filter(Boolean))].join("; ");
+}
+
 function flattenContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return content === undefined ? "" : JSON.stringify(content);
@@ -98,7 +108,7 @@ export class ClaudeStreamParser implements CliStreamParser {
     const ok = message["is_error"] !== true && subtype === "success";
     this.summary.result = ok
       ? { ok }
-      : { ok, message: readText(message["result"]) ?? `claude reported ${subtype}` };
+      : { ok, message: describeFailure(message) || `claude reported ${subtype}` };
   }
 
   private readAssistantBlock(block: unknown): CliStreamItem[] {

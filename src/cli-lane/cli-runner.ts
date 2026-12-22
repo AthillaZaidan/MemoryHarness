@@ -315,6 +315,11 @@ export interface CliLaneOptions {
   authSilenceMs?: number;
 }
 
+function appendStderr(message: string, stderrTail: string): string {
+  if (!stderrTail || message.includes(stderrTail)) return message;
+  return stderrTail.includes(message) ? stderrTail : `${message}: ${stderrTail}`;
+}
+
 interface TurnFailure {
   message: string;
   code: string;
@@ -518,11 +523,14 @@ export abstract class CliLane implements Lane {
     signal: AbortSignal | undefined,
   ): TurnFailure | undefined {
     const { binaryName } = this;
-    const detail = outcome.stderrTail ? `: ${outcome.stderrTail}` : "";
+    const describe = (message: string): string => appendStderr(message, outcome.stderrTail);
+    const rejection = summary.result?.ok === false ? summary.result.message : undefined;
     if (signal?.aborted) return { message: `${binaryName} was interrupted`, code: "aborted" };
-    if (outcome.authRequired) {
+    if (outcome.authRequired && (!rejection || AUTH_REQUIRED_RE.test(rejection))) {
       return {
-        message: `${binaryName} requires authentication. Run "${binaryName}" once interactively to sign in${detail}`,
+        message: describe(
+          `${binaryName} requires authentication. Run "${binaryName}" once interactively to sign in`,
+        ),
         code: "cli_auth_required",
       };
     }
@@ -532,17 +540,15 @@ export abstract class CliLane implements Lane {
         code: "cli_spawn_failed",
       };
     }
-    if (summary.result && !summary.result.ok) {
-      return { message: summary.result.message, code: "cli_error" };
-    }
+    if (rejection) return { message: describe(rejection), code: "cli_error" };
     if (outcome.exitCode !== 0) {
       const status = outcome.signal ?? `code ${outcome.exitCode}`;
-      return { message: `${binaryName} exited with ${status}${detail}`, code: "cli_exit" };
+      return { message: describe(`${binaryName} exited with ${status}`), code: "cli_exit" };
     }
     if (!summary.result) {
       const ignored = outcome.ignoredLines > 0 ? ` (${outcome.ignoredLines} unparsed lines)` : "";
       return {
-        message: `${binaryName} exited without a result message${ignored}${detail}`,
+        message: describe(`${binaryName} exited without a result message${ignored}`),
         code: "cli_incomplete",
       };
     }
