@@ -153,8 +153,12 @@ export class AgyCliLane extends CliLane {
 
   protected buildInvocation(prompt: string): CliInvocation {
     return {
-      args: [`-p=${prompt}`, ...this.commonArgs(this.modelId, ["--mode", this.mode])],
-      stdinText: "",
+      args: [
+        "--input-format",
+        "stream-json",
+        ...this.commonArgs(this.modelId, ["--mode", this.mode]),
+      ],
+      stdinText: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
     };
   }
 

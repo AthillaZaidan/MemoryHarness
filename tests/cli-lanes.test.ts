@@ -289,11 +289,12 @@ describe("arguments", () => {
     expect(calls[0]!.options.cwd).toBe(root);
   });
 
-  test("agy attaches the prompt to -p because the flag consumes the next argument", async () => {
+  test("agy reads its prompt as a stream-json user message on stdin", async () => {
     const { lane, calls } = makeLane("agy", [{ messages: agyTurn() }], { settings: "s.json" });
     await collect(lane, { text: "fix it" });
     expect(calls[0]!.args).toEqual([
-      "-p=fix it",
+      "--input-format",
+      "stream-json",
       "--output-format",
       "stream-json",
       "--model",
@@ -307,7 +308,21 @@ describe("arguments", () => {
       "--settings",
       "s.json",
     ]);
+    expect(calls[0]!.stdin).toBe('{"event":"user","message":{"content":"fix it"}}\n');
   });
+
+  test.each(["claude", "agy"] as const)(
+    "%s keeps huge and sensitive prompts out of argv",
+    async (vendor) => {
+      const { lane, calls } = makeLane(vendor, [{ messages: VENDORS[vendor].turn() }]);
+      const text = `token=s3cr3t\n"quoted"\n${"x".repeat(1_200_000)}`;
+      await collect(lane, { text });
+      const { args, stdin } = calls[0]!;
+      expect(args.join(" ")).not.toContain("s3cr3t");
+      expect(args.join(" ").length).toBeLessThan(4_000);
+      expect(vendor === "claude" ? stdin : JSON.parse(stdin).message.content).toBe(text);
+    },
+  );
 
   test.each(["claude", "agy"] as const)(
     "%s only shares artifact folders and never skips permissions",
