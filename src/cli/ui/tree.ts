@@ -1,4 +1,5 @@
 import { ContextNodeTree } from "../../api-lane/node-tree.js";
+import { visibleRecords } from "../../core/session-store.js";
 import type { BranchExit, ContextNode, SessionRecord, SessionStore } from "../../core/types.js";
 import { layoutWidth, style, type StyleName, type TermCaps } from "./caps.js";
 import { ellipsisFor } from "./cards.js";
@@ -90,7 +91,7 @@ function buildTrunk(nodes: readonly ContextNode[], records: readonly SessionReco
 }
 
 function buildApiLane(store: SessionStore, laneId: string): TreeNode[] {
-  const records = store.getRecords();
+  const records = visibleRecords(store);
   const tree = ContextNodeTree.reconstructFromStore(store, laneId);
   const compactions = recordsOf(records, "epoch_compact").filter(
     (record) => record.laneId === laneId,
@@ -125,7 +126,7 @@ function buildCliLane(records: readonly SessionRecord[], laneId: string): TreeNo
 }
 
 export function buildSessionTree(store: SessionStore, activeLaneId?: string): TreeNode[] {
-  const records = store.getRecords();
+  const records = visibleRecords(store);
   return recordsOf(records, "lane_create").map(({ laneId, laneKind, modelId }) => {
     const children =
       laneKind === "api" ? buildApiLane(store, laneId) : buildCliLane(records, laneId);
