@@ -54,6 +54,9 @@ import {
 import { executeUnfold } from "../core/unfold.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import { describeNotice } from "../runtime/notices.js";
+import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
+import { renderCommand, type CustomCommand } from "../customize/commands.js";
+import { renderSkill, type Skill } from "../customize/skills.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
 import { createCompleter } from "./complete.js";
@@ -115,6 +118,7 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
 const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
 const SWITCH_CONFIRM_TOKENS = 10_000;
 const SHUTDOWN_GRACE_MS = 5_000;
+const MAX_STARTUP_PROBLEMS = 3;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -163,6 +167,7 @@ export interface ReplSessionOptions extends LaneSettings {
   createLane?: CreateLane;
   runEval?: typeof runEvalSuite;
   instructions?: WorkspaceInstructions;
+  customizations?: Customizations;
   notices?: readonly string[];
   switchConfirmTokens?: number;
   permissionRules?: { user: readonly PermissionRule[]; workspace: readonly PermissionRule[] };
@@ -535,6 +540,11 @@ export function hasSession(projectRoot: string, sessionId: string, baseDir?: str
   return statSync(logPath, { throwIfNoEntry: false })?.isFile() ?? false;
 }
 
+function parseSlash(text: string): { name: string; rest: string } {
+  const [, name = "", rest = ""] = /^\/(\S*)\s*([\s\S]*)$/.exec(text) ?? [];
+  return { name, rest };
+}
+
 interface Command {
   name: string;
   aliases?: readonly string[];
@@ -568,6 +578,7 @@ export class ReplSession {
   private readonly runEval: typeof runEvalSuite | undefined;
   private readonly targets = new Map<string, LaneTarget>();
   private readonly commands: readonly Command[];
+  private readonly customizations: Customizations;
   private turn: AbortController | undefined;
   private busy = false;
   private isStarted = false;
@@ -596,8 +607,11 @@ export class ReplSession {
       grants: this.grants,
       prompt: (request, details) => this.askPermission(request, details),
     });
+    this.customizations = options.customizations ?? NO_CUSTOMIZATIONS;
     this.runtime = new HarnessRuntime({
       store,
+      clock: this.clock,
+      customizations: this.customizations,
       permissions: this.permissions,
       search: options.search,
       askUser: options.io.isHeadless
@@ -646,7 +660,11 @@ export class ReplSession {
   }
 
   get commandNames(): string[] {
-    return this.commands.flatMap(({ name, aliases = [] }) => [name, ...aliases]);
+    const { commands, skills } = this.customizations;
+    return [
+      ...this.commands.flatMap(({ name, aliases = [] }) => [name, ...aliases]),
+      ...[...commands, ...skills].map(({ name }) => name),
+    ];
   }
 
   get artifactRefs(): string[] {
@@ -679,7 +697,7 @@ export class ReplSession {
     onEvent: (event: LaneEvent) => void,
     { suffix = "" } = {},
   ): Promise<PromptResult> {
-    const input = await this.readInput(prompt);
+    const input = (await this.expandSlash(prompt)) ?? (await this.readInput(prompt));
     const turn = new AbortController();
     this.turn = turn;
     this.busy = true;
@@ -719,12 +737,13 @@ export class ReplSession {
         await this.runPrompt(await this.readInput(text));
         return "continue";
       }
-      const [, name = "", rest = ""] = /^\/(\S*)\s*([\s\S]*)$/.exec(text)!;
-      const command = this.commands.find(
-        (candidate) => candidate.name === name || candidate.aliases?.includes(name),
-      );
-      if (!command) throw new Error(`Unknown command /${name}. Type /help for the list.`);
-      return (await command.run(rest)) ?? "continue";
+      const { name, rest } = parseSlash(text);
+      const command = this.findCommand(name);
+      if (command) return (await command.run(rest)) ?? "continue";
+      const input = await this.expandSlash(text);
+      if (!input) throw new Error(`Unknown command /${name}. Type /help for the list.`);
+      await this.runPrompt(input);
+      return "continue";
     } catch (error) {
       this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
       return "continue";
@@ -771,6 +790,7 @@ export class ReplSession {
     const { permissionMode } = this.settings;
     const { warnings = [], sources = [] } = this.options.instructions ?? {};
     this.notices.push(...warnings.map((warning) => `Instructions: ${warning}`));
+    this.notices.push(...this.describeCustomizationProblems());
     const requested =
       lane !== undefined
         ? resolveLaneTarget(modelId === undefined ? lane : `${lane}:${modelId}`)
@@ -797,6 +817,19 @@ export class ReplSession {
       this.declinedLane = laneKey(requested);
       this.notices.push(`To move to ${laneKey(requested)}, use /switch ${laneKey(requested)}.`);
     }
+  }
+
+  private describeCustomizationProblems(): string[] {
+    const { warnings, commands } = this.customizations;
+    const shadowed = commands
+      .filter(({ name }) => this.findCommand(name))
+      .map(({ name, label }) => `${label}: cannot be used because /${name} is a built-in command`);
+    const problems = [...warnings, ...shadowed];
+    const hidden = problems.length - MAX_STARTUP_PROBLEMS;
+    return [
+      ...problems.slice(0, MAX_STARTUP_PROBLEMS),
+      ...(hidden > 0 ? [`${plural(hidden, "more problem")} with skills and commands.`] : []),
+    ];
   }
 
   private ensureRegistered(target: LaneTarget, lane?: Lane): string {
@@ -935,6 +968,12 @@ export class ReplSession {
         usage: "/tasks [stop <id>]",
         summary: "List background commands, or stop one",
         run: (rest) => this.manageTasks(rest),
+      },
+      {
+        name: "skills",
+        usage: "/skills",
+        summary: "List the skills that the model and you can start",
+        run: () => this.listSkills(),
       },
       {
         name: "clear",
@@ -1216,9 +1255,94 @@ export class ReplSession {
     );
   }
 
-  private async readInput(text: string): Promise<LaneTurnInput> {
+  private findCommand(name: string): Command | undefined {
+    return this.commands.find(
+      (candidate) => candidate.name === name || candidate.aliases?.includes(name),
+    );
+  }
+
+  private async expandSlash(typed: string): Promise<LaneTurnInput | undefined> {
+    const { name, rest } = parseSlash(typed);
+    const { commands, skills } = this.customizations;
+    const command = commands.find((candidate) => candidate.name === name);
+    if (command) return this.expandCommand(command, rest, typed);
+    const skill = skills.find((candidate) => candidate.name === name);
+    return skill && this.expandSkill(skill, rest, typed);
+  }
+
+  private async expandCommand(
+    { template, scope, label }: CustomCommand,
+    argumentText: string,
+    typed: string,
+  ): Promise<LaneTurnInput> {
+    const segments = renderCommand(template, argumentText);
+    const parts: string[] = [];
+    for (const { type, content } of segments) {
+      parts.push(type === "text" ? content : await this.runCommandShell(content, label));
+    }
+    const input = await this.readInput(parts.join("").trim(), {
+      mentions: segments.flatMap(({ type, content }) => (type === "text" ? [content] : [])).join(" "),
+      isConfined: (mention) => scope === "project" && !argumentText.includes(mention),
+    });
+    return { ...input, typed };
+  }
+
+  private async expandSkill(
+    skill: Skill,
+    argumentText: string,
+    typed: string,
+  ): Promise<LaneTurnInput> {
+    const { context, ...input } = await this.readInput(
+      argumentText || `Use the ${skill.name} skill.`,
+    );
+    const loaded = `The user started the ${skill.name} skill. Follow it for the message below.\n${renderSkill(skill)}`;
+    return { ...input, context: [loaded, context].filter(Boolean).join("\n\n"), typed };
+  }
+
+  private async runCommandShell(command: string, label: string): Promise<string> {
+    const { store, services, permissions } = this;
+    const running = new AbortController();
+    this.turn = running;
+    try {
+      const decision = await permissions.check({
+        toolName: "run_shell",
+        target: command,
+        reason: `Run a shell command from ${label}`,
+        args: { command },
+        grantScope: command,
+        signal: running.signal,
+      });
+      if (decision === "deny") throw new Error(`Permission denied: ${command}`);
+      const { output, exitCode } = await runUserShell(command, {
+        cwd: store.projectRoot,
+        signal: running.signal,
+        onOutput: () => undefined,
+      });
+      if (running.signal.aborted) throw new Error("Interrupted.");
+      const [result] = await interceptToolOutputs(services.artifacts, [
+        {
+          toolUseId: "command_shell",
+          toolName: "run_shell",
+          content: output.trimEnd(),
+          isError: false,
+          command,
+          exitCode: exitCode ?? undefined,
+        },
+      ]);
+      return exitCode === 0 ? result!.content : `${result!.content}\n[exit code ${exitCode}]`;
+    } finally {
+      this.turn = undefined;
+      services.snapshots.markUnknownChanges();
+    }
+  }
+
+  private async readInput(
+    text: string,
+    { mentions = text, isConfined }: { mentions?: string; isConfined?: (label: string) => boolean } = {},
+  ): Promise<LaneTurnInput> {
     const { activeLane } = this;
-    const { context, media, attached } = await expandMentions(text, {
+    const { context, media, attached } = await expandMentions(mentions, {
+      isConfined,
       projectRoot: this.store.projectRoot,
       homeDir: this.options.homeDir,
       supportsMedia: (mediaType) => activeLane.supportsMedia?.(mediaType) ?? false,
@@ -1461,10 +1585,37 @@ export class ReplSession {
     }
   }
 
+  private listSkills(): void {
+    const { skills } = this.customizations;
+    if (skills.length === 0) {
+      this.print(
+        "No skills. Add one as .memoryharness/skills/<name>/SKILL.md, here or in your home directory.",
+      );
+      return;
+    }
+    const { caps } = this.screen;
+    const lines = skills.map(({ name, description, label }) => {
+      const text = truncateWidth(sanitizeLine(`${name}  ${description}`), Math.max(20, caps.columns - 2));
+      return `${text}\n  ${style(caps, "muted", sanitizeLine(label))}`;
+    });
+    this.print([...lines, "", "Start one with /<name> [request]."].join("\n"));
+  }
+
   private renderHelp(): string {
+    const { commands: custom, skills } = this.customizations;
+    const own = custom
+      .filter(({ name }) => !this.findCommand(name))
+      .map(({ name, argumentHint, description }) => ({
+        usage: sanitizeLine(`/${name}${argumentHint ? ` ${argumentHint}` : ""}`),
+        summary: truncateWidth(sanitizeLine(description), 100, "..."),
+      }));
     const width = Math.max(...this.commands.map(({ usage }) => usage.length));
+    const list = (entries: readonly { usage: string; summary: string }[]): string[] =>
+      entries.map(({ usage, summary }) => `${usage.padEnd(width)}  ${summary}`);
     return [
-      ...this.commands.map(({ usage, summary }) => `${usage.padEnd(width)}  ${summary}`),
+      ...list(this.commands),
+      ...(own.length > 0 ? ["", "Your commands:", ...list(own)] : []),
+      ...(skills.length > 0 ? ["", `${plural(skills.length, "skill")}: see /skills.`] : []),
       "",
       `Lanes: ${LANE_KINDS.join(", ")}. Pick a model with <lane>:<model>.`,
       "Attach files with @path or @path:10-20, and run a shell command yourself with !command.",
@@ -1652,6 +1803,7 @@ export async function runHeadless(
     session = await ReplSession.open({
       ...configured,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
+      customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
       io: {
         isHeadless: true,
         write: (text) => void log.write(text),
@@ -1790,6 +1942,7 @@ export async function runRepl(
       ...configured,
       ...change,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
+      customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
       io,
     });
   process.on("SIGINT", onInterrupt);
