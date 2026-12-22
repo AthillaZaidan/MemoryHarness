@@ -40,6 +40,7 @@ import {
   type ShellCapture,
   type ShellCaptureTarget,
 } from "./tools.js";
+import { ToolSet, type HarnessTool } from "./toolset.js";
 
 const DEFAULT_LANE_ID = "lane_1";
 const DEFAULT_EFFORT = "high";
@@ -68,14 +69,20 @@ type ToolTuning = Pick<
   "env" | "shellTimeoutMs" | "shellCaptureCapBytes" | "outputLimits"
 >;
 
-export interface WiredApiLaneOptions extends LaneTuning, ToolTuning {
+export interface LaneExtensions extends Pick<CodingToolsOptions, "startBackground"> {
+  systemPrompt?: string | (() => string);
+  extensions?: () => readonly HarnessTool[];
+  isToolEnabled?: (name: string) => boolean;
+  onBeforeEdit?: (relPath: string) => Promise<void> | void;
+}
+
+export interface WiredApiLaneOptions extends LaneTuning, ToolTuning, LaneExtensions {
   projectRoot: string;
   adapter: ProviderAdapter;
   permissions: PermissionPolicy;
   laneId?: string;
   modelId?: string;
   effort?: string;
-  systemPrompt?: string;
   instructions?: string;
   store?: SessionStore;
   sessionId?: string;
@@ -278,7 +285,8 @@ function priceWith(telemetry: TelemetryTracker) {
 }
 
 function buildSystemPrompt({ systemPrompt, instructions }: WiredApiLaneOptions): string {
-  const base = systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+  const base =
+    typeof systemPrompt === "function" ? systemPrompt() : (systemPrompt ?? DEFAULT_SYSTEM_PROMPT);
   const extra = instructions?.trim();
   return extra ? `${base}\n\n${extra}` : base;
 }
@@ -288,6 +296,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
   const services = getSessionServices(store, options);
   const { artifacts, snapshots, telemetry } = services;
   const spool = new ShellCaptureSpool(artifacts, store.sessionDir, options.interceptor);
+  const tracking = trackNonGitChanges(services);
   const tools = new CodingTools({
     workspaceRoot: projectRoot,
     permissions,
@@ -295,8 +304,18 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     shellTimeoutMs: options.shellTimeoutMs,
     shellCaptureCapBytes: options.shellCaptureCapBytes,
     outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
+    startBackground: options.startBackground,
     beginShellCapture: async () => spool.begin(),
-    ...trackNonGitChanges(services),
+    ...tracking,
+    beforeEdit: async (relPath) => {
+      await options.onBeforeEdit?.(relPath);
+      await tracking.beforeEdit?.(relPath);
+    },
+  });
+  const toolSet = new ToolSet({
+    core: tools,
+    extensions: options.extensions,
+    isEnabled: options.isToolEnabled,
   });
   const lane = new ApiLane({
     id: options.laneId ?? DEFAULT_LANE_ID,
@@ -304,10 +323,12 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     store,
     artifacts,
     snapshots,
-    tools,
+    tools: toolSet,
     modelId: options.modelId ?? adapter.profile.modelId,
     effort: options.effort ?? DEFAULT_EFFORT,
-    systemPrompt: buildSystemPrompt(options),
+    get systemPrompt() {
+      return buildSystemPrompt(options);
+    },
     ttlMs: options.ttlMs,
     contextBudgetTokens: options.contextBudgetTokens,
     foldThresholdTokens: options.foldThresholdTokens,
