@@ -137,7 +137,7 @@ Set the mode with `--permission` or in your user configuration.
 
 A prompt shows the diff or command first. Answer `y` for once, `s` for the rest of the session, or `n`.
 
-The table describes API lanes. CLI lanes map these modes to the vendor's own, and nobody can answer a prompt while they run, so use `allow-session` when one should edit files. They do not accept `yolo`. See [CLI integration](docs/CLI_INTEGRATION.md) for the mapping.
+The modes work the same on every lane. On `claude-cli` and `agy-cli`, `mh` runs the tools and asks for approval; the vendor CLI cannot act on its own. See [CLI integration](docs/CLI_INTEGRATION.md).
 
 ## Configuration
 
@@ -236,7 +236,7 @@ Both runtimes print the same report. Live runs against real models are not imple
 | `src/core/` | Shared contracts and services: `session-store`, `artifact-store`, `unfold`, `snapshot`, `summarizer`, `capsule`, `lane-manager`, `permissions`, `telemetry` |
 | `src/api-lane/` | `ApiLane`: `node-tree`, `branch-controller`, `output-interceptor`, `tools`, `agent-loop`, `factory` |
 | `src/api-lane/adapters/` | `anthropic`, `gemini`, `openai-compat`, and the offline cache simulator |
-| `src/cli-lane/` | `ClaudeCliLane` and `AgyCliLane` |
+| `src/cli-lane/` | `claude` and `agy` sessions as adapters for `ApiLane`, the local MCP tool server, and the older one-process-per-turn lanes |
 | `src/eval/` | Scenarios, conformance checks and the runner |
 | `src/cli/` | `index.ts` parses arguments; `repl.ts` runs interactive and headless sessions; the rest covers input, configuration, lane detection and reports |
 | `src/cli/ui/` | Terminal output: Markdown, cards, diffs, footer and screen |
