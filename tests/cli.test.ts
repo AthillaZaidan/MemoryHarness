@@ -267,7 +267,6 @@ describe("runCli", () => {
       ["--session", "../x"],
       ["--resume", "missing"],
       ["--continue"],
-      ["--lane", "agy-cli", "--permission", "yolo"],
     ]) {
       expect(await runCli([...argv, "--dir", root], streams)).toBe(2);
     }
@@ -464,20 +463,15 @@ describe("ReplSession", () => {
     expect(await type("/switch claude-cli")).toContain("Now on claude-cli_1 (resume_delta)");
   });
 
-  test("forwards the permission mode and explains CLI lane limits", async () => {
+  test("explains the limits of vendor-managed lanes and accepts yolo", async () => {
     await open({ lane: "claude-cli" });
     expect(session.banner).toContain("--permission allow-session");
     await session.close();
     await open({ sessionId: "t", permissionMode: "allow-session" });
     expect(await type("/switch claude-cli")).not.toContain("--permission");
     await session.close();
-    await open({ sessionId: "u", permissionMode: "yolo" });
-    const rejected = await type("/switch claude-cli");
-    expect(rejected).toContain("yolo is not available on claude-cli");
-    expect(rejected).not.toContain("Cost Guard");
-    await session.close();
-    const yoloOnCli = { sessionId: "v", permissionMode: "yolo", lane: "claude-cli" } as const;
-    await expect(open(yoloOnCli)).rejects.toThrow("yolo is not available");
+    await open({ sessionId: "u", permissionMode: "yolo", lane: "claude-cli" });
+    expect(session.activeLane.id).toBe("claude-cli_1");
   });
 
   test.each([

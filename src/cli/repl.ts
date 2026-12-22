@@ -172,13 +172,6 @@ export function isCliLaneKind(kind: LaneKind): boolean {
   return kind === "claude-cli" || kind === "agy-cli";
 }
 
-export function assertPermissionMode(kind: LaneKind, mode: PermissionMode | undefined): void {
-  if (mode !== "yolo" || !isCliLaneKind(kind)) return;
-  throw new UsageError(
-    `Permission mode yolo is not available on ${kind}. Use ask, auto-read, or allow-session.`,
-  );
-}
-
 export function laneKey({ kind, modelId }: LaneTarget): string {
   return modelId === DEFAULT_MODELS[kind] ? kind : `${kind}:${modelId}`;
 }
@@ -301,7 +294,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
       store,
       artifacts,
       clock,
-      permissionMode,
+      permissionMode: permissionMode === "yolo" ? "allow-session" : permissionMode,
       pricingTable,
       contextBudgetTokens,
     };
@@ -722,7 +715,6 @@ export class ReplSession {
       let target = requested ?? resolveLaneTarget("sim");
       if (endpoint) target = { ...target, endpoint };
       if (target.kind === "ollama" && modelId === undefined) target = await findOllamaModel(target);
-      assertPermissionMode(target.kind, permissionMode);
       await this.manager.activate(this.ensureRegistered(target));
       if (sources.length > 0) {
         this.notices.push(`Instructions from ${sources.join(", ")}.`);
@@ -730,9 +722,6 @@ export class ReplSession {
       return;
     }
     for (const [key, lane] of plan.lanes) {
-      const isUnavailable = permissionMode === "yolo" && isCliLaneKind(lane.kind);
-      if (isUnavailable && key !== plan.activeKey) continue;
-      assertPermissionMode(lane.kind, permissionMode);
       this.ensureRegistered(lane, this.buildLane(lane, lane.laneId));
     }
     await this.manager.activate(plan.activeKey);
@@ -1110,7 +1099,6 @@ export class ReplSession {
     if (name === "ollama" && !this.targets.has(laneKey(target))) {
       target = await findOllamaModel(target);
     }
-    assertPermissionMode(target.kind, this.settings.permissionMode);
     const key = laneKey(target);
     if (key === this.manager.activeKey) throw new Error(`Lane ${key} is already active.`);
     const open = this.findOpenBranch();

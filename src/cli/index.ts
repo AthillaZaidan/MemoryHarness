@@ -330,8 +330,8 @@ async function findSessionId(command: SessionCommand): Promise<string | undefine
   return latest.sessionId;
 }
 
-async function readTarget({ lane, modelId, permissionMode }: SessionCommand) {
-  const { assertPermissionMode, isLaneKind, LANE_KINDS, resolveLaneTarget } = await import(
+async function readTarget({ lane, modelId }: SessionCommand) {
+  const { isLaneKind, LANE_KINDS, resolveLaneTarget } = await import(
     "./repl.js"
   );
   if (lane !== undefined && !isLaneKind(lane)) {
@@ -341,7 +341,6 @@ async function readTarget({ lane, modelId, permissionMode }: SessionCommand) {
   const text = [lane, modelId].filter((part) => part !== undefined).join(":");
   try {
     const target = resolveLaneTarget(text);
-    assertPermissionMode(target.kind, permissionMode);
     return { lane: target.kind, modelId };
   } catch (error) {
     throw new CliUsageError(error instanceof Error ? error.message : String(error));
