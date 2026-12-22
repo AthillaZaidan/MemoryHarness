@@ -177,8 +177,7 @@ async function startRepl(
   if (lane !== undefined && !isLaneKind(lane)) {
     throw new CliUsageError(`Unknown lane "${lane}". Use ${LANE_KINDS.join(", ")}.`);
   }
-  await runRepl({ projectRoot: dir, lane, modelId, sessionId }, { input, output });
-  return 0;
+  return runRepl({ projectRoot: dir, lane, modelId, sessionId }, { input, output });
 }
 
 export async function runCli(

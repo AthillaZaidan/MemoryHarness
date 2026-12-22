@@ -18,6 +18,7 @@ import {
   type ReplSessionOptions,
 } from "../src/cli/repl.js";
 import type { Lane, LaneEvent, LaneTurnInput, ToolCall, Warmth } from "../src/core/types.js";
+import { stripAnsi } from "../src/cli/ui/width.js";
 import type { EvalSuiteOptions } from "../src/eval/runner.js";
 
 const ENTRY = path.join(import.meta.dir, "../src/cli/index.ts");
@@ -262,7 +263,7 @@ describe("ReplSession", () => {
   test("/help lists every command and /exit ends the session", async () => {
     await open();
     const help = await type("/help");
-    for (const name of ["branch", "fold", "discard", "tree", "unfold", "switch", "borrow", "stats", "bench", "help", "exit"]) {
+    for (const name of ["branch", "fold", "discard", "tree", "unfold", "switch", "borrow", "compact", "clear", "sessions", "export", "doctor", "stats", "bench", "help", "exit"]) {
       expect(help).toContain(`/${name}`);
     }
     expect(await session.handleLine("/exit")).toBe("exit");
@@ -275,10 +276,10 @@ describe("ReplSession", () => {
     expect(await type("/stats")).toContain("hit rate:  n/a");
     const branch = await type('/branch look at "a.txt"');
     expect(branch).toContain('branch br_1 opened');
-    expect(branch).toContain("branch br_1 closed: inline");
+    expect(branch).toContain("branch br_1 inlined");
     const tree = await type("/tree");
     expect(tree).toContain("* sim_1 (api, claude-sonnet-5-6)");
-    expect(tree).toContain('br_1 [inline -> br_1] look at "a.txt"');
+    expect(tree).toMatch(/\[inline\] br_1 look at "a\.txt" \S+ br_1/);
     expect(await type("/unfold br_1 entered BRANCH")).toContain("Entered branch br_1");
     expect(await type("/unfold br_1 --from 4")).not.toContain("L3:");
     expect(await type("/unfold br_1 zebra")).toContain("no match for 'zebra'");
@@ -316,7 +317,7 @@ describe("ReplSession", () => {
     await openPausedBranch();
     expect(output).toContain("Branch br_1 is paused");
     expect(session.prompt).toBe("mh:sim[br_1 paused]> ");
-    expect(await type("/tree")).toContain("br_1 [open] try it");
+    expect(await type("/tree")).toContain("[open] br_1 try it");
     expect(await type("/switch claude-cli")).toContain("Branch br_1 is still open");
     expect(await type("/branch again")).toContain("already open");
     expect(await type("/discard  ")).toContain("Usage: /discard <reason>");
@@ -330,7 +331,7 @@ describe("ReplSession", () => {
     await openPausedBranch();
     expect(await type("/discard wrong path")).toContain("reason: wrong path");
     const tree = await type("/tree");
-    expect(tree).toContain("br_1 [discard -> br_1]");
+    expect(tree).toMatch(/\[discard\] br_1 try it \S+ br_1/);
     expect(tree).toContain("reason: wrong path");
   });
 
@@ -495,13 +496,74 @@ describe("ReplSession", () => {
     answers = [undefined, "a"];
     const text = await type("edit");
     expect(questions).toHaveLength(2);
-    expect(text).toContain("edit_file: no.txt");
+    expect(questions[0]).toStartWith("Allow? [y] once  [s] session (edit_file:");
+    expect(text).toContain("Permission needed edit_file\n  no.txt");
+    expect(text).toContain("no.txt +1 -0");
     expect(text).toContain("x\\u001b[2Ky");
     expect(["no.txt", "yes.txt", "also.txt"].map((name) => existsSync(path.join(root, name)))).toEqual([
       false,
       true,
       true,
     ]);
+  });
+
+  test("shell permission names the exact command", async () => {
+    const steps = [calls("c1", "run_shell", { command: "echo hi" })];
+    await open({
+      createLane: scripted(() => steps.shift() ?? { stopReason: "end_turn", text: "done" }),
+    });
+    answers = ["y"];
+    const text = await type("go");
+    expect(questions).toEqual([
+      "Allow? [y] once  [s] session (run_shell:echo hi)  [n] deny: ",
+    ]);
+    expect(text).toMatch(/running run_shell echo hi\n/);
+    expect(text).toMatch(/ok run_shell .* exit 0/);
+  });
+
+  test("/compact, /export, /cost, and /sessions work on the current session", async () => {
+    await open();
+    expect(await type("/compact")).toContain("Nothing to compact yet");
+    await type("remember the plan");
+    expect(await type("/compact the plan")).toContain("The full history is in ep_1");
+    expect(await type("/cost")).toContain("Effective cost:");
+    expect(await type("/sessions")).toContain("s  remember the plan");
+    expect(await type("/export notes.md")).toContain("Check it for secrets");
+    expect(readFileSync(path.join(root, "notes.md"), "utf8")).toContain("## User\n\nremember the plan");
+    expect(await type("/export notes.md")).toContain("already exists");
+    await type("/model claude-cli");
+    expect(session.manager.activeKey).toBe("claude-cli");
+    expect(await type("/compact")).toContain("needs an API lane");
+  });
+
+  test("/clear and /resume ask for another session", async () => {
+    await open({ modelId: "gpt-5-6", lane: "sim" });
+    expect(await session.handleLine("/clear")).toMatchObject({ lane: "sim", modelId: "gpt-5-6" });
+    expect(await type("/resume s")).toContain("already open");
+    expect(await type("/resume ../s")).toContain("No session ../s");
+    expect(await type("/resume missing")).toContain("No session missing");
+    await session.close();
+    await open({ sessionId: "other" });
+    expect(await session.handleLine("/resume s")).toMatchObject({ sessionId: "s" });
+  });
+
+  test("gives instructions to API lanes only", async () => {
+    const instructions = {
+      text: "Use tabs.",
+      sources: ["AGENTS.md"],
+      warnings: ["MEMORY.md: odd"],
+      isTruncated: false,
+    };
+    const seen: (string | undefined)[] = [];
+    const createLane = (request: CreateLaneRequest): Lane => {
+      seen.push(request.instructions);
+      return mockLane(request);
+    };
+    await open({ instructions, createLane });
+    expect(session.banner).toContain("Instructions from AGENTS.md.");
+    expect(session.banner).toContain("Instructions: MEMORY.md: odd");
+    await type("/switch claude-cli");
+    expect(seen).toEqual(["Use tabs.", undefined]);
   });
 
   test("/bench passes the chosen scenarios to the runner", async () => {
@@ -521,6 +583,79 @@ describe("ReplSession", () => {
     await expect(open({ modelId: "mystery" })).rejects.toThrow("Unknown lane or model");
     await open();
     expect(session.manager.activeKey).toBe("sim");
+  });
+});
+
+function terminal() {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => undefined });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, rows: 30 });
+  let written = "";
+  output.on("data", (chunk) => (written += String(chunk)));
+  const waitFor = async (needle: string, from = 0) => {
+    while (!stripAnsi(written).slice(from).includes(needle)) await Bun.sleep(5);
+  };
+  return { streams: { input, output }, waitFor, text: () => stripAnsi(written) };
+}
+
+describe("terminal session", () => {
+  let savedTerm: string | undefined;
+  beforeEach(() => {
+    savedTerm = process.env["TERM"];
+    process.env["TERM"] = "xterm-256color";
+  });
+  afterEach(() => {
+    if (savedTerm === undefined) delete process.env["TERM"];
+    else process.env["TERM"] = savedTerm;
+  });
+
+  test("steers a running turn, shows the footer, and starts over", async () => {
+    const { streams, waitFor, text } = terminal();
+    const prompts: string[] = [];
+    let step = 0;
+    const createLane = scripted((request) => {
+      step += 1;
+      prompts.push(request.nodes.at(-1)!.irView.text);
+      if (step > 1) return { stopReason: "end_turn", text: `reply **${step}**` };
+      streams.input.write("use tabs\r/stats\r");
+      return calls("c1", "run_shell", { command: "sleep 0.1" });
+    });
+    const done = runRepl({ projectRoot: root, homeDir: baseDir, createLane }, streams);
+    await waitFor("mh:sim> ");
+    streams.input.write("go\r");
+    await waitFor("Allow?");
+    await Bun.sleep(200);
+    streams.input.write("y");
+    await waitFor("KV-cache hit rate");
+    expect(prompts).toEqual(["go", "use tabs"]);
+    expect(text()).toContain("> use tabs");
+    expect(text()).toContain("reply 2");
+    expect(text()).toMatch(/sim \S claude-sonnet-5-6 \S \[/);
+    const before = text().length;
+    streams.input.write("/clear\r");
+    await waitFor("MemoryHarness session", before);
+    streams.input.write("\x03");
+    await waitFor("Press Ctrl-C again", before);
+    streams.input.write("\x03");
+    expect(await done).toBe(130);
+    expect(readFileSync(path.join(baseDir, ".memoryharness", "history"), "utf8")).toContain("use tabs");
+  });
+
+  test("asks before an expensive switch unless a strategy is given", async () => {
+    const { streams, waitFor, text } = terminal();
+    const done = runRepl(
+      { projectRoot: root, homeDir: baseDir, createLane: mockLane, switchConfirmTokens: 0 },
+      streams,
+    );
+    await waitFor("mh:sim> ");
+    streams.input.write("/switch claude-cli\r");
+    await waitFor("uncached tokens? [y/N]");
+    streams.input.write("n\r");
+    await waitFor("Cancelled; still on sim_1");
+    streams.input.write("/switch claude-cli --fresh\r");
+    await waitFor("Now on claude-cli_1");
+    expect(text().split("[y/N]")).toHaveLength(2);
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await done).toBe(143);
   });
 });
 

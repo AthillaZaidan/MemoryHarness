@@ -1,4 +1,5 @@
-import readline from "node:readline";
+import { statSync } from "node:fs";
+import path from "node:path";
 import { AnthropicAdapter } from "../api-lane/adapters/anthropic.js";
 import { PROVIDER_PROFILES } from "../api-lane/adapters/cache-sim-engine.js";
 import {
@@ -13,10 +14,8 @@ import {
   getSessionServices,
   type SessionServices,
 } from "../api-lane/factory.js";
-import { ContextNodeTree } from "../api-lane/node-tree.js";
 import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
-import { stripAnsiAndCr } from "../core/artifact-store.js";
 import {
   LaneManager,
   type ReturnStrategy,
@@ -24,13 +23,13 @@ import {
   type TransferOptions,
 } from "../core/lane-manager.js";
 import { AllowAllPermissionPolicy, InteractivePermissionPolicy } from "../core/permissions.js";
-import { FileSessionStore } from "../core/session-store.js";
-import { truncateText } from "../core/summarizer.js";
+import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
+import { FileSessionStore, resolveSessionDir } from "../core/session-store.js";
+import { loadPricingTable } from "../core/telemetry.js";
 import {
   systemClock,
   type AdapterRequest,
   type Clock,
-  type ContextNode,
   type Lane,
   type LaneEvent,
   type PermissionDecision,
@@ -45,7 +44,23 @@ import {
 } from "../core/types.js";
 import { executeUnfold } from "../core/unfold.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
+import { createCompleter } from "./complete.js";
+import { loadConfig } from "./config.js";
 import { ollamaBaseUrl, pickOllamaModel, probeOllama } from "./detect-lane.js";
+import { renderDoctorReport, runDoctor } from "./doctor.js";
+import { exportSession } from "./export.js";
+import { defaultHistoryPath, openHistory } from "./history.js";
+import { createInputController, type InputController } from "./input.js";
+import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
+import { promptPermission } from "./permission-prompt.js";
+import { listSessions, renderSessionList } from "./sessions.js";
+import { detectTermCaps, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
+import { renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
+import { renderFooter } from "./ui/footer.js";
+import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
+import { InlineScreen, type Screen } from "./ui/screen.js";
+import { buildSessionTree, renderTree } from "./ui/tree.js";
+import { sanitizeText, stripAnsi } from "./ui/width.js";
 
 export const LANE_KINDS = [
   "sim",
@@ -75,8 +90,8 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
 ];
 
 const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
-const PREVIEW_CHARS = 160;
-const UNSAFE_CHARACTERS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const SWITCH_CONFIRM_TOKENS = 10_000;
+const SHUTDOWN_GRACE_MS = 2_000;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -98,6 +113,8 @@ export interface CreateLaneRequest extends LaneTarget, LaneSettings {
   store: SessionStore;
   permissions: PermissionPolicy;
   clock: Clock;
+  instructions?: string;
+  getSteering?: () => string[];
 }
 
 export type CreateLane = (request: CreateLaneRequest) => Lane;
@@ -105,6 +122,8 @@ export type CreateLane = (request: CreateLaneRequest) => Lane;
 export interface ReplIo {
   write(text: string): void;
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
+  input?: InputController;
+  caps?: TermCaps;
 }
 
 export interface ReplSessionOptions extends LaneSettings {
@@ -115,12 +134,20 @@ export interface ReplSessionOptions extends LaneSettings {
   endpoint?: string;
   sessionId?: string;
   baseDir?: string;
+  homeDir?: string;
   clock?: Clock;
   createLane?: CreateLane;
   runEval?: typeof runEvalSuite;
+  instructions?: WorkspaceInstructions;
+  notices?: readonly string[];
+  switchConfirmTokens?: number;
 }
 
-export type CommandOutcome = "continue" | "exit";
+export type SessionChange = Pick<
+  ReplSessionOptions,
+  "sessionId" | "lane" | "modelId" | "endpoint"
+>;
+export type CommandOutcome = "continue" | "exit" | SessionChange;
 export type InterruptOutcome = "aborted" | "busy" | "idle";
 
 export function isLaneKind(value: string): value is LaneKind {
@@ -243,7 +270,7 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
 
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
-  const { permissionMode, effort, contextBudgetTokens } = request;
+  const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
   if (isCliLaneKind(kind)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
@@ -265,6 +292,8 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     endpoint,
     pricingTable,
     effort,
+    instructions,
+    getSteering,
     contextBudgetTokens:
       contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
     store,
@@ -293,20 +322,8 @@ function createPermissionPolicy(
   }
 }
 
-function printable(text: string): string {
-  return stripAnsiAndCr(text).replace(UNSAFE_CHARACTERS, "");
-}
-
-function escaped(text: string): string {
-  return text.replace(
-    UNSAFE_CHARACTERS,
-    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-}
-
-function preview(text: string, maxChars = PREVIEW_CHARS): string {
-  return truncateText(printable(text).replace(/\s+/g, " ").trim(), maxChars);
-}
+const describeError = (error: unknown): string =>
+  sanitizeText(error instanceof Error ? error.message : String(error));
 
 const count = (value: number): string => Math.round(value).toLocaleString("en-US");
 
@@ -314,32 +331,132 @@ function plural(value: number, noun: string): string {
   return `${count(value)} ${noun}${value === 1 ? "" : "s"}`;
 }
 
-function renderEvent(event: LaneEvent): string | undefined {
-  switch (event.type) {
-    case "text":
-      return printable(event.text);
-    case "tool_call":
-      return `  > ${event.toolCall.name} ${preview(JSON.stringify(event.toolCall.args))}`;
-    case "tool_result":
-      return `  ${event.toolResult.isError ? "x" : "<"} ${preview(event.toolResult.content)}`;
-    case "branch_event": {
-      const { action, branchId, exit } = event;
-      if (action === "close") return `  * branch ${branchId} closed: ${exit}`;
-      return `  * branch ${branchId} ${action === "open" ? "opened" : "paused"}`;
-    }
-    case "error":
-      return `${event.retryable ? "retrying after" : "error:"} ${printable(event.message)}`;
-    default:
-      return undefined;
-  }
+interface TrackedCall {
+  toolCall: ToolCall;
+  durationMs?: number;
+  exitCode?: number;
 }
 
-function describePermission({ toolName, target, reason, args }: PermissionRequest): string {
-  const details =
-    toolName === "edit_file"
-      ? ["oldString", "newString"].map((name) => `${name}:\n${escaped(String(args[name] ?? ""))}`)
-      : [];
-  return [`${toolName}: ${escaped(target)}`, `reason: ${escaped(reason)}`, ...details].join("\n");
+type EventOf<T extends LaneEvent["type"]> = Extract<LaneEvent, { type: T }>;
+
+class TurnView {
+  private readonly screen: Screen;
+  private readonly calls = new Map<string, TrackedCall>();
+  private readonly streamed = new Set<string>();
+  private markdown: StreamingMarkdownRenderer | undefined;
+  private branchGoal: string | undefined;
+  private isAtLineStart = true;
+
+  constructor(screen: Screen) {
+    this.screen = screen;
+  }
+
+  show(event: LaneEvent): void {
+    if (event.type !== "text_delta" && event.type !== "text") this.closeText();
+    switch (event.type) {
+      case "status":
+        this.showStatus(event);
+        return;
+      case "text_delta":
+        this.streamText(event);
+        return;
+      case "text":
+        this.closeText();
+        if (event.messageId !== undefined && this.streamed.has(event.messageId)) return;
+        this.commit(renderMarkdown(event.text, { caps: this.screen.caps }));
+        return;
+      case "message_reset":
+        if (this.streamed.delete(event.messageId)) {
+          this.commit(style(this.screen.caps, "muted", "(response interrupted; text above is void)"));
+        }
+        return;
+      case "tool_call":
+        this.calls.set(event.toolCall.id, { toolCall: event.toolCall });
+        if (event.toolCall.name === "branch") {
+          this.branchGoal = String(event.toolCall.args["goal"] ?? "");
+        }
+        return;
+      case "tool_start":
+        this.showToolStart(event);
+        return;
+      case "tool_end":
+        Object.assign(this.calls.get(event.toolCallId) ?? {}, {
+          durationMs: event.durationMs,
+          exitCode: event.exitCode,
+        });
+        return;
+      case "tool_result":
+        this.showToolResult(event);
+        return;
+      case "branch_progress":
+        this.screen.setStatus(`${event.branchId} step ${event.step}/${event.maxSteps}`);
+        return;
+      case "branch_event":
+        this.commit(
+          renderBranchEvent(event, {
+            caps: this.screen.caps,
+            goal: event.action === "open" ? this.branchGoal : undefined,
+          }),
+        );
+        this.screen.setStatus("waiting");
+        return;
+      case "error":
+        this.showError(event);
+    }
+  }
+
+  finish(): void {
+    this.closeText();
+    this.screen.setStatus(undefined);
+  }
+
+  private commit(text: string): void {
+    this.screen.commit(text);
+  }
+
+  private showStatus({ phase, retryInMs }: EventOf<"status">): void {
+    const wait = retryInMs === undefined ? "" : ` in ${(retryInMs / 1_000).toFixed(1)}s`;
+    this.screen.setStatus(`${phase}${wait}`);
+  }
+
+  private streamText({ messageId, text }: EventOf<"text_delta">): void {
+    if (!this.markdown) this.screen.setStatus(undefined);
+    this.markdown ??= new StreamingMarkdownRenderer({ caps: this.screen.caps });
+    this.streamed.add(messageId);
+    this.writeText(this.markdown.push(text));
+  }
+
+  private closeText(): void {
+    if (!this.markdown) return;
+    const rest = this.markdown.end();
+    this.markdown = undefined;
+    this.writeText(rest);
+    if (!this.isAtLineStart) this.writeText("\n");
+  }
+
+  private writeText(text: string): void {
+    const visible = stripAnsi(text);
+    if (visible) this.isAtLineStart = visible.endsWith("\n");
+    this.screen.stream(text);
+  }
+
+  private showToolStart({ toolCallId, toolName }: EventOf<"tool_start">): void {
+    const call = this.calls.get(toolCallId);
+    if (call) this.commit(renderToolStart(call.toolCall, { caps: this.screen.caps }));
+    this.screen.setStatus(`running ${toolName}`);
+  }
+
+  private showToolResult({ toolResult }: EventOf<"tool_result">): void {
+    const call = this.calls.get(toolResult.toolUseId);
+    if (call?.toolCall.name === "branch" && toolResult.content.startsWith("Entered branch")) return;
+    this.commit(renderToolResult({ toolResult, ...call }, { caps: this.screen.caps }));
+  }
+
+  private showError({ message, retryable }: EventOf<"error">): void {
+    const { caps } = this.screen;
+    const text = `${retryable ? "retrying after" : "error:"} ${sanitizeText(message)}`;
+    this.commit(style(caps, retryable ? "warning" : "error", text));
+  }
 }
 
 type RecordOf<K extends SessionRecord["kind"]> = Extract<SessionRecord, { kind: K }>;
@@ -385,8 +502,15 @@ function planResume(store: SessionStore): ResumePlan | undefined {
   return { activeKey, lanes };
 }
 
+export function hasSession(projectRoot: string, sessionId: string, baseDir?: string): boolean {
+  if (!/^[\w-][\w.-]*$/.test(sessionId)) return false;
+  const logPath = path.join(resolveSessionDir(projectRoot, sessionId, baseDir), "session.jsonl");
+  return statSync(logPath, { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
 interface Command {
   name: string;
+  aliases?: readonly string[];
   usage: string;
   summary: string;
   run(rest: string): Promise<CommandOutcome | void> | CommandOutcome | void;
@@ -398,6 +522,8 @@ export class ReplSession {
   readonly notices: string[] = [];
 
   private readonly io: ReplIo;
+  private readonly screen: Screen;
+  private readonly options: ReplSessionOptions;
   private readonly services: SessionServices;
   private readonly clock: Clock;
   private readonly settings: LaneSettings & { permissionMode: PermissionMode };
@@ -409,9 +535,13 @@ export class ReplSession {
   private turn: AbortController | undefined;
   private busy = false;
   private isStarted = false;
+  private isSteerable = false;
 
   private constructor(options: ReplSessionOptions, store: FileSessionStore) {
     this.io = options.io;
+    this.options = options;
+    const caps = options.io.caps ?? detectTermCaps({ stream: {}, plain: true });
+    this.screen = new InlineScreen({ output: options.io, caps });
     this.store = store;
     this.clock = options.clock ?? systemClock;
     this.createLane = options.createLane ?? createDefaultLane;
@@ -439,7 +569,7 @@ export class ReplSession {
     const store = FileSessionStore.open({ projectRoot, sessionId, baseDir, clock });
     try {
       const session = new ReplSession(options, store);
-      session.notices.push(...store.recoveryNotices);
+      session.notices.push(...(options.notices ?? []), ...store.recoveryNotices);
       await session.start(options);
       session.isStarted = true;
       return session;
@@ -453,6 +583,14 @@ export class ReplSession {
     const lane = this.manager.activeLane;
     if (!lane) throw new Error("No lane is active");
     return lane;
+  }
+
+  get commandNames(): string[] {
+    return this.commands.flatMap(({ name, aliases = [] }) => [name, ...aliases]);
+  }
+
+  get artifactRefs(): string[] {
+    return this.services.artifacts.list().map(({ ref }) => ref);
   }
 
   get prompt(): string {
@@ -484,11 +622,13 @@ export class ReplSession {
         return "continue";
       }
       const [, name = "", rest = ""] = /^\/(\S*)\s*([\s\S]*)$/.exec(text)!;
-      const command = this.commands.find((candidate) => candidate.name === name);
+      const command = this.commands.find(
+        (candidate) => candidate.name === name || candidate.aliases?.includes(name),
+      );
       if (!command) throw new Error(`Unknown command /${name}. Type /help for the list.`);
       return (await command.run(rest)) ?? "continue";
     } catch (error) {
-      this.print(`error: ${printable(error instanceof Error ? error.message : String(error))}`);
+      this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
       return "continue";
     } finally {
       this.busy = false;
@@ -503,11 +643,14 @@ export class ReplSession {
   }
 
   async close(): Promise<void> {
+    this.screen.close();
     await this.store.close();
   }
 
   private async start({ lane, modelId, endpoint }: ReplSessionOptions): Promise<void> {
     const { permissionMode } = this.settings;
+    const { warnings = [], sources = [] } = this.options.instructions ?? {};
+    this.notices.push(...warnings.map((warning) => `Instructions: ${warning}`));
     const requested =
       lane !== undefined
         ? resolveLaneTarget(modelId === undefined ? lane : `${lane}:${modelId}`)
@@ -521,6 +664,9 @@ export class ReplSession {
       if (target.kind === "ollama" && modelId === undefined) target = await findOllamaModel(target);
       assertPermissionMode(target.kind, permissionMode);
       await this.manager.activate(this.ensureRegistered(target));
+      if (sources.length > 0 && !isCliLaneKind(target.kind)) {
+        this.notices.push(`Instructions from ${sources.join(", ")}.`);
+      }
       return;
     }
     for (const [key, lane] of plan.lanes) {
@@ -547,8 +693,15 @@ export class ReplSession {
 
   private buildLane({ kind, modelId, endpoint }: LaneTarget, laneId: string): Lane {
     const { store, permissions, clock, settings } = this;
+    const apiOptions = isCliLaneKind(kind)
+      ? {}
+      : {
+          instructions: this.options.instructions?.text,
+          getSteering: () => this.takeSteering(),
+        };
     return this.createLane({
       ...settings,
+      ...apiOptions,
       kind,
       modelId,
       endpoint,
@@ -566,9 +719,18 @@ export class ReplSession {
     ];
   }
 
+  private takeSteering(): string[] {
+    const lines = this.isSteerable ? (this.io.input?.takeQueuedLines() ?? []) : [];
+    for (const line of lines) {
+      this.print(style(this.screen.caps, "accent", `> ${sanitizeText(line)}`));
+    }
+    return lines;
+  }
+
   private notify(notice: string): void {
-    if (this.isStarted) this.print(`note: ${printable(notice)}`);
-    else this.notices.push(printable(notice));
+    const text = sanitizeText(notice);
+    if (this.isStarted) this.print(style(this.screen.caps, "warning", `note: ${text}`));
+    else this.notices.push(text);
   }
 
   private defineCommands(): Command[] {
@@ -605,8 +767,9 @@ export class ReplSession {
       },
       {
         name: "switch",
+        aliases: ["model"],
         usage: "/switch <lane|model> [--fresh|--resume]",
-        summary: "Hand the session to another lane",
+        summary: "Hand the session to another lane (alias /model)",
         run: (rest) => this.switchLane(rest),
       },
       {
@@ -616,10 +779,42 @@ export class ReplSession {
         run: (rest) => this.borrow(rest),
       },
       {
+        name: "compact",
+        usage: "/compact [focus]",
+        summary: "Summarize the conversation into a new epoch (API lanes)",
+        run: (focus) => this.compact(focus),
+      },
+      {
         name: "stats",
+        aliases: ["cost"],
         usage: "/stats",
-        summary: "Show cache hit rate, cost, tokens, and lane warmth",
+        summary: "Show cache hit rate, cost, tokens, and lane warmth (alias /cost)",
         run: () => this.print(this.renderStats()),
+      },
+      {
+        name: "clear",
+        usage: "/clear",
+        summary: "Close this session and start a new one on the same lane",
+        run: () => this.startOver(),
+      },
+      {
+        name: "sessions",
+        aliases: ["resume"],
+        usage: "/sessions [id]",
+        summary: "List this project's sessions, or open one (alias /resume)",
+        run: (id) => this.openSession(id),
+      },
+      {
+        name: "export",
+        usage: "/export [path]",
+        summary: "Save the transcript as Markdown",
+        run: (filePath) => this.exportTranscript(filePath),
+      },
+      {
+        name: "doctor",
+        usage: "/doctor",
+        summary: "Check the runtime, configuration, and model access",
+        run: () => this.diagnose(),
       },
       {
         name: "bench",
@@ -638,33 +833,110 @@ export class ReplSession {
   }
 
   private print(text: string): void {
-    this.io.write(`${text}\n`);
+    this.screen.commit(text);
   }
 
-  private printEvent(event: LaneEvent): void {
-    const text = renderEvent(event);
-    if (text) this.print(text);
+  private get isInteractive(): boolean {
+    return this.io.input?.isInteractive ?? false;
   }
 
   private async askPermission(request: PermissionRequest): Promise<PermissionDecision> {
-    this.print(`\nPermission needed\n${describePermission(request)}`);
-    const answer = await this.io.ask(
-      `Allow? [y]es / [a]lways allow ${request.toolName} this session / [N]o: `,
-      this.turn?.signal,
-    );
-    if (this.turn?.signal.aborted) return "deny";
-    const choice = answer?.trim().toLowerCase() ?? "";
-    if (["a", "always"].includes(choice)) return "allow_session";
-    return ["y", "yes"].includes(choice) ? "allow" : "deny";
+    const { io, screen } = this;
+    screen.setStatus(undefined);
+    const input = io.input ?? {
+      isInteractive: false,
+      ask: (question: string, signal?: AbortSignal) => io.ask(question, signal),
+      readKey: async () => undefined,
+      drain: async () => undefined,
+    };
+    return promptPermission(request, {
+      input,
+      write: (text) => screen.stream(text),
+      caps: screen.caps,
+      signal: this.turn?.signal,
+    });
   }
 
-  private async withTurn<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const turn = new AbortController();
-    this.turn = turn;
+  private async confirm(question: string): Promise<boolean> {
+    const pending = new AbortController();
+    this.turn = pending;
+    this.screen.setStatus(undefined);
     try {
-      return await run(turn.signal);
+      const answer = await this.io.ask(question, pending.signal);
+      return /^y(es)?$/i.test(answer?.trim() ?? "");
     } finally {
       this.turn = undefined;
+    }
+  }
+
+  private compact(rest: string): void | Promise<void> {
+    const lane = this.activeLane;
+    if (!(lane instanceof ApiLane)) {
+      throw new Error(`/compact needs an API lane. ${lane.id} is managed by its vendor CLI.`);
+    }
+    this.screen.setStatus("compacting");
+    return lane
+      .compactNow(rest.trim() || undefined)
+      .then((result) => {
+        this.print(
+          result
+            ? `Compacted. The full history is in ${result.epochArtifactRef}.\n${sanitizeText(result.summary)}`
+            : "Nothing to compact yet.",
+        );
+      })
+      .finally(() => this.screen.setStatus(undefined));
+  }
+
+  private startOver(): SessionChange {
+    const { kind, modelId, endpoint } = this.targets.get(this.manager.activeKey!)!;
+    return { sessionId: undefined, lane: kind, modelId, endpoint };
+  }
+
+  private openSession(rest: string): SessionChange | void {
+    const sessionId = rest.trim();
+    const { projectRoot, baseDir } = this.options;
+    if (!sessionId) {
+      const sessions = listSessions({ projectRoot, baseDir });
+      this.print(renderSessionList(sessions, { caps: this.screen.caps, now: this.clock.now() }));
+      return;
+    }
+    if (sessionId === this.store.sessionId) throw new Error(`Session ${sessionId} is already open.`);
+    if (!hasSession(projectRoot, sessionId, baseDir)) {
+      throw new Error(`No session ${sessionId} in this project. Use /sessions to list them.`);
+    }
+    return { sessionId, lane: undefined, modelId: undefined, endpoint: undefined };
+  }
+
+  private exportTranscript(rest: string): void {
+    const { sessionId, projectRoot } = this.store;
+    const { filePath, warning } = exportSession({
+      sessionId,
+      records: this.store.getRecords(),
+      filePath: path.resolve(projectRoot, rest.trim() || `mh-${sessionId}.md`),
+    });
+    this.print(`Saved ${filePath}\n${style(this.screen.caps, "warning", warning)}`);
+  }
+
+  private async diagnose(): Promise<void> {
+    const { projectRoot: workspace, homeDir } = this.options;
+    this.screen.setStatus("checking");
+    const report = await runDoctor({ workspace, homeDir });
+    this.screen.setStatus(undefined);
+    this.print(renderDoctorReport(report, { caps: this.screen.caps }));
+  }
+
+  private async withTurn<T>(
+    run: (signal: AbortSignal, view: TurnView) => Promise<T>,
+  ): Promise<T> {
+    const turn = new AbortController();
+    const view = new TurnView(this.screen);
+    this.turn = turn;
+    this.screen.setStatus("waiting");
+    try {
+      return await run(turn.signal, view);
+    } finally {
+      this.turn = undefined;
+      view.finish();
       const branch = this.findOpenBranch();
       if (turn.signal.aborted) this.print("Interrupted.");
       if (branch) {
@@ -672,18 +944,46 @@ export class ReplSession {
           `Branch ${branch.branchId} is paused. Send a message to continue it, or use /fold or /discard <reason>.`,
         );
       }
+      if (this.isInteractive) this.print(this.renderStatusFooter(branch?.branchId));
     }
   }
 
+  private renderStatusFooter(pausedBranchId: string | undefined): string {
+    const lane = this.activeLane;
+    const now = this.clock.now();
+    const { requestCount, cacheHitRate, totalCostUsd } = this.services.telemetry.getSummary();
+    const isUnpriced = this.countUnpricedRequests() > 0 && totalCostUsd === 0;
+    return renderFooter(
+      {
+        lane: this.manager.activeKey!,
+        modelId: lane.modelId,
+        laneKind: lane.kind,
+        contextTokens: lane.estimatedTokens,
+        contextBudgetTokens: lane.contextBudgetTokens,
+        cacheHitRate: requestCount > 0 ? cacheHitRate : undefined,
+        warmth: lane.warmth(now),
+        warmRemainingMs: lane.lastActiveAt + lane.ttlMs - now,
+        costUsd: isUnpriced ? undefined : totalCostUsd,
+        pausedBranchId,
+      },
+      { caps: this.screen.caps },
+    );
+  }
+
   private async runPrompt(text: string): Promise<void> {
-    await this.withTurn(async (signal) => {
-      for await (const event of this.manager.runTurn({ text }, signal)) {
-        this.printEvent(event);
-        if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
-          this.print(`Turn ended early: ${event.stopReason}`);
+    this.isSteerable = true;
+    try {
+      await this.withTurn(async (signal, view) => {
+        for await (const event of this.manager.runTurn({ text }, signal)) {
+          view.show(event);
+          if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
+            this.print(`Turn ended early: ${event.stopReason}`);
+          }
         }
-      }
-    });
+      });
+    } finally {
+      this.isSteerable = false;
+    }
   }
 
   private findOpenBranch(): { branchId: string; lane: ApiLane } | undefined {
@@ -720,7 +1020,7 @@ export class ReplSession {
     if (!open) throw new Error("No branch is paused. Press Ctrl-C inside a branch to pause it.");
     const outcome = await open.lane.closePausedBranch(exit, reason || undefined);
     this.print(`Branch ${outcome.branchId} closed: ${outcome.exit}`);
-    this.print(printable(outcome.toolResult.content));
+    this.print(sanitizeText(outcome.toolResult.content));
   }
 
   private async unfold(rest: string): Promise<void> {
@@ -737,13 +1037,17 @@ export class ReplSession {
     const line = nextStartLine ?? (nextCharOffset === undefined ? undefined : (startLine ?? 1));
     const offset = nextCharOffset === undefined ? "" : `:${nextCharOffset}`;
     this.print(`[${ref}] ${plural(result.totalLines, "line")}, view=${result.view}`);
-    this.print(printable(result.content));
+    this.print(sanitizeText(result.content));
     if (line !== undefined) {
       this.print(`More: /unfold ${[ref, `--from ${line}${offset}`, query.trim()].join(" ").trim()}`);
     }
   }
 
-  private async prepareTransfer(name: string, mode: SwitchMode): Promise<string> {
+  private async prepareTransfer(
+    name: string,
+    mode: SwitchMode,
+    isForced = false,
+  ): Promise<string | undefined> {
     const active = this.activeLane;
     const known = [...this.targets.values()];
     let target = resolveLaneTarget(name, known, this.targets.get(this.manager.activeKey!));
@@ -766,7 +1070,14 @@ export class ReplSession {
       mode,
     });
     this.print(`Switch Cost Guard: ${estimate.summary}`);
-    return key;
+    const { returnStrategy, warmth, capsuleTokens, deltaTokens, targetEstimatedTokens } = estimate;
+    const heldTokens = warmth === "likely_warm" ? 0 : targetEstimatedTokens;
+    const tokens = returnStrategy === "resume_delta" ? deltaTokens + heldTokens : capsuleTokens;
+    const threshold = this.options.switchConfirmTokens ?? SWITCH_CONFIRM_TOKENS;
+    if (isForced || !this.isInteractive || tokens <= threshold) return key;
+    if (await this.confirm(`Send about ${count(tokens)} uncached tokens? [y/N] `)) return key;
+    this.print(`Cancelled; still on ${active.id}.`);
+    return undefined;
   }
 
   private async switchLane(rest: string): Promise<void> {
@@ -783,14 +1094,16 @@ export class ReplSession {
       : flags.has("--resume")
         ? "resume_delta"
         : undefined;
-    const key = await this.prepareTransfer(names[0]!, "switch");
+    const key = await this.prepareTransfer(names[0]!, "switch", forceStrategy !== undefined);
+    if (key === undefined) return;
     if (forceStrategy) this.print(`Override: ${[...flags][0]}`);
-    await this.withTurn(async (signal) => {
+    await this.withTurn(async (signal, view) => {
       const result = await this.manager.switchTo(key, {
         signal,
         forceStrategy,
-        onEvent: (event) => this.printEvent(event),
+        onEvent: (event) => view.show(event),
       });
+      view.finish();
       this.print(
         result.accepted
           ? `Now on ${result.laneId} (${result.returnStrategy}${result.capsuleRef ? `, ${result.capsuleRef}` : ""}).`
@@ -804,21 +1117,24 @@ export class ReplSession {
     const [, name = "", task = ""] = /^(\S*)\s*([\s\S]*)$/.exec(rest)!;
     if (!name || !task.trim()) throw new Error("Usage: /borrow <lane|model> <task>");
     const key = await this.prepareTransfer(name, "borrow");
+    if (key === undefined) return;
     const primary = this.activeLane;
-    const onEvent: TransferOptions["onEvent"] = (event, lane) => {
-      if (lane.id === primary.id || event.type !== "text") this.printEvent(event);
-    };
-    await this.withTurn(async (signal) => {
+    await this.withTurn(async (signal, view) => {
+      const onEvent: TransferOptions["onEvent"] = (event, lane) => {
+        const isText = ["text", "text_delta", "message_reset"].includes(event.type);
+        if (lane.id === primary.id || !isText) view.show(event);
+      };
       const { answer, borrowed, returned } = await this.manager.borrow(key, task.trim(), {
         signal,
         onEvent,
       });
+      view.finish();
       if (!borrowed.accepted) {
         this.print(`Borrow failed; still on ${primary.id}.`);
         return;
       }
       this.print(`Borrowed answer from ${borrowed.laneId} (${borrowed.capsuleRef}):`);
-      this.print(printable(answer));
+      this.print(sanitizeText(answer));
       this.print(
         returned?.accepted
           ? `Returned to ${returned.laneId} (${returned.returnStrategy}).`
@@ -847,15 +1163,20 @@ export class ReplSession {
     ].join("\n");
   }
 
+  private countUnpricedRequests(): number {
+    const { telemetry } = this.services;
+    return recordsOf(this.store, "usage_record").filter(
+      ({ costUsd, modelId, provider }) =>
+        costUsd === 0 && !telemetry.getPricingEntry(modelId, provider),
+    ).length;
+  }
+
   private renderStats(): string {
     const { telemetry } = this.services;
     const summary = telemetry.getSummary();
     const percent = (rate: number, requests: number): string =>
       requests === 0 ? "n/a" : `${(rate * 100).toFixed(1)}%`;
-    const unpriced = recordsOf(this.store, "usage_record").filter(
-      ({ costUsd, modelId, provider }) =>
-        costUsd === 0 && !telemetry.getPricingEntry(modelId, provider),
-    ).length;
+    const unpriced = this.countUnpricedRequests();
     const now = this.clock.now();
     const lanes = this.manager.listLanes().flatMap(({ key, lane }) => {
       if (!lane) return [];
@@ -882,183 +1203,146 @@ export class ReplSession {
   private renderTree(): string {
     const activeId = this.activeLane.id;
     const accepted = findAcceptedLanes(this.store);
-    const shown = recordsOf(this.store, "lane_create").filter(
-      ({ laneId }) => laneId === activeId || accepted.has(laneId),
-    );
-    const lines = shown.flatMap(
-      ({ laneId, laneKind, modelId }) => [
-        `${laneId === activeId ? "*" : " "} ${laneId} (${laneKind}, ${modelId})`,
-        ...(laneKind === "cli" ? this.renderCliLane(laneId) : this.renderApiLane(laneId)),
-      ],
-    );
-    return lines.join("\n");
-  }
-
-  private renderCliLane(laneId: string): string[] {
-    const prompts = recordsOf(this.store, "turn_event").filter(
-      (event) => event.laneId === laneId && event.type === "user",
-    );
-    return [
-      ...prompts.map((event) => `    user: ${preview(event.text ?? "", 80)}`),
-      `    ${plural(prompts.length, "turn")}; the vendor CLI holds the transcript`,
-    ];
-  }
-
-  private renderApiLane(laneId: string): string[] {
-    const tree = ContextNodeTree.reconstructFromStore(this.store, laneId);
-    const epochs = recordsOf(this.store, "epoch_compact").filter((item) => item.laneId === laneId);
-    const lines = epochs.flatMap(({ previousHeadNodeId, epochArtifactRef }) => [
-      ...this.renderTrunk(tree.getPathTo(previousHeadNodeId)),
-      `    compacted -> ${epochArtifactRef}`,
-    ]);
-    const trunk = tree.getTrunkPath();
-    if (trunk.length === 0 && lines.length === 0) return ["    (no messages yet)"];
-    return [...lines, ...this.renderTrunk(trunk)];
-  }
-
-  private renderTrunk(nodes: readonly ContextNode[]): string[] {
-    const closes = recordsOf(this.store, "branch_close");
-    const opens = recordsOf(this.store, "branch_open");
-    const lines: string[] = [];
-    let hidden = 0;
-    const flush = (): void => {
-      if (hidden > 0) lines.push(`    ... ${plural(hidden, "node")}`);
-      hidden = 0;
-    };
-    for (const node of nodes) {
-      const branches = opens.filter(({ forkNodeId }) => forkNodeId === node.nodeId);
-      const isPrompt = node.role === "user" && node.irView.text.trim() !== "";
-      if (!isPrompt && branches.length === 0) {
-        hidden += 1;
-        continue;
-      }
-      flush();
-      if (isPrompt) lines.push(`    ${node.nodeId} user: ${preview(node.irView.text, 80)}`);
-      for (const { branchId, goal } of branches) {
-        const close = closes.find((record) => record.branchId === branchId);
-        const state = close
-          ? `${close.exit} -> ${[close.renderedRef, close.diffArtifactRef].filter(Boolean).join(", ")}`
-          : "open";
-        lines.push(`    ${node.nodeId} +- ${branchId} [${state}] ${preview(goal, 80)}`);
-        if (close?.exit === "discard") {
-          lines.push(`         reason: ${preview(close.reason ?? "", 80)}`);
-        }
-      }
-    }
-    flush();
-    return lines;
-  }
-}
-
-interface LineWaiter {
-  resolve(line: string | undefined): void;
-}
-
-class LineReader {
-  private readonly rl: readline.Interface;
-  private readonly queue: string[] = [];
-  private waiter: LineWaiter | undefined;
-  private closed = false;
-
-  constructor(input: NodeJS.ReadableStream, output: NodeJS.WritableStream, onInterrupt: () => void) {
-    this.rl = readline.createInterface({ input, output });
-    this.rl.on("line", (line) => {
-      if (this.waiter) this.settle(line);
-      else this.queue.push(line);
+    const lanes = recordsOf(this.store, "lane_create");
+    const shown = buildSessionTree(this.store, activeId).flatMap((node, index) => {
+      const { laneId, laneKind } = lanes[index]!;
+      if (laneId !== activeId && !accepted.has(laneId)) return [];
+      if (laneKind === "api") return [node];
+      const note = { kind: "note", label: "the vendor CLI holds the transcript" } as const;
+      return [{ ...node, children: [...(node.children ?? []), note] }];
     });
-    this.rl.on("SIGINT", onInterrupt);
-    this.rl.on("close", () => {
-      this.closed = true;
-      this.settle(undefined);
-    });
-  }
-
-  next(prompt: string): Promise<string | undefined> {
-    const queued = this.queue.shift();
-    return queued === undefined ? this.ask(prompt) : Promise.resolve(queued);
-  }
-
-  ask(prompt: string, signal?: AbortSignal): Promise<string | undefined> {
-    if (this.closed || signal?.aborted) return Promise.resolve(undefined);
-    return new Promise((resolve) => {
-      const cancel = (): void => this.settle(undefined);
-      signal?.addEventListener("abort", cancel, { once: true });
-      this.waiter = {
-        resolve: (line) => {
-          signal?.removeEventListener("abort", cancel);
-          resolve(line);
-        },
-      };
-      this.rl.setPrompt(prompt);
-      this.rl.prompt();
-    });
-  }
-
-  redraw(): void {
-    if (this.waiter) this.rl.prompt();
-  }
-
-  stop(): void {
-    this.queue.length = 0;
-    this.rl.close();
-  }
-
-  private settle(line: string | undefined): void {
-    const { waiter } = this;
-    this.waiter = undefined;
-    waiter?.resolve(line);
+    return renderTree(shown, { caps: this.screen.caps });
   }
 }
 
 export interface ReplStreams {
   input: NodeJS.ReadableStream;
-  output: NodeJS.WritableStream;
+  output: NodeJS.WritableStream & TermStream;
+}
+
+export type RunReplOptions = Omit<ReplSessionOptions, "io" | "instructions"> & {
+  theme?: Theme;
+  plain?: boolean;
+  noColor?: boolean;
+};
+
+export function applyConfig(options: RunReplOptions): RunReplOptions {
+  const { projectRoot, homeDir, notices = [] } = options;
+  const { config, warnings } = loadConfig({ workspace: projectRoot, homeDir });
+  const defaults = loadPricingTable();
+  return {
+    ...options,
+    baseDir: options.baseDir ?? (homeDir && path.join(homeDir, ".memoryharness")),
+    permissionMode: options.permissionMode ?? config.permission,
+    effort: options.effort ?? config.effort,
+    contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
+    theme: options.theme ?? config.theme,
+    pricingTable:
+      options.pricingTable ??
+      (config.pricing && { ...defaults, models: { ...defaults.models, ...config.pricing } }),
+    notices: [...notices, ...warnings.map((warning) => `Config: ${warning}`)],
+  };
 }
 
 export async function runRepl(
-  options: Omit<ReplSessionOptions, "io">,
-  { input, output }: ReplStreams = { input: process.stdin, output: process.stdout },
-): Promise<void> {
+  options: RunReplOptions,
+  { input: source, output }: ReplStreams = { input: process.stdin, output: process.stdout },
+): Promise<number> {
+  const configured = applyConfig(options);
+  const { projectRoot, homeDir, baseDir } = configured;
+  const { theme, plain, noColor } = configured;
+  const caps = detectTermCaps({ stream: output, theme, plain, noColor });
   let session: ReplSession | undefined;
   let interruptedOnce = false;
+  let exitCode = 0;
   const write = (text: string): void => void output.write(text);
+  const quitNow = (): void => {
+    killAllChildProcesses("SIGKILL");
+    input.close();
+    process.exit(exitCode);
+  };
   const onInterrupt = (): void => {
     const outcome = session?.interrupt() ?? "idle";
-    if (outcome === "aborted") return;
+    if (outcome === "aborted") {
+      interruptedOnce = true;
+      return;
+    }
     if (!interruptedOnce) {
       interruptedOnce = true;
       write("\nPress Ctrl-C again to quit.\n");
-      reader.redraw();
+      input.redraw();
       return;
     }
-    if (outcome === "idle") return reader.stop();
-    void session?.close().finally(() => process.exit(130));
+    exitCode = 130;
+    if (outcome === "idle") return input.close();
+    void terminateAllChildProcesses()
+      .then(() => session?.close())
+      .finally(quitNow);
   };
-  const onTerminate = (): void => {
+  let forcedQuit: NodeJS.Timeout | undefined;
+  const onTerminate = (signal: NodeJS.Signals): void => {
+    exitCode = signal === "SIGHUP" ? 129 : 143;
     session?.interrupt();
-    reader.stop();
+    input.close();
+    forcedQuit ??= setTimeout(quitNow, SHUTDOWN_GRACE_MS);
   };
-  const reader = new LineReader(input, output, onInterrupt);
+  const isInteractive =
+    (source as { isTTY?: boolean }).isTTY === true && caps.isTTY && process.env["TERM"] !== "dumb";
+  const input = createInputController({
+    input: source,
+    output,
+    onInterrupt,
+    history: isInteractive ? openHistory({ filePath: defaultHistoryPath(homeDir) }) : undefined,
+    completer: createCompleter({
+      get commands() {
+        return session?.commandNames ?? [];
+      },
+      lanes: LANE_KINDS,
+      models: [...new Set([...Object.values(DEFAULT_MODELS), ...Object.keys(loadPricingTable().models)])],
+      artifactRefs: () => session?.artifactRefs ?? [],
+      sessionIds: () => listSessions({ projectRoot, baseDir }).map(({ sessionId }) => sessionId),
+    }),
+  });
+  const io: ReplIo = { write, ask: (question, signal) => input.ask(question, signal), input, caps };
+  const open = (change: SessionChange = {}): Promise<ReplSession> =>
+    ReplSession.open({
+      ...configured,
+      ...change,
+      instructions: loadInstructions({ workspace: projectRoot, homeDir }),
+      io,
+    });
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
+  process.on("SIGHUP", onTerminate);
   try {
-    session = await ReplSession.open({
-      ...options,
-      io: { write, ask: (question, signal) => reader.ask(question, signal) },
-    });
+    session = await open();
     write(session.banner);
     for (;;) {
-      const line = await reader.next(session.prompt);
+      const line = await input.read(session.prompt);
       if (line === undefined) break;
       interruptedOnce = false;
-      if ((await session.handleLine(line)) === "exit") break;
+      const outcome = await session.handleLine(line);
       interruptedOnce = false;
+      if (outcome === "exit") break;
+      if (outcome === "continue") continue;
+      try {
+        const next = await open(outcome);
+        await session.close();
+        session = next;
+        write(session.banner);
+      } catch (error) {
+        write(`error: ${describeError(error)}\n`);
+      }
     }
     write(`\nSession saved. Resume it with --session ${session.store.sessionId}\n`);
+    return exitCode;
   } finally {
     process.off("SIGINT", onInterrupt);
     process.off("SIGTERM", onTerminate);
-    reader.stop();
+    process.off("SIGHUP", onTerminate);
+    input.close();
+    await terminateAllChildProcesses();
     await session?.close();
+    clearTimeout(forcedQuit);
   }
 }
