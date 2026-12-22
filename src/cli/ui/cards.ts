@@ -52,7 +52,14 @@ export function formatDuration(durationMs: number): string {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
+function firstQuestion({ questions }: ToolCall["args"]): string | undefined {
+  const first = Array.isArray(questions) ? (questions[0] as { question?: unknown }) : undefined;
+  return typeof first?.question === "string" ? sanitizeLine(first.question) : undefined;
+}
+
 export function describeToolCall({ args }: ToolCall): string {
+  const question = firstQuestion(args);
+  if (question) return question;
   const primary = PRIMARY_ARGUMENTS.map((name) => args[name]).find(
     (value) => typeof value === "string" && value.trim() !== "",
   );
