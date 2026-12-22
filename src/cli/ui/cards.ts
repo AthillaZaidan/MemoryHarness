@@ -18,7 +18,16 @@ export interface ToolResultCard {
 
 export type BranchEvent = Extract<LaneEvent, { type: "branch_event" }>;
 
-const PRIMARY_ARGUMENTS = ["command", "path", "pattern", "ref", "goal", "reason"] as const;
+const PRIMARY_ARGUMENTS = [
+  "command",
+  "path",
+  "pattern",
+  "ref",
+  "goal",
+  "reason",
+  "url",
+  "query",
+] as const;
 
 const EXIT_WORDS: Readonly<Record<BranchExit, string>> = {
   fold: "folded",
