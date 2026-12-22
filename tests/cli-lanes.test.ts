@@ -1,0 +1,594 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { AgyCliLane } from "../src/cli-lane/agy-cli-lane.js";
+import { ClaudeCliLane } from "../src/cli-lane/claude-cli-lane.js";
+import {
+  resolveBinaryOnPath,
+  streamCliProcess,
+  verifyArtifactIntegrity,
+  type CliChildProcess,
+  type CliLane,
+  type CliSpawnOptions,
+  type JsonObject,
+  type SpawnImpl,
+} from "../src/cli-lane/cli-runner.js";
+import { FileArtifactStore } from "../src/core/artifact-store.js";
+import { FileSessionStore } from "../src/core/session-store.js";
+import type { LaneEvent, LaneTurnInput, SessionRecord } from "../src/core/types.js";
+
+interface Script {
+  messages?: (JsonObject | string)[];
+  chunks?: Buffer[];
+  exitCode?: number;
+  stderr?: string;
+  spawnError?: Error;
+  hang?: boolean;
+  beforeExit?: () => void;
+}
+
+interface SpawnCall {
+  command: string;
+  args: string[];
+  options: CliSpawnOptions;
+  stdin: string;
+  killed: string[];
+}
+
+class FakeChild extends EventEmitter implements CliChildProcess {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  private readonly record: SpawnCall;
+
+  constructor(record: SpawnCall) {
+    super();
+    this.record = record;
+    this.stdin.on("data", (chunk) => (record.stdin += String(chunk)));
+  }
+
+  kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
+    this.record.killed.push(signal);
+    this.exit(null, signal);
+    return true;
+  }
+
+  exit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.stdout.end();
+    this.stderr.end();
+    setTimeout(() => this.emit("close", code, signal), 0);
+  }
+}
+
+function scriptSpawn(scripts: Script[]): { spawnImpl: SpawnImpl; calls: SpawnCall[] } {
+  const calls: SpawnCall[] = [];
+  const spawnImpl: SpawnImpl = (command, args, options) => {
+    const script = scripts.shift();
+    if (!script) throw new Error("Unexpected spawn");
+    const record: SpawnCall = { command, args, options, stdin: "", killed: [] };
+    calls.push(record);
+    const child = new FakeChild(record);
+    setTimeout(() => {
+      if (script.spawnError) return child.emit("error", script.spawnError);
+      for (const message of script.messages ?? []) {
+        child.stdout.write(
+          `${typeof message === "string" ? message : JSON.stringify(message)}\n`,
+        );
+      }
+      for (const chunk of script.chunks ?? []) child.stdout.write(chunk);
+      if (script.stderr) child.stderr.write(script.stderr);
+      if (script.hang) return;
+      script.beforeExit?.();
+      child.exit(script.exitCode ?? 0, null);
+    }, 0);
+    return child;
+  };
+  return { spawnImpl, calls };
+}
+
+const claudeTurn = (sessionId = "sess-claude"): JsonObject[] => [
+  { type: "system", subtype: "init", session_id: sessionId },
+  {
+    type: "assistant",
+    session_id: sessionId,
+    message: {
+      id: "msg_1",
+      content: [
+        { type: "thinking", thinking: "hidden" },
+        { type: "text", text: "reading" },
+      ],
+      usage: { input_tokens: 5, cache_read_input_tokens: 100, output_tokens: 10 },
+    },
+  },
+  {
+    type: "assistant",
+    session_id: sessionId,
+    message: {
+      id: "msg_1",
+      content: [{ type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "a.ts" } }],
+      usage: { input_tokens: 5, cache_read_input_tokens: 100, output_tokens: 10 },
+    },
+  },
+  {
+    type: "user",
+    session_id: sessionId,
+    message: {
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_1",
+          content: [{ type: "text", text: "file body" }],
+        },
+      ],
+    },
+  },
+  {
+    type: "assistant",
+    session_id: sessionId,
+    message: {
+      id: "msg_2",
+      content: [{ type: "text", text: "done" }],
+      usage: {
+        input_tokens: 7,
+        cache_read_input_tokens: 110,
+        cache_creation_input_tokens: 20,
+        output_tokens: 3,
+      },
+    },
+  },
+  {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: "done",
+    session_id: sessionId,
+    total_cost_usd: 0.25,
+    usage: {
+      input_tokens: 12,
+      cache_read_input_tokens: 210,
+      cache_creation_input_tokens: 20,
+      output_tokens: 13,
+    },
+  },
+];
+
+const agyStep = (step: JsonObject): JsonObject => ({
+  event: "step_update",
+  step_update: { conversation_id: "conv-1", ...step },
+});
+
+const agyTurn = (): JsonObject[] => [
+  { event: "init", conversation_id: "conv-1", init: { cwd: "/w" } },
+  agyStep({ step_index: 0, state: "DONE", step_type: "user_input" }),
+  agyStep({ step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "read" }),
+  agyStep({
+    step_index: 1,
+    state: "DONE",
+    step_type: "agent_response",
+    text_delta: "ing",
+    usage: { input_tokens: 500, output_tokens: 20, cache_read_tokens: 400 },
+  }),
+  agyStep({ step_index: 2, state: "ACTIVE", step_type: "tool", tool_name: "run_command" }),
+  agyStep({
+    step_index: 2,
+    state: "DONE",
+    step_type: "tool",
+    tool_info: {
+      name: "run_command",
+      parameters: { CommandLine: "false" },
+      output: "partial",
+      error: { type: "exit", message: "exit 1" },
+    },
+  }),
+  agyStep({
+    step_index: 3,
+    state: "DONE",
+    step_type: "agent_response",
+    text_delta: "done",
+    usage: { input_tokens: 600, output_tokens: 5, cache_read_tokens: 500 },
+  }),
+  {
+    event: "result",
+    result: {
+      conversation_id: "conv-1",
+      status: "SUCCESS",
+      response: "done",
+      usage: { input_tokens: 99_999, output_tokens: 99, cache_read_tokens: 0 },
+    },
+  },
+];
+
+const VENDORS = {
+  claude: { create: ClaudeCliLane, turn: claudeTurn, sessionId: "sess-claude" },
+  agy: { create: AgyCliLane, turn: agyTurn, sessionId: "conv-1" },
+} as const;
+
+let baseDir: string;
+let root: string;
+let store: FileSessionStore;
+let artifacts: FileArtifactStore;
+let binaryPath: string;
+let now: number;
+
+const openStore = () =>
+  FileSessionStore.open({ projectRoot: root, sessionId: "s", baseDir, isGitRepo: false });
+
+function makeLane(vendor: keyof typeof VENDORS, scripts: Script[], extra: object = {}) {
+  const { spawnImpl, calls } = scriptSpawn(scripts);
+  const lane = new VENDORS[vendor].create({
+    id: `lane_${vendor}`,
+    modelId: vendor === "claude" ? "claude-sonnet-5-6" : "gemini-4",
+    store,
+    artifacts,
+    binaryPath,
+    clock: { now: () => now },
+    spawnImpl,
+    ...extra,
+  });
+  return { lane, calls };
+}
+
+async function collect(
+  lane: CliLane,
+  input: LaneTurnInput = { text: "go" },
+  signal?: AbortSignal,
+): Promise<LaneEvent[]> {
+  const events: LaneEvent[] = [];
+  for await (const event of lane.runTurn(input, signal)) events.push(event);
+  return events;
+}
+
+const records = <K extends SessionRecord["kind"]>(kind: K) =>
+  store.getRecords().filter((r): r is Extract<SessionRecord, { kind: K }> => r.kind === kind);
+const errorCodes = (events: LaneEvent[]) =>
+  events.flatMap((event) => (event.type === "error" ? [event.code] : []));
+
+beforeEach(() => {
+  baseDir = mkdtempSync(path.join(tmpdir(), "mh-cli-"));
+  root = path.join(baseDir, "work");
+  mkdirSync(root);
+  binaryPath = path.join(baseDir, "fake-cli");
+  writeFileSync(binaryPath, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+  store = openStore();
+  artifacts = new FileArtifactStore(store);
+  now = 1_000_000;
+});
+
+afterEach(async () => {
+  await store.close();
+  rmSync(baseDir, { recursive: true, force: true });
+});
+
+describe("arguments", () => {
+  test("claude gets the documented flags and reads its prompt from stdin", async () => {
+    const { lane, calls } = makeLane("claude", [{ messages: claudeTurn() }], {
+      settings: { hooks: {} },
+    });
+    await collect(lane, { text: "fix it" });
+    expect(calls[0]!.args).toEqual([
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--model",
+      "claude-sonnet-5-6",
+      "--permission-mode",
+      "acceptEdits",
+      "--add-dir",
+      path.join(store.sessionDir, "outputs"),
+      "--add-dir",
+      path.join(store.sessionDir, "branches"),
+      "--settings",
+      '{"hooks":{}}',
+    ]);
+    expect(calls[0]!.stdin).toBe("fix it");
+    expect(calls[0]!.command).toBe(binaryPath);
+    expect(calls[0]!.options.cwd).toBe(root);
+  });
+
+  test("agy attaches the prompt to -p because the flag consumes the next argument", async () => {
+    const { lane, calls } = makeLane("agy", [{ messages: agyTurn() }], { settings: "s.json" });
+    await collect(lane, { text: "fix it" });
+    expect(calls[0]!.args).toEqual([
+      "-p=fix it",
+      "--output-format",
+      "stream-json",
+      "--model",
+      "gemini-4",
+      "--mode",
+      "accept-edits",
+      "--add-dir",
+      path.join(store.sessionDir, "outputs"),
+      "--add-dir",
+      path.join(store.sessionDir, "branches"),
+      "--settings",
+      "s.json",
+    ]);
+  });
+
+  test.each(["claude", "agy"] as const)(
+    "%s only shares artifact folders and never skips permissions",
+    async (vendor) => {
+      const { lane, calls } = makeLane(vendor, [{ messages: VENDORS[vendor].turn() }]);
+      await collect(lane);
+      const { args } = calls[0]!;
+      const shared = args.filter((_, index) => args[index - 1] === "--add-dir");
+      expect(shared.map((dir) => path.relative(store.sessionDir, dir))).toEqual([
+        "outputs",
+        "branches",
+      ]);
+      const joined = args.join(" ");
+      expect(joined).not.toContain("dangerously");
+      expect(joined).not.toContain("session.jsonl");
+      expect(joined).not.toContain("git-objects");
+    },
+  );
+
+  test("handoff context points at files the CLI can open", async () => {
+    await artifacts.writeArtifact({ kind: "capsule", view: "text", content: "CAPSULE BODY" });
+    const { lane, calls } = makeLane("claude", [{ messages: claudeTurn() }]);
+    await collect(lane, { text: "go", capsuleRef: "cap_1", changedFiles: ["x.ts"] });
+    for (const part of ["CAPSULE BODY", "x.ts", path.join(store.sessionDir, "outputs")]) {
+      expect(calls[0]!.stdin).toContain(part);
+    }
+    expect(calls[0]!.stdin.endsWith("go")).toBe(true);
+    expect(records("turn_event")[0]!.text).toBe("go");
+  });
+});
+
+describe("turn records", () => {
+  test("claude turns are logged, priced, and accepted after turn_end", async () => {
+    const { lane } = makeLane("claude", [{ messages: claudeTurn() }]);
+    const events = await collect(lane);
+    expect(events.map((event) => event.type)).toEqual([
+      "text",
+      "tool_call",
+      "tool_result",
+      "text",
+      "usage",
+      "turn_end",
+    ]);
+    expect(records("turn_event").map((r) => r.type)).toEqual([
+      "user",
+      "assistant_text",
+      "tool_call",
+      "tool_result",
+      "assistant_text",
+      "turn_end",
+    ]);
+    expect(records("turn_event")[2]).toMatchObject({
+      toolName: "Read",
+      toolCallId: "toolu_1",
+      toolArgs: { file_path: "a.ts" },
+    });
+    expect(records("turn_event")[3]).toMatchObject({ toolResult: "file body", isError: false });
+    expect(records("usage_record")).toHaveLength(1);
+    expect(records("usage_record")[0]).toMatchObject({
+      inputUncached: 12,
+      cacheRead: 210,
+      cacheWrite: 20,
+      outputTokens: 13,
+      costUsd: 0.25,
+    });
+    const turnEnd = records("turn_event").at(-1)!;
+    const [update] = records("lane_update");
+    expect(update).toMatchObject({
+      vendorSessionId: "sess-claude",
+      lastSeenSeq: turnEnd.seq,
+      estimatedTokens: 140,
+    });
+    expect(update!.seq).toBeGreaterThan(turnEnd.seq);
+  });
+
+  test("agy streams are joined per step and usage is summed from steps", async () => {
+    const { lane } = makeLane("agy", [{ messages: agyTurn() }]);
+    await collect(lane);
+    const log = records("turn_event");
+    expect(log.map((r) => r.text ?? r.toolName ?? r.toolResult)).toEqual([
+      "go",
+      "reading",
+      "run_command",
+      "partial\nexit 1",
+      "done",
+      "end_turn",
+    ]);
+    expect(log[2]!.toolArgs).toEqual({ CommandLine: "false" });
+    expect(log[3]).toMatchObject({ isError: true, toolCallId: log[2]!.toolCallId });
+    expect(records("usage_record")[0]).toMatchObject({
+      inputUncached: 200,
+      cacheRead: 900,
+      outputTokens: 25,
+    });
+    expect(records("usage_record")[0]!.costUsd).toBeGreaterThan(0);
+    expect(lane.estimatedTokens).toBe(605);
+  });
+
+  test("agy falls back to the terminal response and usage when no steps are reported", async () => {
+    const { lane } = makeLane("agy", [{ messages: agyTurn().slice(-1) }]);
+    const events = await collect(lane);
+    expect(events[0]).toEqual({ type: "text", text: "done" });
+    expect(records("usage_record")[0]!.inputUncached).toBe(99_999);
+  });
+});
+
+describe.each(["claude", "agy"] as const)("%s lifecycle", (vendor) => {
+  const { turn, sessionId } = VENDORS[vendor];
+
+  test("resumes the vendor session on the second turn and after a restart", async () => {
+    const { lane, calls } = makeLane(vendor, [{ messages: turn() }, { messages: turn() }]);
+    await collect(lane);
+    await collect(lane);
+    expect(calls[0]!.args).not.toContain("--resume");
+    expect(calls[1]!.args[calls[1]!.args.indexOf("--resume") + 1]).toBe(sessionId);
+
+    await store.close();
+    store = openStore();
+    artifacts = new FileArtifactStore(store);
+    const reopened = makeLane(vendor, [{ messages: turn() }]);
+    await collect(reopened.lane);
+    expect(reopened.calls[0]!.args).toContain(sessionId);
+    expect(records("lane_create")).toHaveLength(1);
+  });
+
+  test("a crash records the turn but never advances the lane", async () => {
+    const { lane } = makeLane(vendor, [
+      { messages: turn().slice(0, -1), exitCode: 3, stderr: "boom" },
+    ]);
+    const events = await collect(lane);
+    const error = events.find((event) => event.type === "error");
+    expect(error).toMatchObject({ code: "cli_exit", retryable: false });
+    expect(error?.type === "error" && error.message).toContain("boom");
+    expect(events.at(-1)).toMatchObject({ type: "turn_end", stopReason: "error" });
+    expect(records("turn_event").at(-1)).toMatchObject({ type: "turn_end", text: "error" });
+    expect(records("usage_record")).toHaveLength(1);
+    expect(records("lane_update")).toHaveLength(0);
+    expect(lane.vendorSessionId).toBeUndefined();
+    expect(lane.lastSeenSeq).toBe(0);
+    expect(lane.warmth()).toBe("unknown");
+  });
+
+  test("a clean exit without a result message is not accepted", async () => {
+    const { lane } = makeLane(vendor, [{ messages: ["not json", ...turn().slice(0, 2)] }]);
+    expect(errorCodes(await collect(lane))).toEqual(["cli_incomplete"]);
+    expect(records("lane_update")).toHaveLength(0);
+  });
+
+  test("warmth is recomputed against the ttl", async () => {
+    const { lane } = makeLane(vendor, [{ messages: turn() }], { ttlMs: 5_000 });
+    expect(lane.warmth()).toBe("unknown");
+    await collect(lane);
+    expect(lane.warmth()).toBe("likely_warm");
+    now += 4_999;
+    expect(lane.warmth()).toBe("likely_warm");
+    now += 1;
+    expect(lane.warmth()).toBe("likely_cold");
+    expect(lane.warmth(now - 1)).toBe("likely_warm");
+    expect(makeLane(vendor, [], { id: "other" }).lane.ttlMs).toBe(3_600_000);
+  });
+
+  test("a missing binary is a structured error", async () => {
+    const { lane, calls } = makeLane(vendor, [], { binaryPath: path.join(baseDir, "absent") });
+    expect(errorCodes(await collect(lane))).toEqual(["cli_not_found"]);
+    expect(calls).toHaveLength(0);
+    expect(records("lane_update")).toHaveLength(0);
+  });
+
+  test("abort and early exit both stop the subprocess", async () => {
+    const abort = new AbortController();
+    const { lane, calls } = makeLane(vendor, [
+      { messages: turn().slice(0, 4), hang: true },
+      { messages: turn().slice(0, 4), hang: true },
+    ]);
+    setTimeout(() => abort.abort(), 20);
+    const events = await collect(lane, { text: "go" }, abort.signal);
+    expect(events.at(-1)).toMatchObject({ type: "turn_end", stopReason: "aborted" });
+    for await (const _ of lane.runTurn({ text: "again" })) break;
+    expect(calls.map((call) => call.killed[0])).toEqual(["SIGTERM", "SIGTERM"]);
+    expect(records("turn_event").at(-1)).toMatchObject({ type: "turn_end", text: "aborted" });
+    expect(records("lane_update")).toHaveLength(0);
+  });
+
+  test("reports artifacts the CLI changed", async () => {
+    const entry = await artifacts.writeArtifact({ kind: "output", view: "text", content: "raw" });
+    const { lane } = makeLane(vendor, [
+      {
+        messages: turn(),
+        beforeExit: () => writeFileSync(artifacts.resolveSafePath(entry.ref), "edited"),
+      },
+    ]);
+    const events = await collect(lane);
+    expect(errorCodes(events)).toEqual(["artifact_integrity"]);
+    expect(events.at(-1)).toMatchObject({ stopReason: "end_turn" });
+  });
+});
+
+test("vendor-reported failures stay failures even with exit code 0", async () => {
+  const claude = makeLane("claude", [
+    { messages: [{ type: "result", subtype: "error_max_turns", is_error: true }] },
+  ]);
+  const agy = makeLane("agy", [
+    { messages: [{ event: "result", result: { status: "ERROR", error: "quota exhausted" } }] },
+  ]);
+  for (const { lane } of [claude, agy]) {
+    expect(errorCodes(await collect(lane))).toEqual(["cli_error"]);
+  }
+  expect(records("lane_update")).toHaveLength(0);
+});
+
+test("resolveBinaryOnPath searches PATH in order and honours overrides", () => {
+  const original = process.env["PATH"];
+  const first = path.join(baseDir, "first");
+  const second = path.join(baseDir, "second");
+  mkdirSync(first);
+  mkdirSync(second);
+  writeFileSync(path.join(first, "tool"), "not executable", { mode: 0o644 });
+  writeFileSync(path.join(second, "tool"), "", { mode: 0o755 });
+  chmodSync(path.join(second, "tool"), 0o755);
+  try {
+    process.env["PATH"] = ["", ".", first, second].join(path.delimiter);
+    expect(resolveBinaryOnPath("tool")).toBe(path.join(second, "tool"));
+    expect(resolveBinaryOnPath("tool", binaryPath)).toBe(binaryPath);
+    expect(() => resolveBinaryOnPath("claude")).toThrow('"claude" on PATH');
+    expect(() => resolveBinaryOnPath("tool", first)).toThrow("not an executable file");
+  } finally {
+    process.env["PATH"] = original;
+  }
+});
+
+test("the stream parser survives split characters, separators, and a missing final newline", async () => {
+  const text = "héllo\u2028😀";
+  const bytes = Buffer.from(`{"n":1}\r\n\n[1]\n${JSON.stringify({ text })}`);
+  const { spawnImpl } = scriptSpawn([{ chunks: [...bytes].map((byte) => Buffer.from([byte])) }]);
+  const stream = streamCliProcess({
+    binary: "x",
+    args: [],
+    cwd: root,
+    env: {},
+    stdinText: "",
+    spawnImpl,
+  });
+  expect((await stream.next()).value).toEqual({ n: 1 });
+  expect((await stream.next()).value).toEqual({ text });
+  expect(await stream.next()).toEqual({
+    done: true,
+    value: { exitCode: 0, signal: null, stderrTail: "", ignoredLines: 1 },
+  });
+});
+
+test("the default runner drives a real local subprocess", async () => {
+  const stream = streamCliProcess({
+    binary: "/bin/sh",
+    args: ["-c", 'read line; printf \'{"echo":"%s"}\\n\' "$line"; exit 4'],
+    cwd: root,
+    env: { PATH: "/usr/bin:/bin" },
+    stdinText: "hi\n",
+  });
+  expect((await stream.next()).value).toEqual({ echo: "hi" });
+  expect((await stream.next()).value).toMatchObject({ exitCode: 4 });
+
+  const missing = streamCliProcess({
+    binary: path.join(baseDir, "absent"),
+    args: [],
+    cwd: root,
+    env: {},
+    stdinText: "",
+  });
+  expect((await missing.next()).value).toMatchObject({ exitCode: null });
+});
+
+test("verifyArtifactIntegrity names each kind of damage", async () => {
+  const good = await artifacts.writeArtifact({ kind: "output", view: "text", content: "a" });
+  const edited = await artifacts.writeArtifact({ kind: "branch", view: "text", content: "b" });
+  const gone = await artifacts.writeArtifact({ kind: "output", view: "text", content: "c" });
+  writeFileSync(artifacts.resolveSafePath(edited.ref), "B");
+  rmSync(artifacts.resolveSafePath(gone.ref));
+  expect(verifyArtifactIntegrity(artifacts)).toEqual([
+    { ref: edited.ref, reason: "sha256_mismatch" },
+    { ref: gone.ref, reason: "unreadable" },
+  ]);
+  expect(verifyArtifactIntegrity(artifacts, [good.ref, "out_99"])).toEqual([
+    { ref: "out_99", reason: "unknown_ref" },
+  ]);
+});

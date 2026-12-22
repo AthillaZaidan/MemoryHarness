@@ -1,0 +1,580 @@
+import { spawn } from "node:child_process";
+import { accessSync, constants, mkdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { sha256Hex } from "../core/artifact-store.js";
+import { TelemetryTracker } from "../core/telemetry.js";
+import {
+  systemClock,
+  type ArtifactStore,
+  type Clock,
+  type Lane,
+  type LaneCreateRecord,
+  type LaneEvent,
+  type LaneTurnInput,
+  type NormalizedUsage,
+  type SessionStore,
+  type ToolCall,
+  type ToolResult,
+  type TurnEventRecord,
+  type Warmth,
+} from "../core/types.js";
+
+export const DEFAULT_CLI_TTL_MS = 3_600_000;
+const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
+const STDERR_TAIL_CHARS = 2_000;
+const EXIT_DRAIN_MS = 1_000;
+const KILL_GRACE_MS = 2_000;
+
+export type JsonObject = Record<string, unknown>;
+
+export interface CliSpawnOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdio: ["pipe", "pipe", "pipe"];
+  detached: boolean;
+}
+
+export interface CliChildProcess {
+  readonly pid?: number;
+  readonly stdin: Writable;
+  readonly stdout: Readable;
+  readonly stderr: Readable;
+  kill(signal?: NodeJS.Signals): boolean;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  on(
+    event: "exit" | "close",
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): unknown;
+}
+
+export type SpawnImpl = (
+  command: string,
+  args: string[],
+  options: CliSpawnOptions,
+) => CliChildProcess;
+
+const nodeSpawn: SpawnImpl = (command, args, options) => spawn(command, args, options);
+
+export class CliBinaryNotFoundError extends Error {
+  readonly code = "cli_not_found";
+
+  constructor(name: string, overridePath?: string) {
+    super(
+      overridePath === undefined
+        ? `Could not find an executable "${name}" on PATH. Install it or configure its binary path.`
+        : `Configured ${name} binary is not an executable file: ${overridePath}`,
+    );
+    this.name = "CliBinaryNotFoundError";
+  }
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    accessSync(candidate, constants.X_OK);
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveBinaryOnPath(name: string, overridePath?: string): string {
+  if (overridePath !== undefined) {
+    const resolved = path.resolve(overridePath);
+    if (!isExecutableFile(resolved)) throw new CliBinaryNotFoundError(name, overridePath);
+    return resolved;
+  }
+  for (const directory of (process.env["PATH"] ?? "").split(path.delimiter)) {
+    if (!path.isAbsolute(directory)) continue;
+    const candidate = path.join(directory, name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  throw new CliBinaryNotFoundError(name);
+}
+
+export function isJsonObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function parseNdjsonLine(line: string): JsonObject | undefined {
+  try {
+    const value: unknown = JSON.parse(line);
+    return isJsonObject(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readText(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+export function readCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export interface ArtifactIntegrityIssue {
+  ref: string;
+  reason: "unknown_ref" | "unreadable" | "sha256_mismatch";
+}
+
+export function verifyArtifactIntegrity(
+  artifacts: ArtifactStore,
+  refs: readonly string[] = artifacts.list().map((entry) => entry.ref),
+): ArtifactIntegrityIssue[] {
+  const issues: ArtifactIntegrityIssue[] = [];
+  for (const ref of new Set(refs)) {
+    const entry = artifacts.get(ref);
+    if (!entry) {
+      issues.push({ ref, reason: "unknown_ref" });
+      continue;
+    }
+    try {
+      const actual = sha256Hex(readFileSync(artifacts.resolveSafePath(ref)));
+      if (actual !== entry.sha256) issues.push({ ref, reason: "sha256_mismatch" });
+    } catch {
+      issues.push({ ref, reason: "unreadable" });
+    }
+  }
+  return issues;
+}
+
+export interface CliProcessOptions {
+  binary: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdinText: string;
+  signal?: AbortSignal;
+  spawnImpl?: SpawnImpl;
+}
+
+export interface CliProcessOutcome {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  stderrTail: string;
+  ignoredLines: number;
+  spawnError?: Error;
+}
+
+export async function* streamCliProcess(
+  options: CliProcessOptions,
+): AsyncGenerator<JsonObject, CliProcessOutcome, undefined> {
+  const child = (options.spawnImpl ?? nodeSpawn)(options.binary, options.args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: true,
+  });
+  const lines: string[] = [];
+  let pending = "";
+  let stderrTail = "";
+  let ignoredLines = 0;
+  let ended: Pick<CliProcessOutcome, "exitCode" | "signal" | "spawnError"> | undefined;
+  let wake = (): void => {};
+  let drainTimer: NodeJS.Timeout | undefined;
+
+  const end = (outcome: NonNullable<typeof ended>): void => {
+    clearTimeout(drainTimer);
+    if (ended) return;
+    ended = outcome;
+    if (pending) lines.push(pending);
+    wake();
+  };
+  const signalGroup = (signal: NodeJS.Signals): void => {
+    try {
+      if (child.pid === undefined) child.kill(signal);
+      else process.kill(-child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  };
+  const terminate = (): void => {
+    if (ended) return;
+    signalGroup("SIGTERM");
+    setTimeout(() => {
+      if (!ended) signalGroup("SIGKILL");
+    }, KILL_GRACE_MS).unref();
+  };
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    if (ended) return;
+    const parts = (pending + chunk).split("\n");
+    pending = parts.pop()!;
+    lines.push(...parts);
+    wake();
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+  });
+  child.on("error", (spawnError) => end({ exitCode: null, signal: null, spawnError }));
+  child.on("exit", (exitCode, signal) => {
+    drainTimer = setTimeout(() => end({ exitCode, signal }), EXIT_DRAIN_MS);
+  });
+  child.on("close", (exitCode, signal) => end({ exitCode, signal }));
+  child.stdin.on("error", () => {});
+  child.stdin.end(options.stdinText);
+  options.signal?.addEventListener("abort", terminate, { once: true });
+  if (options.signal?.aborted) terminate();
+
+  try {
+    for (;;) {
+      for (let line = lines.shift(); line !== undefined; line = lines.shift()) {
+        if (!line.trim()) continue;
+        const message = parseNdjsonLine(line);
+        if (message) yield message;
+        else ignoredLines += 1;
+      }
+      if (ended) return { ...ended, stderrTail: stderrTail.trim(), ignoredLines };
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+    }
+  } finally {
+    options.signal?.removeEventListener("abort", terminate);
+    terminate();
+  }
+}
+
+export type CliStreamItem =
+  | { type: "text"; text: string }
+  | { type: "tool_call"; toolCall: ToolCall }
+  | { type: "tool_result"; toolResult: ToolResult };
+
+export interface CliTurnSummary {
+  sessionId?: string;
+  usage?: NormalizedUsage;
+  contextTokens?: number;
+  costUsd?: number;
+  result?: { ok: true } | { ok: false; message: string };
+}
+
+export interface CliStreamParser {
+  accept(message: JsonObject): CliStreamItem[];
+  finish(): CliTurnSummary;
+}
+
+export interface CliInvocation {
+  args: string[];
+  stdinText: string;
+}
+
+export interface CliLaneOptions {
+  id: string;
+  modelId: string;
+  store: SessionStore;
+  artifacts: ArtifactStore;
+  binaryPath?: string;
+  settings?: string | JsonObject;
+  ttlMs?: number;
+  contextBudgetTokens?: number;
+  env?: NodeJS.ProcessEnv;
+  clock?: Clock;
+  spawnImpl?: SpawnImpl;
+}
+
+interface TurnFailure {
+  message: string;
+  code: string;
+}
+
+export abstract class CliLane implements Lane {
+  readonly id: string;
+  readonly kind = "cli" as const;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly ttlMs: number;
+  readonly contextBudgetTokens: number;
+  vendorSessionId?: string;
+  lastSeenSeq = 0;
+  lastActiveAt = 0;
+  estimatedTokens = 0;
+
+  protected readonly options: CliLaneOptions;
+  private readonly binaryName: string;
+  private readonly store: SessionStore;
+  private readonly clock: Clock;
+  private readonly telemetry: TelemetryTracker;
+  private running = false;
+
+  protected constructor(options: CliLaneOptions, binaryName: string, provider: string) {
+    this.options = options;
+    this.binaryName = binaryName;
+    this.id = options.id;
+    this.store = options.store;
+    this.clock = options.clock ?? systemClock;
+    this.telemetry = new TelemetryTracker({ store: this.store, clock: this.clock });
+    const config = this.loadOrCreateConfig(provider);
+    this.provider = config.provider;
+    this.modelId = config.modelId;
+    this.ttlMs = config.ttlMs;
+    this.contextBudgetTokens = config.contextBudgetTokens;
+    for (const record of this.store.getRecords()) {
+      if (record.kind !== "lane_update" || record.laneId !== this.id) continue;
+      this.vendorSessionId = record.vendorSessionId;
+      this.lastSeenSeq = record.lastSeenSeq;
+      this.lastActiveAt = record.lastActiveAt;
+      this.estimatedTokens = record.estimatedTokens;
+    }
+  }
+
+  protected abstract buildInvocation(prompt: string): CliInvocation;
+  protected abstract createParser(turnId: string): CliStreamParser;
+
+  warmth(now: number = this.clock.now()): Warmth {
+    if (this.lastActiveAt === 0) return "unknown";
+    return now - this.lastActiveAt < this.ttlMs ? "likely_warm" : "likely_cold";
+  }
+
+  async *runTurn(input: LaneTurnInput, signal?: AbortSignal): AsyncIterable<LaneEvent> {
+    if (this.running) throw new Error(`Lane ${this.id} is already running a turn`);
+    this.running = true;
+    const turnId = `t_${this.store.getLastSeq() + 1}`;
+    let settled = false;
+    try {
+      this.recordEvent(turnId, { type: "user", text: input.text });
+      const parser = this.createParser(turnId);
+      let failure: TurnFailure | undefined;
+      try {
+        const outcome = yield* this.streamTurn(turnId, input, parser, signal);
+        failure = this.findFailure(outcome, parser.finish(), signal);
+      } catch (error) {
+        failure = {
+          message: error instanceof Error ? error.message : String(error),
+          code: error instanceof CliBinaryNotFoundError ? error.code : "cli_failed",
+        };
+      }
+      const summary = parser.finish();
+      if (summary.usage) yield this.recordUsage(summary.usage, summary.costUsd);
+      yield* this.reportTampering();
+      if (failure) yield { type: "error", retryable: false, ...failure };
+
+      const stopReason = failure ? (signal?.aborted ? "aborted" : "error") : "end_turn";
+      const { seq } = this.recordEvent(turnId, { type: "turn_end", text: stopReason });
+      settled = true;
+      if (!failure) this.acceptTurn(seq, summary);
+      yield { type: "turn_end", stopReason, lastSeq: this.store.getLastSeq() };
+    } finally {
+      this.running = false;
+      if (!settled) this.recordEvent(turnId, { type: "turn_end", text: "aborted" });
+    }
+  }
+
+  protected commonArgs(modelId: string, modeArgs: readonly string[]): string[] {
+    const { settings } = this.options;
+    return [
+      "--output-format",
+      "stream-json",
+      "--model",
+      modelId,
+      ...modeArgs,
+      "--add-dir",
+      this.artifactDir("outputs"),
+      "--add-dir",
+      this.artifactDir("branches"),
+      ...(this.vendorSessionId === undefined ? [] : ["--resume", this.vendorSessionId]),
+      ...(settings === undefined
+        ? []
+        : ["--settings", typeof settings === "string" ? settings : JSON.stringify(settings)]),
+    ];
+  }
+
+  private artifactDir(name: "outputs" | "branches"): string {
+    return path.join(this.store.sessionDir, name);
+  }
+
+  private loadOrCreateConfig(provider: string): LaneCreateRecord {
+    const { modelId, ttlMs, contextBudgetTokens } = this.options;
+    const existing = this.store
+      .getRecords()
+      .find(
+        (record): record is LaneCreateRecord =>
+          record.kind === "lane_create" && record.laneId === this.id,
+      );
+    if (!existing) {
+      return this.store.append({
+        kind: "lane_create",
+        laneId: this.id,
+        laneKind: "cli",
+        provider,
+        modelId,
+        effort: "default",
+        systemPrompt: "",
+        toolsJson: "[]",
+        ttlMs: ttlMs ?? DEFAULT_CLI_TTL_MS,
+        contextBudgetTokens: contextBudgetTokens ?? DEFAULT_CLI_CONTEXT_BUDGET_TOKENS,
+      });
+    }
+    if (
+      existing.laneKind !== "cli" ||
+      existing.provider !== provider ||
+      existing.modelId !== modelId
+    ) {
+      throw new Error(`Lane ${this.id} was created with a different provider or model`);
+    }
+    return existing;
+  }
+
+  private async *streamTurn(
+    turnId: string,
+    input: LaneTurnInput,
+    parser: CliStreamParser,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<LaneEvent, CliProcessOutcome, undefined> {
+    const binary = resolveBinaryOnPath(this.binaryName, this.options.binaryPath);
+    for (const name of ["outputs", "branches"] as const) {
+      mkdirSync(this.artifactDir(name), { recursive: true, mode: 0o700 });
+    }
+    const invocation = this.buildInvocation(await this.composePrompt(input));
+    const messages = streamCliProcess({
+      ...invocation,
+      binary,
+      cwd: this.store.projectRoot,
+      env: this.options.env ?? process.env,
+      signal,
+      spawnImpl: this.options.spawnImpl,
+    });
+    try {
+      for (;;) {
+        const next = await messages.next();
+        if (next.done) return next.value;
+        for (const item of parser.accept(next.value)) {
+          this.recordItem(turnId, item);
+          yield item;
+        }
+      }
+    } finally {
+      await messages.return({ exitCode: null, signal: null, stderrTail: "", ignoredLines: 0 });
+    }
+  }
+
+  private async composePrompt(input: LaneTurnInput): Promise<string> {
+    const { capsuleRef, deltaText, changedFiles } = input;
+    const parts: string[] = [];
+    if (capsuleRef) {
+      const capsule = await this.options.artifacts.readViewText(capsuleRef);
+      parts.push(`[Handoff capsule ${capsuleRef}]\n${capsule}`);
+    }
+    if (deltaText) parts.push(`[Changes since this lane was last active]\n${deltaText}`);
+    if (changedFiles?.length) {
+      parts.push(`Files changed since this lane was last active: ${changedFiles.join(", ")}`);
+    }
+    if (capsuleRef || deltaText) {
+      parts.push(
+        `Read-only artifacts: out_N and cap_N are ${this.artifactDir("outputs")}/<ref>.txt; br_N and ep_N are ${this.artifactDir("branches")}/<ref>.txt`,
+      );
+    }
+    return [...parts, input.text].join("\n\n");
+  }
+
+  private findFailure(
+    outcome: CliProcessOutcome,
+    summary: CliTurnSummary,
+    signal: AbortSignal | undefined,
+  ): TurnFailure | undefined {
+    const { binaryName } = this;
+    const detail = outcome.stderrTail ? `: ${outcome.stderrTail}` : "";
+    if (signal?.aborted) return { message: `${binaryName} was interrupted`, code: "aborted" };
+    if (outcome.spawnError) {
+      return {
+        message: `Could not start ${binaryName}: ${outcome.spawnError.message}`,
+        code: "cli_spawn_failed",
+      };
+    }
+    if (summary.result && !summary.result.ok) {
+      return { message: summary.result.message, code: "cli_error" };
+    }
+    if (outcome.exitCode !== 0) {
+      const status = outcome.signal ?? `code ${outcome.exitCode}`;
+      return { message: `${binaryName} exited with ${status}${detail}`, code: "cli_exit" };
+    }
+    if (!summary.result) {
+      const ignored = outcome.ignoredLines > 0 ? ` (${outcome.ignoredLines} unparsed lines)` : "";
+      return {
+        message: `${binaryName} exited without a result message${ignored}${detail}`,
+        code: "cli_incomplete",
+      };
+    }
+    return undefined;
+  }
+
+  private acceptTurn(turnEndSeq: number, summary: CliTurnSummary): void {
+    this.vendorSessionId = summary.sessionId ?? this.vendorSessionId;
+    this.lastSeenSeq = turnEndSeq;
+    this.lastActiveAt = this.clock.now();
+    this.estimatedTokens = summary.contextTokens ?? this.estimatedTokens;
+    this.store.append({
+      kind: "lane_update",
+      laneId: this.id,
+      vendorSessionId: this.vendorSessionId,
+      lastSeenSeq: this.lastSeenSeq,
+      lastActiveAt: this.lastActiveAt,
+      estimatedTokens: this.estimatedTokens,
+    });
+  }
+
+  private *reportTampering(): Generator<LaneEvent> {
+    for (const { ref, reason } of verifyArtifactIntegrity(this.options.artifacts)) {
+      yield {
+        type: "error",
+        message: `Artifact ${ref} failed its integrity check after the ${this.binaryName} turn (${reason})`,
+        retryable: false,
+        code: "artifact_integrity",
+      };
+    }
+  }
+
+  private recordItem(turnId: string, item: CliStreamItem): void {
+    if (item.type === "text") {
+      this.recordEvent(turnId, { type: "assistant_text", text: item.text });
+    } else if (item.type === "tool_call") {
+      const { id, name, args } = item.toolCall;
+      this.recordEvent(turnId, {
+        type: "tool_call",
+        toolName: name,
+        toolCallId: id,
+        toolArgs: args,
+      });
+    } else {
+      const { toolUseId, content, isError } = item.toolResult;
+      this.recordEvent(turnId, {
+        type: "tool_result",
+        toolCallId: toolUseId,
+        toolResult: content,
+        isError,
+      });
+    }
+  }
+
+  private recordEvent(
+    turnId: string,
+    event: Pick<TurnEventRecord, "type"> &
+      Partial<Omit<TurnEventRecord, "kind" | "laneId" | "turnId" | "schemaVersion" | "seq" | "ts">>,
+  ): TurnEventRecord {
+    return this.store.append({ kind: "turn_event", laneId: this.id, turnId, ...event });
+  }
+
+  private recordUsage(usage: NormalizedUsage, reportedCostUsd: number | undefined): LaneEvent {
+    const { provider, modelId } = this;
+    const priced = this.telemetry.getPricingEntry(modelId, provider) !== undefined;
+    const costUsd =
+      reportedCostUsd ?? (priced ? this.telemetry.computeCostUsd(modelId, usage, { provider }) : 0);
+    this.store.append({
+      kind: "usage_record",
+      laneId: this.id,
+      requestId: `req_${this.store.getLastSeq() + 1}`,
+      provider,
+      modelId,
+      inputUncached: usage.inputUncached,
+      cacheWrite: usage.cacheWrite,
+      cacheRead: usage.cacheRead,
+      outputTokens: usage.outputTokens,
+      ttftMs: usage.ttftMs ?? 0,
+      costUsd,
+      avoidableMissTokens: 0,
+    });
+    return { type: "usage", usage, costUsd, avoidableMissTokens: 0 };
+  }
+}
