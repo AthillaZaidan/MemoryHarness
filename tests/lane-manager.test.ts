@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CacheSimAdapter } from "../src/api-lane/adapters/cache-sim.js";
@@ -372,6 +372,26 @@ test("estimateSwitchCost recommends without writing records", async () => {
   const cold = await manager.estimateSwitchCost(params);
   expect(cold).toMatchObject({ warmth: "likely_cold", returnStrategy: "fresh_capsule" });
   expect(store.getLastSeq()).toBe(seq);
+});
+
+test("a guarded switch reuses recorded snapshots and stays within six git calls", async () => {
+  const { manager } = await makeManager();
+  writeFileSync(path.join(root, "a.txt"), "x\n");
+  await send(manager, "edit a.txt");
+  const trace = path.join(baseDir, "git-trace.log");
+  const previous = process.env["GIT_TRACE"];
+  process.env["GIT_TRACE"] = trace;
+  try {
+    await manager.estimateSwitchCost({ fromLaneId: "a", targetLaneId: "b", mode: "switch" });
+    expect((await manager.switchTo("b")).accepted).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env["GIT_TRACE"];
+    else process.env["GIT_TRACE"] = previous;
+  }
+  const calls = readFileSync(trace, "utf8").match(/trace: built-in: git [\w-]+/g) ?? [];
+  expect(calls.length).toBeGreaterThan(0);
+  expect(calls.length).toBeLessThanOrEqual(6);
+  expect(created[0]!.inputs[0]!.capsuleRef).toBe("cap_1");
 });
 
 test("borrow keeps a real ApiLane prefix byte-identical", async () => {

@@ -266,6 +266,9 @@ describe("compileDelta", () => {
     writeFileSync(path.join(baseDir, "work", "x"), "x");
     const seq = store.getLastSeq();
     const sources = { store, artifacts, snapshots, targetKind: "api" as const };
+    snapshots.capture = async () => {
+      throw new Error("previews must not capture");
+    };
     expect(await compiler.previewCapsuleText(sources)).toContain("src/auth.ts");
     expect(await compiler.previewDeltaText({ ...sources, sinceSeq: 0 })).toContain("Commands");
     expect(store.getLastSeq()).toBe(seq);

@@ -251,11 +251,12 @@ async function inspectWorkspace(
   const base = baseline.snapshotId;
   try {
     if (!persist) {
-      const files = await snapshots.listChangedFiles(base);
+      const latest = records.findLast(isKind("snapshot_record"))?.snapshotId ?? base;
+      const names = await snapshots.diff(base, latest, { namesOnly: true });
       return {
         baseline: base,
-        changedFiles: untracked ? "unknown" : files,
-        knownFiles: files === "unknown" ? [] : files,
+        changedFiles: untracked || names.unknownChanges ? "unknown" : names.changedFiles,
+        knownFiles: names.changedFiles,
       };
     }
     const current = await snapshots.capture("handoff");
