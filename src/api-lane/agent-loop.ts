@@ -36,6 +36,9 @@ import {
 } from "./branch-controller.js";
 import { ContextNodeTree } from "./node-tree.js";
 import { CORE_TOOL_DEFINITIONS, type ToolExecution } from "./tools.js";
+import type { ToolExecutor } from "./toolset.js";
+
+export type { ToolExecutor } from "./toolset.js";
 
 const DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000;
 const DEFAULT_MAX_RETRIES = 3;
@@ -46,6 +49,7 @@ const RETAINED_BUDGET_SHARE = 0.25;
 const MAX_RETRY_DELAY_MS = 60_000;
 const RETRY_JITTER = 0.25;
 const WAITING_STATUS_DELAY_MS = 50;
+const MAX_PARALLEL_CALLS = 8;
 
 const UNFOLD_TURN_CAP_BYTES = 32 * 1024;
 const UNFOLD_NOTICE_BYTES = 256;
@@ -80,10 +84,6 @@ const TRANSIENT_CODES: ReadonlySet<string> = new Set([
   "ConnectionRefused",
   "ConnectionClosed",
 ]);
-
-export interface ToolExecutor {
-  execute(call: ToolCall, signal?: AbortSignal): Promise<ToolExecution>;
-}
 
 export interface ToolOutputMeta extends Omit<ToolExecution, "rawText"> {
   toolUseId: string;
@@ -771,22 +771,26 @@ export class ApiLane implements Lane {
     }
 
     const results = new Map<string, ToolResult>();
-    const outputs: RawToolOutput[] = [];
+    const executed = new Map<string, RawToolOutput>();
     const unfoldBudget = new UnfoldBudget(calls.filter(({ name }) => name === "unfold").length);
+    const runnable: ToolCall[] = [];
     for (const [index, call] of calls.entries()) {
       const decision = decisions[index]!;
-      if (decision.kind === "reject") {
-        results.set(call.id, decision.result);
-      } else if (signal?.aborted) {
-        results.set(call.id, {
-          toolUseId: call.id,
-          content: "Not executed: interrupted by user.",
-          isError: true,
-        });
-      } else {
-        yield { type: "tool_start", toolCallId: call.id, toolName: call.name };
-        const startedAt = this.clock.now();
-        let outcome: { isError: boolean; exitCode?: number };
+      if (decision.kind === "reject") results.set(call.id, decision.result);
+      else runnable.push(call);
+    }
+    for (const group of this.groupCalls(runnable)) {
+      if (signal?.aborted) {
+        for (const { id } of group) {
+          results.set(id, {
+            toolUseId: id,
+            content: "Not executed: interrupted by user.",
+            isError: true,
+          });
+        }
+        continue;
+      }
+      yield* this.runGroup(group, async (call) => {
         if (call.name === "unfold") {
           const result = unfoldBudget.fit(await this.runUnfold(call), call.args["ref"]);
           results.set(call.id, result);
@@ -796,15 +800,13 @@ export class ApiLane implements Lane {
           outputs.push({ ...details, toolUseId: call.id, toolName: call.name, content: rawText });
           outcome = details;
         }
-        yield {
-          type: "tool_end",
-          toolCallId: call.id,
-          durationMs: this.clock.now() - startedAt,
-          isError: outcome.isError,
-          exitCode: outcome.exitCode,
-        };
-      }
+        const { rawText, ...details } = await this.executeTool(call, signal);
+        const output = { ...details, toolUseId: call.id, toolName: call.name, content: rawText };
+        executed.set(call.id, output);
+        return details;
+      });
     }
+    const outputs = calls.flatMap(({ id }) => executed.get(id) ?? []);
     for (const result of await this.interceptOutputs(turnId, outputs, calls)) {
       results.set(result.toolUseId, result);
     }
@@ -813,6 +815,42 @@ export class ApiLane implements Lane {
       calls.map((call) => results.get(call.id)!),
       signal?.aborted ? [] : this.takeSteering(),
     );
+  }
+
+  private groupCalls(calls: readonly ToolCall[]): ToolCall[][] {
+    const isSafe = (call: ToolCall): boolean =>
+      this.options.tools.isConcurrencySafe?.(call) === true;
+    const groups: ToolCall[][] = [];
+    for (const call of calls) {
+      const group = groups.at(-1);
+      const joins =
+        group !== undefined &&
+        group.length < MAX_PARALLEL_CALLS &&
+        isSafe(call) &&
+        group.every(isSafe);
+      if (joins) group.push(call);
+      else groups.push([call]);
+    }
+    return groups;
+  }
+
+  private async *runGroup(
+    calls: readonly ToolCall[],
+    run: (call: ToolCall) => Promise<{ isError: boolean; exitCode?: number }>,
+  ): EventStream<void> {
+    const queue = new AsyncEventQueue<LaneEvent>();
+    const work = Promise.all(
+      calls.map(async (call) => {
+        queue.push({ type: "tool_start", toolCallId: call.id, toolName: call.name });
+        const startedAt = this.clock.now();
+        const { isError, exitCode } = await run(call);
+        const durationMs = this.clock.now() - startedAt;
+        queue.push({ type: "tool_end", toolCallId: call.id, durationMs, isError, exitCode });
+      }),
+    ).finally(() => queue.close());
+    work.catch(() => undefined);
+    yield* queue.drain();
+    await work;
   }
 
   private takeSteering(): string[] {
