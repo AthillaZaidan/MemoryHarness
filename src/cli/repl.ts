@@ -15,6 +15,7 @@ import {
   type LaneExtensions,
   type SessionServices,
 } from "../api-lane/factory.js";
+import { interceptToolOutputs } from "../api-lane/output-interceptor.js";
 import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
 import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
@@ -39,6 +40,7 @@ import {
   type Clock,
   type Lane,
   type LaneEvent,
+  type LaneTurnInput,
   type PermissionDecision,
   type PermissionMode,
   type PermissionPolicy,
@@ -55,6 +57,7 @@ import { describeNotice } from "../runtime/notices.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
 import { createCompleter } from "./complete.js";
+import { createPathLister } from "./complete-paths.js";
 import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
 import {
   detectLane,
@@ -69,6 +72,7 @@ import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
 import { createInputController, type InputController } from "./input.js";
 import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
+import { expandMentions } from "./mentions.js";
 import { promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
 import { listSessions, renderSessionList } from "./sessions.js";
@@ -79,6 +83,7 @@ import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { InlineScreen, type Screen } from "./ui/screen.js";
 import { buildSessionTree, renderTree } from "./ui/tree.js";
 import { sanitizeLine, sanitizeText, stripAnsi } from "./ui/width.js";
+import { runUserShell } from "./user-shell.js";
 
 export const LANE_KINDS = [
   "sim",
@@ -567,6 +572,7 @@ export class ReplSession {
   private busy = false;
   private isStarted = false;
   private isSteerable = false;
+  private readonly shellOutputs: string[] = [];
   private promptQueue: Promise<unknown> = Promise.resolve();
 
   private constructor(options: ReplSessionOptions, store: FileSessionStore) {
@@ -668,14 +674,22 @@ export class ReplSession {
     return [...this.notices, ...this.cliPermissionHint()];
   }
 
-  async runOnce(text: string, onEvent: (event: LaneEvent) => void): Promise<PromptResult> {
+  async runOnce(
+    prompt: string,
+    onEvent: (event: LaneEvent) => void,
+    { suffix = "" } = {},
+  ): Promise<PromptResult> {
+    const input = await this.readInput(prompt);
     const turn = new AbortController();
     this.turn = turn;
     this.busy = true;
     const answer: string[] = [];
     const result: PromptResult = { stopReason: "error", text: "" };
     try {
-      for await (const event of this.manager.runTurn({ text }, turn.signal)) {
+      for await (const event of this.manager.runTurn(
+        { ...input, text: `${input.text}${suffix}` },
+        turn.signal,
+      )) {
         onEvent(event);
         if (event.type === "tool_call") answer.length = 0;
         else if (event.type === "text") {
@@ -697,8 +711,12 @@ export class ReplSession {
     if (this.busy) throw new Error("A command is already running");
     this.busy = true;
     try {
+      if (text.startsWith("!")) {
+        await this.runShellCommand(text.slice(1).trim());
+        return "continue";
+      }
       if (!text.startsWith("/")) {
-        await this.runPrompt(text);
+        await this.runPrompt(await this.readInput(text));
         return "continue";
       }
       const [, name = "", rest = ""] = /^\/(\S*)\s*([\s\S]*)$/.exec(text)!;
@@ -727,7 +745,7 @@ export class ReplSession {
     if (this.busy || !this.hasNotices) return;
     this.busy = true;
     try {
-      await this.runPrompt(this.takeNotices().join("\n\n"));
+      await this.runPrompt({ text: this.takeNotices().join("\n\n") });
     } catch (error) {
       this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
     } finally {
@@ -1157,11 +1175,62 @@ export class ReplSession {
     );
   }
 
-  private async runPrompt(text: string): Promise<void> {
+  private async readInput(text: string): Promise<LaneTurnInput> {
+    const { activeLane } = this;
+    const { context, media, attached } = await expandMentions(text, {
+      projectRoot: this.store.projectRoot,
+      homeDir: this.options.homeDir,
+      supportsMedia: (mediaType) => activeLane.supportsMedia?.(mediaType) ?? false,
+    });
+    if (attached.length > 0) {
+      const names = attached.map((name) => `@${sanitizeLine(name)}`).join(", ");
+      this.print(style(this.screen.caps, "muted", `Attached ${names}`));
+    }
+    const contexts = [...this.shellOutputs.splice(0), context].filter(Boolean);
+    return {
+      text,
+      ...(contexts.length > 0 ? { context: contexts.join("\n\n") } : {}),
+      ...(media.length > 0 ? { media: media.map((item) => this.services.media.save(item)) } : {}),
+    };
+  }
+
+  private async runShellCommand(command: string): Promise<void> {
+    if (!command) throw new Error("Usage: !<command>, for example !git status");
+    const { store, screen, services } = this;
+    const running = new AbortController();
+    this.turn = running;
+    try {
+      const { output, exitCode } = await runUserShell(command, {
+        cwd: store.projectRoot,
+        signal: running.signal,
+        onOutput: (text) => screen.stream(sanitizeText(text)),
+      });
+      const state = exitCode === null ? "ended by a signal" : `exit code ${exitCode}`;
+      if (exitCode !== 0) screen.commit(style(screen.caps, "warning", `[${state}]`));
+      const [result] = await interceptToolOutputs(services.artifacts, [
+        {
+          toolUseId: "user_shell",
+          toolName: "run_shell",
+          content: output,
+          isError: false,
+          command,
+          exitCode: exitCode ?? undefined,
+        },
+      ]);
+      this.shellOutputs.push(
+        `The user ran a command in the workspace.\n$ ${command}\n${result!.content}\n[${state}]`,
+      );
+    } finally {
+      this.turn = undefined;
+      services.snapshots.markUnknownChanges();
+    }
+  }
+
+  private async runPrompt(input: LaneTurnInput): Promise<void> {
     this.isSteerable = true;
     try {
       await this.withTurn(async (signal, view) => {
-        for await (const event of this.manager.runTurn({ text }, signal)) {
+        for await (const event of this.manager.runTurn(input, signal)) {
           view.show(event);
           if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
             this.print(`Turn ended early: ${event.stopReason}`);
@@ -1195,9 +1264,9 @@ export class ReplSession {
     if (lane instanceof ApiLane && lane.activeBranch) {
       throw new Error(`Branch ${lane.activeBranch.branchId} is already open. Close it first.`);
     }
-    await this.runPrompt(
-      `Explore this in a separate branch, then fold the findings or discard the attempt.\nCall branch({ goal: ${JSON.stringify(goal)} }) as your only tool call.`,
-    );
+    await this.runPrompt({
+      text: `Explore this in a separate branch, then fold the findings or discard the attempt.\nCall branch({ goal: ${JSON.stringify(goal)} }) as your only tool call.`,
+    });
   }
 
   private async closeBranch(exit: "fold" | "discard", rest = ""): Promise<void> {
@@ -1357,6 +1426,7 @@ export class ReplSession {
       ...this.commands.map(({ usage, summary }) => `${usage.padEnd(width)}  ${summary}`),
       "",
       `Lanes: ${LANE_KINDS.join(", ")}. Pick a model with <lane>:<model>.`,
+      "Attach files with @path or @path:10-20, and run a shell command yourself with !command.",
       "Ctrl-C stops the current turn and pauses an open branch. Press it twice when idle to quit.",
     ].join("\n");
   }
@@ -1498,10 +1568,10 @@ const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
 const COMPLETED_STOP_REASONS: ReadonlySet<string> = new Set(["end_turn", "stop_sequence"]);
 
 export async function runHeadless(
-  options: RunReplOptions & { prompt: string; json?: boolean },
+  options: RunReplOptions & { prompt: string; promptSuffix?: string; json?: boolean },
   { output, error: log, signal }: HeadlessStreams,
 ): Promise<number> {
-  const { prompt, json = false, ...rest } = options;
+  const { prompt, promptSuffix, json = false, ...rest } = options;
   const configured = applyConfig(rest);
   const { projectRoot, homeDir } = configured;
   const emit = (value: object): void => {
@@ -1567,17 +1637,21 @@ export async function runHeadless(
     if (interruptCode !== undefined || signal?.aborted) {
       return finish({ stopReason: "aborted", text: "" });
     }
-    const result = await session.runOnce(prompt, (event) => {
-      emit(event);
-      if (event.type === "error" && event.retryable) report(`retrying after ${event.message}`);
-      if (event.type !== "usage") return;
-      const { inputUncached, cacheWrite, cacheRead, outputTokens } = event.usage;
-      usage.requests += 1;
-      usage.inputTokens += inputUncached + cacheWrite + cacheRead;
-      usage.cacheReadTokens += cacheRead;
-      usage.outputTokens += outputTokens;
-      usage.costUsd += event.costUsd;
-    });
+    const result = await session.runOnce(
+      prompt,
+      (event) => {
+        emit(event);
+        if (event.type === "error" && event.retryable) report(`retrying after ${event.message}`);
+        if (event.type !== "usage") return;
+        const { inputUncached, cacheWrite, cacheRead, outputTokens } = event.usage;
+        usage.requests += 1;
+        usage.inputTokens += inputUncached + cacheWrite + cacheRead;
+        usage.cacheReadTokens += cacheRead;
+        usage.outputTokens += outputTokens;
+        usage.costUsd += event.costUsd;
+      },
+      { suffix: promptSuffix },
+    );
     return finish(result);
   } catch (error) {
     if (error instanceof UsageError) throw error;
@@ -1665,6 +1739,7 @@ export async function runRepl(
       lanes: LANE_KINDS,
       models: [...new Set([...Object.values(DEFAULT_MODELS), ...Object.keys(loadPricingTable().models)])],
       artifactRefs: () => session?.artifactRefs ?? [],
+      paths: createPathLister(projectRoot),
       sessionIds: () => listSessions({ projectRoot, baseDir }).map(({ sessionId }) => sessionId),
     }),
   });

@@ -308,10 +308,10 @@ async function readPipedInput(
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function appendPipedInput(prompt: string, piped: string): string {
-  if (!piped.trim()) return prompt;
+function describePipedInput(piped: string): string {
+  if (!piped.trim()) return "";
   const content = piped.replace(/<(\/?stdin>)/gi, "&lt;$1").trimEnd();
-  return `${prompt}\n\n<stdin>\n${content}\n</stdin>`;
+  return `\n\n<stdin>\n${content}\n</stdin>`;
 }
 
 async function findSessionId(command: SessionCommand): Promise<string | undefined> {
@@ -374,7 +374,7 @@ async function startSession(
   return prompt === undefined
     ? runRepl(chosen, { input, output, signal })
     : runHeadless(
-        { ...chosen, prompt: appendPipedInput(prompt, piped), json },
+        { ...chosen, prompt, promptSuffix: describePipedInput(piped), json },
         { output, error, signal },
       );
 }

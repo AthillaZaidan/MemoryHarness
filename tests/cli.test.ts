@@ -790,3 +790,25 @@ test("the model's question reaches the user and the answer reaches the model", a
   expect(shown).toContain("2. SQLite");
   expect(replies).toEqual(["The user answered:\n\nWhich database?\n- SQLite"]);
 });
+
+test("@file and !command reach the model with the next prompt only", async () => {
+  const prompts: string[] = [];
+  await open({
+    createLane: scripted(({ nodes }) => {
+      prompts.push(nodes.at(-1)!.irView.text);
+      return { stopReason: "end_turn", text: "ok" };
+    }),
+  });
+  writeFileSync(path.join(root, "a.txt"), "alpha\nbeta\n");
+  expect(await type("!cat a.txt; exit 4")).toBe("alpha\nbeta\n[exit code 4]\n");
+  expect(await type("explain @a.txt:2")).toContain("Attached @a.txt:2");
+  await type("thanks");
+  expect(prompts[0]).toContain("$ cat a.txt; exit 4\nalpha\nbeta");
+  expect(prompts[0]).toContain('<file path="a.txt" lines="2-2">\nbeta\n</file>');
+  expect(prompts[0]).toEndWith("\n\nexplain @a.txt:2");
+  expect(prompts[1]).toBe("thanks");
+  const users = session.store
+    .getRecords()
+    .flatMap((record) => (record.kind === "turn_event" && record.type === "user" ? [record.text] : []));
+  expect(users).toEqual(["explain @a.txt:2", "thanks"]);
+});
