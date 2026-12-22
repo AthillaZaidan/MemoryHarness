@@ -4,6 +4,7 @@ export interface CompletionSources {
   models?: readonly string[];
   artifactRefs?: () => readonly string[];
   sessionIds?: () => readonly string[];
+  paths?: (fragment: string) => readonly string[];
 }
 
 export type Completer = (line: string) => [string[], string];
@@ -45,6 +46,10 @@ export function createCompleter(sources: CompletionSources): Completer {
   return (line) => {
     const words = line.trimStart().split(/\s+/);
     const fragment = words.pop() ?? "";
+    if (fragment.startsWith("@")) {
+      const paths = sources.paths?.(fragment.slice(1)) ?? [];
+      return [paths.map((name) => `@${name}`).sort(), fragment];
+    }
     const matches = candidatesFor(words, fragment, sources).filter((candidate) =>
       candidate.startsWith(fragment),
     );
