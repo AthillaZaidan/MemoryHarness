@@ -292,7 +292,7 @@ describe("non-git workspace", () => {
 
   test("releases the session lock when wiring fails", async () => {
     await wire([]).store.close();
-    expect(() => wire([], { effort: "low" })).toThrow("different provider, model, or effort");
+    expect(() => wire([], { modelId: "other" })).toThrow("different provider or model");
     expect(existsSync(path.join(wired.store.sessionDir, "session.lock"))).toBe(false);
   });
 });
