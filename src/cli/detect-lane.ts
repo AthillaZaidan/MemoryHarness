@@ -6,6 +6,25 @@ export const CLI_PROBE_TIMEOUT_MS = 3_000;
 export const OLLAMA_PROBE_TIMEOUT_MS = 300;
 export const OLLAMA_URL = "http://127.0.0.1:11434";
 
+export function ollamaUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const host = env["OLLAMA_HOST"]?.trim();
+  if (!host) return OLLAMA_URL;
+  const hasScheme = /^https?:\/\//i.test(host);
+  const address = host.startsWith(":") ? `127.0.0.1${host}` : host;
+  try {
+    const url = new URL(hasScheme ? address : `http://${address}`);
+    if (!hasScheme && !/:\d+\/?$/.test(address)) url.port = "11434";
+    if (url.hostname === "0.0.0.0" || url.hostname === "[::]") url.hostname = "127.0.0.1";
+    return url.href.replace(/\/+$/, "");
+  } catch {
+    return OLLAMA_URL;
+  }
+}
+
+export function ollamaBaseUrl(env?: NodeJS.ProcessEnv): string {
+  return `${ollamaUrl(env)}/v1`;
+}
+
 export interface CommandResult {
   exitCode: number | null;
   stdout: string;
@@ -119,7 +138,7 @@ export async function probeOllama(dependencies: ProbeDependencies = {}): Promise
   const request = dependencies.fetch ?? fetch;
   try {
     const signal = AbortSignal.timeout(OLLAMA_PROBE_TIMEOUT_MS);
-    const response = await request(`${OLLAMA_URL}/api/tags`, { signal });
+    const response = await request(`${ollamaUrl(dependencies.env)}/api/tags`, { signal });
     if (!response.ok) return { isReachable: false, models: [] };
     const { models } = (await response.json()) as { models?: unknown };
     const names = (Array.isArray(models) ? models : []).flatMap((model: unknown) => {
@@ -144,6 +163,8 @@ async function isAvailable(kind: LaneKind, dependencies: ProbeDependencies): Pro
       return probeClaude(dependencies);
     case "agy-cli":
       return probeAgy(dependencies);
+    case "ollama":
+      return pickOllamaModel(await probeOllama(dependencies)) !== undefined;
     default:
       return findApiVariable(kind, dependencies.env ?? process.env) !== undefined;
   }
@@ -196,7 +217,7 @@ export async function detectLane(options: DetectLaneOptions = {}): Promise<Detec
     return {
       ...detected("openai", "Ollama is running"),
       modelId: ollamaModel,
-      baseUrl: `${OLLAMA_URL}/v1`,
+      baseUrl: ollamaBaseUrl(env),
     };
   }
   if (!interactive) throw new NoLaneAvailableError();

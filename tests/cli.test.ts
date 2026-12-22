@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { CacheSimAdapter, type ScriptedResponder } from "../src/api-lane/adapters/cache-sim.js";
+import type { ApiLane } from "../src/api-lane/agent-loop.js";
 import { createWiredApiLane } from "../src/api-lane/factory.js";
+import { ollamaBaseUrl } from "../src/cli/detect-lane.js";
 import { CliUsageError, parseCliArgs, runCli } from "../src/cli/index.js";
 import {
   createDefaultLane,
@@ -396,6 +398,91 @@ describe("ReplSession", () => {
     expect(session.manager.activeKey).toBe("sim");
     expect(session.banner).toContain("use /switch claude-cli");
     expect(await type("/switch claude-cli")).toContain("Now on claude-cli_1 (resume_delta)");
+  });
+
+  test("a failed fresh lane does not replace the accepted one on resume", async () => {
+    await open({ lane: "claude-cli" });
+    await type("one");
+    await type("/switch sim");
+    const failed = { laneId: "claude-cli_2", estimatedTokens: 0, lastActiveAt: 0, lastSeenSeq: 0 };
+    session.store.append({
+      kind: "lane_create",
+      laneId: failed.laneId,
+      laneKind: "cli",
+      provider: "mock",
+      modelId: "claude-sonnet-5-6",
+      effort: "",
+      systemPrompt: "",
+      toolsJson: "[]",
+      ttlMs: 1,
+      contextBudgetTokens: 1,
+    });
+    session.store.append({ kind: "lane_update", vendorSessionId: "v", ...failed });
+    const tree = await type("/tree");
+    expect(tree).toContain("claude-cli_1");
+    expect(tree).not.toContain("claude-cli_2");
+    await session.close();
+    await open();
+    expect(await type("/switch claude-cli")).toContain("Now on claude-cli_1 (resume_delta)");
+  });
+
+  test("forwards the permission mode and explains CLI lane limits", async () => {
+    await open({ lane: "claude-cli" });
+    expect(session.banner).toContain("--permission allow-session");
+    await session.close();
+    await open({ sessionId: "t", permissionMode: "allow-session" });
+    expect(await type("/switch claude-cli")).not.toContain("--permission");
+    await session.close();
+    await open({ sessionId: "u", permissionMode: "yolo" });
+    const rejected = await type("/switch claude-cli");
+    expect(rejected).toContain("yolo is not available on claude-cli");
+    expect(rejected).not.toContain("Cost Guard");
+    await session.close();
+    const yoloOnCli = { sessionId: "v", permissionMode: "yolo", lane: "claude-cli" } as const;
+    await expect(open(yoloOnCli)).rejects.toThrow("yolo is not available");
+  });
+
+  test.each([
+    ["ask", [false, false], 2],
+    ["auto-read", [false, false], 0],
+    ["allow-session", [true, false], 1],
+    ["yolo", [true, true], 0],
+  ] as const)("permission mode %s on an API lane", async (permissionMode, applied, asked) => {
+    const steps = [
+      calls("c1", "edit_file", { path: "edited", oldString: "", newString: "x" }),
+      calls("c2", "run_shell", { command: "touch ran" }),
+    ];
+    const createLane = scripted(() => steps.shift() ?? { stopReason: "end_turn", text: "done" });
+    await open({ permissionMode, createLane });
+    await type("go");
+    expect(["edited", "ran"].map((name) => existsSync(path.join(root, name)))).toEqual([...applied]);
+    expect(questions).toHaveLength(asked);
+  });
+
+  test("keeps the endpoint of an ollama lane across restarts", async () => {
+    const endpoint = "http://127.0.0.1:9/v1";
+    await open({ lane: "ollama", modelId: "tiny:1b", endpoint });
+    const lane = session.activeLane as ApiLane;
+    expect(lane.id).toBe("ollama:tiny:1b_1");
+    expect(lane).toMatchObject({ endpoint, contextBudgetTokens: 32_768, provider: "ollama" });
+    await session.close();
+    await open();
+    expect(session.manager.activeKey).toBe("ollama:tiny:1b");
+    expect((session.activeLane as ApiLane).endpoint).toBe(endpoint);
+  });
+
+  test("OLLAMA_HOST accepts hosts, ports, and URLs", () => {
+    const urls = ["", "0.0.0.0", ":9000", "box:80", "https://box/", "::bad::"].map((host) =>
+      ollamaBaseUrl({ OLLAMA_HOST: host }),
+    );
+    expect(urls).toEqual([
+      "http://127.0.0.1:11434/v1",
+      "http://127.0.0.1:11434/v1",
+      "http://127.0.0.1:9000/v1",
+      "http://box/v1",
+      "https://box/v1",
+      "http://127.0.0.1:11434/v1",
+    ]);
   });
 
   test("asks before edits, denies by default, and shows hidden characters", async () => {

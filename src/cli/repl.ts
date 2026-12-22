@@ -23,7 +23,7 @@ import {
   type SwitchMode,
   type TransferOptions,
 } from "../core/lane-manager.js";
-import { InteractivePermissionPolicy } from "../core/permissions.js";
+import { AllowAllPermissionPolicy, InteractivePermissionPolicy } from "../core/permissions.js";
 import { FileSessionStore } from "../core/session-store.js";
 import { truncateText } from "../core/summarizer.js";
 import {
@@ -34,8 +34,10 @@ import {
   type Lane,
   type LaneEvent,
   type PermissionDecision,
+  type PermissionMode,
   type PermissionPolicy,
   type PermissionRequest,
+  type PricingTable,
   type ProviderAdapter,
   type SessionRecord,
   type SessionStore,
@@ -43,8 +45,17 @@ import {
 } from "../core/types.js";
 import { executeUnfold } from "../core/unfold.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
+import { ollamaBaseUrl, pickOllamaModel, probeOllama } from "./detect-lane.js";
 
-export const LANE_KINDS = ["sim", "anthropic", "gemini", "openai", "claude-cli", "agy-cli"] as const;
+export const LANE_KINDS = [
+  "sim",
+  "anthropic",
+  "gemini",
+  "openai",
+  "ollama",
+  "claude-cli",
+  "agy-cli",
+] as const;
 export type LaneKind = (typeof LANE_KINDS)[number];
 
 export const DEFAULT_MODELS: Readonly<Record<LaneKind, string>> = {
@@ -52,6 +63,7 @@ export const DEFAULT_MODELS: Readonly<Record<LaneKind, string>> = {
   anthropic: "claude-sonnet-5-6",
   gemini: "gemini-4",
   openai: "gpt-5-6",
+  ollama: "qwen3",
   "claude-cli": "claude-sonnet-5-6",
   "agy-cli": "gemini-4-neon-high",
 };
@@ -62,6 +74,7 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
   { pattern: /^(gpt-|o\d)/, api: "openai" },
 ];
 
+const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
 const PREVIEW_CHARS = 160;
 const UNSAFE_CHARACTERS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
@@ -69,9 +82,18 @@ const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call
 export interface LaneTarget {
   kind: LaneKind;
   modelId: string;
+  endpoint?: string;
 }
 
-export interface CreateLaneRequest extends LaneTarget {
+export interface LaneSettings {
+  permissionMode?: PermissionMode;
+  cacheRetention?: "5m" | "1h";
+  pricingTable?: PricingTable;
+  effort?: string;
+  contextBudgetTokens?: number;
+}
+
+export interface CreateLaneRequest extends LaneTarget, LaneSettings {
   laneId: string;
   store: SessionStore;
   permissions: PermissionPolicy;
@@ -85,11 +107,12 @@ export interface ReplIo {
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
-export interface ReplSessionOptions {
+export interface ReplSessionOptions extends LaneSettings {
   projectRoot: string;
   io: ReplIo;
   lane?: LaneKind;
   modelId?: string;
+  endpoint?: string;
   sessionId?: string;
   baseDir?: string;
   clock?: Clock;
@@ -102,6 +125,17 @@ export type InterruptOutcome = "aborted" | "busy" | "idle";
 
 export function isLaneKind(value: string): value is LaneKind {
   return (LANE_KINDS as readonly string[]).includes(value);
+}
+
+export function isCliLaneKind(kind: LaneKind): boolean {
+  return kind === "claude-cli" || kind === "agy-cli";
+}
+
+export function assertPermissionMode(kind: LaneKind, mode: PermissionMode | undefined): void {
+  if (mode !== "yolo" || !isCliLaneKind(kind)) return;
+  throw new Error(
+    `Permission mode yolo is not available on ${kind}. Use ask, auto-read, or allow-session.`,
+  );
 }
 
 export function laneKey({ kind, modelId }: LaneTarget): string {
@@ -148,6 +182,11 @@ export function resolveLaneTarget(
   return { kind: staysOnCli ? active.kind : family.api, modelId: text };
 }
 
+async function findOllamaModel(target: LaneTarget): Promise<LaneTarget> {
+  const modelId = pickOllamaModel(await probeOllama());
+  return modelId === undefined ? target : { ...target, modelId };
+}
+
 export function parseList(text: string): string[] {
   return text
     .split(",")
@@ -172,37 +211,86 @@ function simulatedReply(request: AdapterRequest): ScriptedResponderResult {
   };
 }
 
-function createAdapter({ kind, modelId, clock }: CreateLaneRequest): ProviderAdapter {
+function createAdapter(request: CreateLaneRequest, endpoint: string | undefined): ProviderAdapter {
+  const { kind, modelId, clock, cacheRetention, store } = request;
+  const { sessionId } = store;
   switch (kind) {
     case "sim":
       return new CacheSimAdapter({ modelId, clock, responder: simulatedReply });
     case "anthropic":
-      return new AnthropicAdapter();
+      return new AnthropicAdapter({ cacheRetention });
     case "gemini":
       return new GeminiAdapter();
     case "openai":
-      return new OpenAICompatAdapter({ baseUrl: process.env["OPENAI_BASE_URL"] || undefined });
+      return new OpenAICompatAdapter({ baseUrl: endpoint, sessionId });
+    case "ollama":
+      return new OpenAICompatAdapter({
+        provider: "ollama",
+        baseUrl: endpoint,
+        sessionId,
+        systemRole: "system",
+        sendReasoningEffort: false,
+      });
     default:
       throw new Error(`Lane ${kind} does not use an API adapter`);
   }
 }
 
+function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
+  if (kind === "openai") return endpoint ?? (process.env["OPENAI_BASE_URL"] || undefined);
+  return kind === "ollama" ? (endpoint ?? ollamaBaseUrl()) : undefined;
+}
+
 export function createDefaultLane(request: CreateLaneRequest): Lane {
-  const { kind, laneId, modelId, store, permissions, clock } = request;
-  if (kind === "claude-cli" || kind === "agy-cli") {
-    const { artifacts } = getSessionServices(store, { clock });
-    const options = { id: laneId, modelId, store, artifacts, clock };
+  const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
+  const { permissionMode, effort, contextBudgetTokens } = request;
+  if (isCliLaneKind(kind)) {
+    const { artifacts } = getSessionServices(store, { clock, pricingTable });
+    const options = {
+      id: laneId,
+      modelId,
+      store,
+      artifacts,
+      clock,
+      permissionMode,
+      pricingTable,
+      contextBudgetTokens,
+    };
     return kind === "claude-cli" ? new ClaudeCliLane(options) : new AgyCliLane(options);
   }
+  const endpoint = resolveEndpoint(request);
   return createWiredApiLane({
     projectRoot: store.projectRoot,
-    adapter: createAdapter(request),
+    adapter: createAdapter(request, endpoint),
+    endpoint,
+    pricingTable,
+    effort,
+    contextBudgetTokens:
+      contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
     store,
     permissions,
     laneId,
     modelId,
     clock,
   }).lane;
+}
+
+function createPermissionPolicy(
+  mode: PermissionMode,
+  prompt: (request: PermissionRequest) => Promise<PermissionDecision>,
+): PermissionPolicy {
+  switch (mode) {
+    case "yolo":
+      return new AllowAllPermissionPolicy();
+    case "auto-read":
+      return new InteractivePermissionPolicy(async () => "deny");
+    case "allow-session":
+      return new InteractivePermissionPolicy(async (request) =>
+        request.toolName === "edit_file" ? "allow_session" : prompt(request),
+      );
+    default:
+      return new InteractivePermissionPolicy(prompt);
+  }
 }
 
 function printable(text: string): string {
@@ -260,32 +348,38 @@ function recordsOf<K extends SessionRecord["kind"]>(store: SessionStore, kind: K
   return store.getRecords().filter((record): record is RecordOf<K> => record.kind === kind);
 }
 
-interface ResumePlan {
-  activeKey: string;
-  lanes: Map<string, CreateLaneRequest>;
+function findAcceptedLanes(store: SessionStore): Set<string> {
+  const updates = recordsOf(store, "lane_update").filter(({ lastSeenSeq }) => lastSeenSeq > 0);
+  return new Set(updates.map(({ laneId }) => laneId));
 }
 
-function planResume(
-  store: SessionStore,
-  shared: Pick<CreateLaneRequest, "permissions" | "clock">,
-): ResumePlan | undefined {
+interface PlannedLane extends LaneTarget {
+  laneId: string;
+}
+
+interface ResumePlan {
+  activeKey: string;
+  lanes: Map<string, PlannedLane>;
+}
+
+function planResume(store: SessionStore): ResumePlan | undefined {
   const created = recordsOf(store, "lane_create");
   const first = created[0];
   if (!first) return undefined;
   const activeId =
     recordsOf(store, "lane_switch").findLast(({ mode }) => mode !== "borrow")?.toLaneId ??
     first.laneId;
-  const accepted = new Set(recordsOf(store, "lane_update").map(({ laneId }) => laneId));
-  const lanes = new Map<string, CreateLaneRequest>();
+  const accepted = findAcceptedLanes(store);
+  const lanes = new Map<string, PlannedLane>();
   let activeKey = "";
-  for (const { laneId, modelId } of created) {
+  for (const { laneId, modelId, endpoint } of created) {
     if (laneId !== activeId && !accepted.has(laneId)) continue;
     const kind = laneId.split(/[:_]/, 1)[0]!;
     if (!isLaneKind(kind)) {
       throw new Error(`Session ${store.sessionId} has a lane that mh did not create: ${laneId}`);
     }
     const key = laneKey({ kind, modelId });
-    lanes.set(key, { kind, modelId, laneId, store, ...shared });
+    lanes.set(key, { kind, modelId, laneId, endpoint });
     if (laneId === activeId) activeKey = key;
   }
   return { activeKey, lanes };
@@ -306,6 +400,7 @@ export class ReplSession {
   private readonly io: ReplIo;
   private readonly services: SessionServices;
   private readonly clock: Clock;
+  private readonly settings: LaneSettings & { permissionMode: PermissionMode };
   private readonly permissions: PermissionPolicy;
   private readonly createLane: CreateLane;
   private readonly runEval: typeof runEvalSuite | undefined;
@@ -313,6 +408,7 @@ export class ReplSession {
   private readonly commands: readonly Command[];
   private turn: AbortController | undefined;
   private busy = false;
+  private isStarted = false;
 
   private constructor(options: ReplSessionOptions, store: FileSessionStore) {
     this.io = options.io;
@@ -320,14 +416,20 @@ export class ReplSession {
     this.clock = options.clock ?? systemClock;
     this.createLane = options.createLane ?? createDefaultLane;
     this.runEval = options.runEval;
-    this.services = getSessionServices(store, { clock: this.clock });
-    this.permissions = new InteractivePermissionPolicy((request) => this.askPermission(request));
+    const { permissionMode = "ask", cacheRetention, pricingTable } = options;
+    const { effort, contextBudgetTokens } = options;
+    this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens };
+    this.services = getSessionServices(store, { clock: this.clock, pricingTable });
+    this.permissions = createPermissionPolicy(permissionMode, (request) =>
+      this.askPermission(request),
+    );
     this.manager = new LaneManager({
       store,
       artifacts: this.services.artifacts,
       snapshots: this.services.snapshots,
       clock: this.clock,
       hasPendingToolUse: (lane) => lane instanceof ApiLane && lane.activeBranch !== null,
+      onNotice: (notice) => this.notify(notice),
     });
     this.commands = this.defineCommands();
   }
@@ -339,6 +441,7 @@ export class ReplSession {
       const session = new ReplSession(options, store);
       session.notices.push(...store.recoveryNotices);
       await session.start(options);
+      session.isStarted = true;
       return session;
     } catch (error) {
       await store.close();
@@ -365,6 +468,7 @@ export class ReplSession {
       `Lane ${lane.id} (${lane.modelId}). Type /help for commands.`,
       ...(isSimulated ? ["The sim lane is offline: replies are canned and costs are simulated."] : []),
       ...this.notices,
+      ...this.cliPermissionHint(),
       "",
     ].join("\n");
   }
@@ -402,21 +506,28 @@ export class ReplSession {
     await this.store.close();
   }
 
-  private async start({ lane, modelId }: ReplSessionOptions): Promise<void> {
-    const { permissions, clock } = this;
+  private async start({ lane, modelId, endpoint }: ReplSessionOptions): Promise<void> {
+    const { permissionMode } = this.settings;
     const requested =
       lane !== undefined
         ? resolveLaneTarget(modelId === undefined ? lane : `${lane}:${modelId}`)
         : modelId !== undefined
           ? resolveLaneTarget(modelId)
           : undefined;
-    const plan = planResume(this.store, { permissions, clock });
+    const plan = planResume(this.store);
     if (!plan) {
-      await this.manager.activate(this.ensureRegistered(requested ?? resolveLaneTarget("sim")));
+      let target = requested ?? resolveLaneTarget("sim");
+      if (endpoint) target = { ...target, endpoint };
+      if (target.kind === "ollama" && modelId === undefined) target = await findOllamaModel(target);
+      assertPermissionMode(target.kind, permissionMode);
+      await this.manager.activate(this.ensureRegistered(target));
       return;
     }
-    for (const request of plan.lanes.values()) {
-      this.ensureRegistered(request, this.createLane(request));
+    for (const [key, lane] of plan.lanes) {
+      const isUnavailable = permissionMode === "yolo" && isCliLaneKind(lane.kind);
+      if (isUnavailable && key !== plan.activeKey) continue;
+      assertPermissionMode(lane.kind, permissionMode);
+      this.ensureRegistered(lane, this.buildLane(lane, lane.laneId));
     }
     await this.manager.activate(plan.activeKey);
     this.notices.push(`Resumed on lane ${plan.activeKey}.`);
@@ -428,15 +539,36 @@ export class ReplSession {
   private ensureRegistered(target: LaneTarget, lane?: Lane): string {
     const key = laneKey(target);
     if (this.targets.has(key)) return key;
-    const { kind, modelId } = target;
-    const { store, permissions, clock } = this;
-    this.manager.register(key, {
-      lane,
-      createLane: (laneId) =>
-        this.createLane({ kind, modelId, laneId, store, permissions, clock }),
-    });
-    this.targets.set(key, { kind, modelId });
+    const { kind, modelId, endpoint } = target;
+    this.manager.register(key, { lane, createLane: (laneId) => this.buildLane(target, laneId) });
+    this.targets.set(key, { kind, modelId, endpoint });
     return key;
+  }
+
+  private buildLane({ kind, modelId, endpoint }: LaneTarget, laneId: string): Lane {
+    const { store, permissions, clock, settings } = this;
+    return this.createLane({
+      ...settings,
+      kind,
+      modelId,
+      endpoint,
+      laneId,
+      store,
+      permissions,
+      clock,
+    });
+  }
+
+  private cliPermissionHint(): string[] {
+    if (this.activeLane.kind !== "cli" || this.settings.permissionMode !== "ask") return [];
+    return [
+      "This CLI lane cannot ask for approval, so it will not edit files. Restart with --permission allow-session to enable edits.",
+    ];
+  }
+
+  private notify(notice: string): void {
+    if (this.isStarted) this.print(`note: ${printable(notice)}`);
+    else this.notices.push(printable(notice));
   }
 
   private defineCommands(): Command[] {
@@ -614,7 +746,11 @@ export class ReplSession {
   private async prepareTransfer(name: string, mode: SwitchMode): Promise<string> {
     const active = this.activeLane;
     const known = [...this.targets.values()];
-    const target = resolveLaneTarget(name, known, this.targets.get(this.manager.activeKey!));
+    let target = resolveLaneTarget(name, known, this.targets.get(this.manager.activeKey!));
+    if (name === "ollama" && !this.targets.has(laneKey(target))) {
+      target = await findOllamaModel(target);
+    }
+    assertPermissionMode(target.kind, this.settings.permissionMode);
     const key = laneKey(target);
     if (key === this.manager.activeKey) throw new Error(`Lane ${key} is already active.`);
     const open = this.findOpenBranch();
@@ -660,6 +796,7 @@ export class ReplSession {
           ? `Now on ${result.laneId} (${result.returnStrategy}${result.capsuleRef ? `, ${result.capsuleRef}` : ""}).`
           : `Switch failed; still on ${this.activeLane.id}.`,
       );
+      if (result.accepted) for (const hint of this.cliPermissionHint()) this.print(hint);
     });
   }
 
@@ -744,7 +881,11 @@ export class ReplSession {
 
   private renderTree(): string {
     const activeId = this.activeLane.id;
-    const lines = recordsOf(this.store, "lane_create").flatMap(
+    const accepted = findAcceptedLanes(this.store);
+    const shown = recordsOf(this.store, "lane_create").filter(
+      ({ laneId }) => laneId === activeId || accepted.has(laneId),
+    );
+    const lines = shown.flatMap(
       ({ laneId, laneKind, modelId }) => [
         `${laneId === activeId ? "*" : " "} ${laneId} (${laneKind}, ${modelId})`,
         ...(laneKind === "cli" ? this.renderCliLane(laneId) : this.renderApiLane(laneId)),
