@@ -2,6 +2,7 @@ import path from "node:path";
 import type { LaneExtensions, WorkspaceHooks } from "../api-lane/factory.js";
 import { CORE_TOOL_DEFINITIONS } from "../api-lane/tools.js";
 import type { HarnessTool } from "../api-lane/toolset.js";
+import { matchesWildcard } from "../core/permission-rules.js";
 import type { Clock, PermissionPolicy, SessionStore } from "../core/types.js";
 import type { AgentDefinition } from "../customize/agents.js";
 import { NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
@@ -122,7 +123,9 @@ export class HarnessRuntime implements AgentRuntime {
   }
 
   private isToolEnabled(name: string): boolean {
-    return this.allowedTools?.has(name) ?? true;
+    const { allowedTools } = this;
+    if (!allowedTools || allowedTools.has(name)) return true;
+    return [...allowedTools].some((pattern) => pattern.includes("*") && matchesWildcard(pattern, name));
   }
 
   private createAgentManager(): AgentManager<HarnessRuntime> | undefined {
