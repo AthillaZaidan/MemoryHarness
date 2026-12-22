@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -328,10 +329,83 @@ describe("grep and glob", () => {
     expect(rawText.length).toBeLessThan(700);
   });
 
+  test("normalizes glob patterns", async () => {
+    for (const pattern of ["./src/*.ts", "*.ts", "a.ts"]) {
+      expect((await run("glob", { pattern })).rawText).toBe("src/a.ts");
+    }
+    expect((await run("grep", { pattern: "two", glob: "*.ts" })).rawText).toBe("src/a.ts:2: two");
+  });
+
+  test("keeps results ordered across concurrent reads and skips unreadable directories", async () => {
+    mkdirSync(path.join(root, "many"));
+    mkdirSync(path.join(root, "locked"), { mode: 0o000 });
+    const names = Array.from({ length: 40 }, (_, index) => `f${String(index).padStart(2, "0")}`);
+    for (const name of names) writeFileSync(path.join(root, "many", name), "hit\n");
+    const { rawText } = await run("grep", { pattern: "hit" });
+    expect(rawText).toBe(names.map((name) => `many/${name}:1: hit`).join("\n"));
+    chmodSync(path.join(root, "locked"), 0o700);
+  });
+
   test("lists matching files in sorted order", async () => {
     writeFileSync(path.join(root, "z.ts"), "");
     expect((await run("glob", { pattern: "**/*.ts" })).rawText).toBe("src/a.ts\nz.ts");
     expect((await run("glob", { pattern: "../**" })).rawText).toBe("No files matched.");
+  });
+});
+
+describe("file discovery in a git workspace", () => {
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
+      cwd,
+      stdio: "ignore",
+    });
+
+  beforeEach(() => {
+    git(root, "init", "-q");
+    mkdirSync(path.join(root, "build"));
+    writeFileSync(path.join(root, ".gitignore"), "build/\n*.log\n");
+    writeFileSync(path.join(root, "build/out.ts"), "two\n");
+    writeFileSync(path.join(root, "debug.log"), "two\n");
+    git(root, "add", "src", ".gitignore");
+  });
+
+  test("skips ignored files but finds untracked ones", async () => {
+    writeFileSync(path.join(root, "new \u00e9.ts"), "two\n");
+    expect((await run("grep", { pattern: "two" })).rawText).toBe(
+      "new \u00e9.ts:1: two\nsrc/a.ts:2: two",
+    );
+    expect((await run("glob", { pattern: "**/*.ts" })).rawText).toBe("new \u00e9.ts\nsrc/a.ts");
+  });
+
+  test("searches an ignored directory when it is named explicitly", async () => {
+    expect((await run("grep", { pattern: "two", path: "build" })).rawText).toBe(
+      "build/out.ts:1: two",
+    );
+    expect((await run("glob", { pattern: "*", path: "node_modules" })).rawText).toBe(
+      "node_modules/dep.ts",
+    );
+  });
+
+  test("ignores deleted files and tracked paths that now cross a symlink", async () => {
+    mkdirSync(path.join(root, "moved"));
+    writeFileSync(path.join(root, "moved/secret.ts"), "");
+    writeFileSync(path.join(root, "gone.ts"), "");
+    git(root, "add", "moved", "gone.ts");
+    rmSync(path.join(root, "moved"), { recursive: true });
+    rmSync(path.join(root, "gone.ts"));
+    symlinkSync(base, path.join(root, "moved"));
+    expect((await run("glob", { pattern: "*.ts" })).rawText).toBe("src/a.ts");
+    expect((await run("grep", { pattern: "secret" })).rawText).toBe("No matches found.");
+  });
+
+  test("descends into nested repositories with their own ignore rules", async () => {
+    const nested = path.join(root, "nested");
+    mkdirSync(nested);
+    git(nested, "init", "-q");
+    writeFileSync(path.join(nested, ".gitignore"), "skip.ts\n");
+    writeFileSync(path.join(nested, "skip.ts"), "");
+    writeFileSync(path.join(nested, "keep.ts"), "");
+    expect((await run("glob", { pattern: "nested/*.ts" })).rawText).toBe("nested/keep.ts");
   });
 });
 

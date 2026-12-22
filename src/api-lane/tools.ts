@@ -1,7 +1,18 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, openSync, renameSync, writeSync } from "node:fs";
-import { access, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import path from "node:path";
 import {
   assertWithinWorkspace,
@@ -23,6 +34,9 @@ const MAX_GREP_MATCHES = 5_000;
 const MAX_GLOB_RESULTS = 5_000;
 const MAX_GREP_LINE_CHARS = 500;
 const PIPE_DRAIN_GRACE_MS = 250;
+const READ_CONCURRENCY = 12;
+const STAT_CONCURRENCY = 64;
+const MAX_FILE_LIST_BYTES = 256 * 1024 * 1024;
 const DIFF_CONTEXT_LINES = 3;
 const MAX_DIFF_LCS_CELLS = 1_000_000;
 const MAX_DIFF_LINE_CHARS = 500;
@@ -86,12 +100,12 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "grep",
     description:
-      "Search workspace files for a literal substring (not a regular expression). Skips .git, node_modules, binary files, and symlinks.",
+      "Search workspace files for a literal substring (not a regular expression). Skips .git, node_modules, files ignored by git, binary files, and symlinks.",
     inputSchema: schema(
       {
         pattern: text("Literal text to find."),
         path: text("File or directory to search. Defaults to the workspace root."),
-        glob: text("Only search files whose path relative to the searched directory matches."),
+        glob: text("Only search files whose path relative to the searched directory matches. A pattern without / matches file names."),
         ignoreCase: { type: "boolean", description: "Match case-insensitively." },
       },
       ["pattern"],
@@ -100,10 +114,10 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "glob",
     description:
-      "List workspace files matching a glob such as **/*.ts. Skips .git, node_modules, and symlinks.",
+      "List workspace files matching a glob such as **/*.ts. Skips .git, node_modules, files ignored by git, and symlinks.",
     inputSchema: schema(
       {
-        pattern: text("Glob matched against paths relative to the searched directory."),
+        pattern: text("Glob matched against paths relative to the searched directory. A pattern without / matches file names."),
         path: text("Directory to search. Defaults to the workspace root."),
       },
       ["pattern"],
@@ -654,7 +668,7 @@ async function* walkFiles(directory: string, signal?: AbortSignal): AsyncGenerat
   signal?.throwIfAborted();
   const entries = await readdir(directory, { withFileTypes: true }).catch(
     (error: NodeJS.ErrnoException) => {
-      if (error.code === "EACCES" || error.code === "ENOENT") return [];
+      if (["EACCES", "EPERM", "ENOENT"].includes(error.code ?? "")) return [];
       throw error;
     },
   );
@@ -667,6 +681,110 @@ async function* walkFiles(directory: string, signal?: AbortSignal): AsyncGenerat
       yield full;
     }
   }
+}
+
+async function* mapInBatches<T, R>(
+  items: Iterable<T> | AsyncIterable<T>,
+  size: number,
+  run: (item: T) => Promise<R>,
+): AsyncGenerator<R> {
+  let batch: Promise<R>[] = [];
+  for await (const item of items) {
+    batch.push(run(item));
+    if (batch.length < size) continue;
+    yield* await Promise.all(batch);
+    batch = [];
+  }
+  yield* await Promise.all(batch);
+}
+
+function runGit(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const inherited = Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"));
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-c", "core.fsmonitor=false", ...args],
+      {
+        cwd,
+        signal,
+        env: { ...Object.fromEntries(inherited), GIT_OPTIONAL_LOCKS: "0" },
+        maxBuffer: MAX_FILE_LIST_BYTES,
+      },
+      (error, stdout) => resolve(error ? undefined : stdout),
+    );
+  });
+}
+
+async function listGitPaths(
+  directory: string,
+  signal?: AbortSignal,
+): Promise<string[] | undefined> {
+  const listing = await runGit(directory, ["ls-files", "-coz", "--exclude-standard"], signal);
+  signal?.throwIfAborted();
+  if (listing === undefined) return undefined;
+  if (listing === "") {
+    const ignored = await runGit(directory, ["check-ignore", "-q", "--", directory], signal);
+    signal?.throwIfAborted();
+    return ignored === undefined ? [] : undefined;
+  }
+  return [...new Set(listing.split("\0"))]
+    .filter((entry) => entry && !entry.split("/").some((part) => SKIPPED_DIRECTORIES.has(part)))
+    .sort();
+}
+
+async function* listFiles(directory: string, signal?: AbortSignal): AsyncGenerator<string> {
+  const listed = await listGitPaths(directory, signal);
+  if (!listed) {
+    yield* walkFiles(directory, signal);
+    return;
+  }
+  const parents = new Map<string, Promise<boolean>>();
+  const hasPlainParent = (file: string): Promise<boolean> => {
+    const parent = path.dirname(file);
+    const known =
+      parents.get(parent) ??
+      realpath(parent).then(
+        (real) => real === parent,
+        () => false,
+      );
+    parents.set(parent, known);
+    return known;
+  };
+  const inspect = async (entry: string) => {
+    const full = path.join(directory, entry).replace(/\/$/, "");
+    const info = (await hasPlainParent(full)) ? await lstat(full).catch(() => undefined) : undefined;
+    return { full, info };
+  };
+  for await (const { full, info } of mapInBatches(listed, STAT_CONCURRENCY, inspect)) {
+    signal?.throwIfAborted();
+    if (info?.isFile()) {
+      yield full;
+    } else if (info?.isDirectory() && full !== directory) {
+      const isRepository = await lstat(path.join(full, ".git")).then(
+        () => true,
+        () => false,
+      );
+      yield* isRepository ? listFiles(full, signal) : walkFiles(full, signal);
+    }
+  }
+}
+
+function createPathMatcher(directory: string, pattern: string): (file: string) => boolean {
+  const normalized = pattern.replace(/^(?:\.\/+)+/, "");
+  return normalized.includes("/")
+    ? (file) => path.matchesGlob(path.relative(directory, file), normalized)
+    : (file) => path.matchesGlob(path.basename(file), normalized);
+}
+
+async function* filterFiles(
+  files: AsyncIterable<string>,
+  accept: (file: string) => boolean,
+): AsyncGenerator<string> {
+  for await (const file of files) if (accept(file)) yield file;
 }
 
 function excerptAround(line: string, matchIndex: number): string {
@@ -838,27 +956,34 @@ export class CodingTools {
     const resolved = this.resolvePath(target);
     await this.authorize("grep", target, "Search workspace files", args);
     const needle = ignoreCase ? pattern.toLowerCase() : pattern;
+    const root = this.resolvePath(".");
     const isDirectory = (await stat(resolved)).isDirectory();
-    const files = isDirectory ? walkFiles(resolved, signal) : [resolved];
-    const matches: string[] = [];
-    for await (const file of files) {
+    const accept = isDirectory && glob ? createPathMatcher(resolved, glob) : () => true;
+    const files = isDirectory ? filterFiles(listFiles(resolved, signal), accept) : [resolved];
+    const search = async (file: string): Promise<string[]> => {
       signal?.throwIfAborted();
-      if (isDirectory && glob && !path.matchesGlob(path.relative(resolved, file), glob)) continue;
       const bytes = await this.readRegularFile(file).catch((error: unknown) => {
         if (isDirectory) return undefined;
         throw error;
       });
-      if (!bytes || isBinary(bytes)) continue;
-      const lines = bytes.toString("utf8").split("\n");
-      for (const [index, line] of lines.entries()) {
+      if (!bytes || isBinary(bytes)) return [];
+      const label = path.relative(root, file);
+      const found: string[] = [];
+      for (const [index, line] of bytes.toString("utf8").split("\n").entries()) {
         const column = (ignoreCase ? line.toLowerCase() : line).indexOf(needle);
         if (column === -1) continue;
-        if (matches.length === MAX_GREP_MATCHES) {
-          matches.push(`[stopped after ${MAX_GREP_MATCHES} matches; narrow the search]`);
-          return { rawText: matches.join("\n"), isError: false, path: target };
-        }
-        matches.push(`${this.relativePath(file)}:${index + 1}: ${excerptAround(line, column)}`);
+        found.push(`${label}:${index + 1}: ${excerptAround(line, column)}`);
+        if (found.length > MAX_GREP_MATCHES) break;
       }
+      return found;
+    };
+    const matches: string[] = [];
+    for await (const found of mapInBatches(files, READ_CONCURRENCY, search)) {
+      matches.push(...found);
+      if (matches.length <= MAX_GREP_MATCHES) continue;
+      matches.length = MAX_GREP_MATCHES;
+      matches.push(`[stopped after ${MAX_GREP_MATCHES} matches; narrow the search]`);
+      break;
     }
     return { rawText: matches.join("\n") || "No matches found.", isError: false, path: target };
   }
@@ -869,14 +994,15 @@ export class CodingTools {
     const resolved = this.resolvePath(target);
     await this.authorize("glob", target, "List workspace files", args);
     if (!(await stat(resolved)).isDirectory()) throw new ToolInputError("path is not a directory");
+    const root = this.resolvePath(".");
+    const accept = createPathMatcher(resolved, pattern);
     const found: string[] = [];
-    for await (const file of walkFiles(resolved, signal)) {
-      if (!path.matchesGlob(path.relative(resolved, file), pattern)) continue;
+    for await (const file of filterFiles(listFiles(resolved, signal), accept)) {
       if (found.length === MAX_GLOB_RESULTS) {
         found.push(`[stopped after ${MAX_GLOB_RESULTS} files; narrow the pattern]`);
         break;
       }
-      found.push(this.relativePath(file));
+      found.push(path.relative(root, file));
     }
     return { rawText: found.join("\n") || "No files matched.", isError: false, path: target };
   }
