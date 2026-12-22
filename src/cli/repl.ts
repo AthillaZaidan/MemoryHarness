@@ -286,9 +286,9 @@ function createAdapter(request: CreateLaneRequest, endpoint: string | undefined)
         supportsImages: () => ollamaSupportsImages(endpoint ?? ollamaBaseUrl(), modelId),
       });
     case "claude-cli":
-      return createClaudeCliAdapter({ cwd: store.projectRoot, modelId });
+      return createClaudeCliAdapter({ cwd: store.projectRoot, modelId, store });
     case "agy-cli":
-      return createAgyCliAdapter({ cwd: store.projectRoot, modelId });
+      return createAgyCliAdapter({ cwd: store.projectRoot, modelId, store });
   }
 }
 
