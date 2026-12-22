@@ -16,6 +16,7 @@ const CANCEL_KEYS: ReadonlySet<string> = new Set(["\x03", "\x04", "\x1b"]);
 const OUTCOMES: Readonly<Record<PermissionDecision, string>> = {
   allow: "allowed once",
   allow_session: "allowed for this session",
+  allow_project: "always allowed in this project",
   deny: "denied",
 };
 

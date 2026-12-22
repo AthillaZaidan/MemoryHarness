@@ -585,6 +585,8 @@ export interface DeltaPayload {
 
 export type PermissionMode = "ask" | "auto-read" | "allow-session" | "yolo";
 
+export type PermissionAccess = "read" | "write" | "execute" | "network" | "external";
+
 export interface PermissionRequest {
   toolName: string;
   target: string;
@@ -592,9 +594,13 @@ export interface PermissionRequest {
   args: Record<string, unknown>;
   grantScope?: string;
   preview?: { diff: string; added: number; removed: number };
+  access?: PermissionAccess;
+  subjects?: readonly string[];
+  agent?: string;
+  signal?: AbortSignal;
 }
 
-export type PermissionDecision = "allow" | "allow_session" | "deny";
+export type PermissionDecision = "allow" | "allow_session" | "allow_project" | "deny";
 
 export interface PermissionPolicy {
   check(req: PermissionRequest): Promise<PermissionDecision>;
