@@ -706,15 +706,15 @@ describe("resume", () => {
     expect(makeLane([]).lane.estimatedTokens).toBe(expected);
   });
 
-  test("persists the endpoint across a resume", async () => {
+  test("persists the endpoint and keeps the recorded effort", async () => {
     makeLane([], { endpoint: "https://proxy.test/v1" });
     expect(records("lane_create")[0]!.endpoint).toBe("https://proxy.test/v1");
     await reopen();
-    const { lane, adapter } = makeLane([{}]);
+    const { lane, adapter } = makeLane([{}], { effort: "high" });
     expect(lane.endpoint).toBe("https://proxy.test/v1");
     await collect(lane);
     expect(adapter.requests[0]!.effort).toBe("medium");
-    expect(() => makeLane([], { modelId: "other" })).toThrow("different provider, model, or effort");
+    expect(() => makeLane([], { modelId: "other" })).toThrow("different provider or model");
   });
 });
 

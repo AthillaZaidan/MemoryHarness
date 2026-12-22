@@ -475,10 +475,9 @@ export class ApiLane implements Lane {
     if (
       existing.laneKind !== "api" ||
       existing.provider !== adapter.provider ||
-      existing.modelId !== options.modelId ||
-      existing.effort !== options.effort
+      existing.modelId !== options.modelId
     ) {
-      throw new Error(`Lane ${this.id} was created with a different provider, model, or effort`);
+      throw new Error(`Lane ${this.id} was created with a different provider or model`);
     }
     return existing;
   }
