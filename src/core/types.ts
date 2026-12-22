@@ -240,6 +240,13 @@ export interface LaneCreateRecord extends SessionRecordBase {
   endpoint?: string;
 }
 
+export interface LaneConfigRecord extends SessionRecordBase {
+  kind: "lane_config";
+  laneId: string;
+  systemPrompt: string;
+  toolsJson: string;
+}
+
 export interface LaneUpdateRecord extends SessionRecordBase {
   kind: "lane_update";
   laneId: string;
@@ -386,6 +393,7 @@ export interface EpochCompactRecord extends SessionRecordBase {
 export type SessionRecord =
   | SessionInitRecord
   | LaneCreateRecord
+  | LaneConfigRecord
   | LaneUpdateRecord
   | TurnEventRecord
   | NodeAppendRecord
