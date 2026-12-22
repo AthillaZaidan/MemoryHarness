@@ -74,7 +74,7 @@ interface CloseContext {
   nodes: readonly ContextNode[];
   files: string[] | "unknown";
   disclosure: string;
-  caveats: string[];
+  notes: string[];
 }
 
 interface ClosePlan {
@@ -101,19 +101,29 @@ function describeFold(summary: BranchFoldSummary): string {
   ].join("\n");
 }
 
-function describeCaveats(diff: SnapshotDiffResult): string[] {
+function describeNotes(diff: SnapshotDiffResult, droppedNodes: readonly ContextNode[]): string[] {
+  const userMessages = droppedNodes
+    .filter((node) => node.role === "user" && node.irView.text.trim())
+    .map((node) => node.irView.text.trim());
   return [
+    ...(userMessages.length > 0
+      ? [bulletList("User messages during the branch", userMessages)]
+      : []),
     ...(diff.unknownChanges ? ["Other file changes are unknown."] : []),
     ...(diff.caveats.length > 0 ? [`Caveats: ${diff.caveats.join(" ")}`] : []),
   ];
 }
 
-function describeFiles(diff: SnapshotDiffResult, diffRef: string | undefined): string {
+function describeFiles(
+  diff: SnapshotDiffResult,
+  diffRef: string | undefined,
+  notes: readonly string[],
+): string {
   const files = diff.changedFiles.length > 0 ? diff.changedFiles.join(", ") : "(none detected)";
   return [
     `filesChanged (NOT reverted): ${files}`,
     ...(diffRef ? [`diffArtifactRef: ${diffRef}`] : []),
-    ...describeCaveats(diff),
+    ...notes,
   ].join("\n");
 }
 
@@ -341,11 +351,11 @@ export class BranchController {
       parentId: branch.forkNodeId,
       answersToolUseId: branch.forkToolUseId,
       savePatch: true,
-      compose: ({ branchRef, diffRef, nodes, files, caveats }) => {
+      compose: ({ branchRef, diffRef, nodes, files, notes }) => {
         const text = [
           `Branch auto-folded (${reason}): ${branch.goal}`,
           summarizeBranchDeterministic(nodes, files, diffRef, branchRef),
-          ...caveats,
+          ...notes,
         ].join("\n");
         return { text, summary: text };
       },
@@ -432,14 +442,15 @@ export class BranchController {
       diffRef = patch.ref;
     }
 
+    const notes = describeNotes(diff, plan.exit === "inline" ? [] : nodes);
     const { text, summary } = plan.compose({
       branchRef: rendered.ref,
       diffRef,
       nodes,
       files:
         diff.unknownChanges && diff.changedFiles.length === 0 ? "unknown" : diff.changedFiles,
-      disclosure: describeFiles(diff, diffRef),
-      caveats: describeCaveats(diff),
+      disclosure: describeFiles(diff, diffRef, notes),
+      notes,
     });
     const toolResult: ToolResult = {
       toolUseId: plan.answersToolUseId,

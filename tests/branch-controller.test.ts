@@ -226,6 +226,19 @@ describe("branch exits", () => {
     expect(branches.exhaustedBudget).toBe("step_budget");
   });
 
+  test("carries user messages typed inside a closed branch back to trunk", async () => {
+    await enterBranch();
+    const message = tree.appendNode({
+      parentId: tree.activeHeadId,
+      irView: { role: "user", text: "also keep the API stable" },
+      provider: "sim",
+      modelId: "m",
+    });
+    tree.moveHead("active", message.nodeId, "user");
+    const outcome = await branches.discard("x");
+    expect(outcome.toolResult.content).toContain("also keep the API stable");
+  });
+
   test("discloses unknown changes", async () => {
     await enterBranch();
     snapshots.unknownChanges = true;
