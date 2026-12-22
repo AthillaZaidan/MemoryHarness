@@ -703,6 +703,7 @@ export class ReplSession {
 
   async close(): Promise<void> {
     this.screen.close();
+    for (const { lane } of this.manager.listLanes()) lane?.close?.();
     await this.store.close();
   }
 
