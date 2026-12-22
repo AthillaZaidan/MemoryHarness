@@ -1,8 +1,10 @@
+import { loadAll, type LoadMedia } from "../../core/media-store.js";
 import type {
   AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
+  MediaBlock,
   ProviderAdapter,
   ProviderProfile,
 } from "../../core/types.js";
@@ -61,29 +63,44 @@ export interface GeminiAdapterOptions {
 }
 
 interface ToolContext {
+  load: LoadMedia | undefined;
   names: ReadonlyMap<string, string>;
   wireIds: ReadonlySet<string>;
 }
 
-function collectToolContext(nodes: readonly ContextNode[]): ToolContext {
+function collectToolContext(
+  nodes: readonly ContextNode[],
+  load: LoadMedia | undefined,
+): ToolContext {
   const wireIds = nodes.flatMap((node) =>
     node.rawProviderBlocks.length > 0
       ? node.rawProviderBlocks.map((part) => asText(asObject(asObject(part)["functionCall"])["id"]))
       : (node.irView.toolCalls ?? []).map((call) => call.id),
   );
-  return { names: mapToolNames(nodes), wireIds: new Set(wireIds.filter(Boolean)) };
+  return { load, names: mapToolNames(nodes), wireIds: new Set(wireIds.filter(Boolean)) };
 }
 
-function buildParts(node: ContextNode, { names, wireIds }: ToolContext): unknown[] {
-  if (node.rawProviderBlocks.length > 0) return node.rawProviderBlocks;
-  const { text, toolCalls = [], toolResults = [] } = node.irView;
-  const parts: unknown[] = toolResults.map((result) => ({
-    functionResponse: {
-      ...(wireIds.has(result.toolUseId) ? { id: result.toolUseId } : {}),
-      name: names.get(result.toolUseId) ?? "unknown_tool",
-      response: result.isError ? { error: result.content } : { output: result.content },
-    },
+function buildMedia(media: readonly MediaBlock[] | undefined, load: LoadMedia | undefined) {
+  return loadAll(media, load).map(({ mediaType, data }) => ({
+    inlineData: { mimeType: mediaType, data },
   }));
+}
+
+function buildParts(node: ContextNode, { names, wireIds, load }: ToolContext): unknown[] {
+  if (node.rawProviderBlocks.length > 0) return node.rawProviderBlocks;
+  const { text, toolCalls = [], toolResults = [], media } = node.irView;
+  const parts: unknown[] = toolResults.map((result) => {
+    const attached = buildMedia(result.media, load);
+    return {
+      functionResponse: {
+        ...(wireIds.has(result.toolUseId) ? { id: result.toolUseId } : {}),
+        name: names.get(result.toolUseId) ?? "unknown_tool",
+        response: result.isError ? { error: result.content } : { output: result.content },
+        ...(attached.length > 0 ? { parts: attached } : {}),
+      },
+    };
+  });
+  parts.push(...buildMedia(media, load));
   if (text || (toolCalls.length === 0 && toolResults.length === 0)) parts.push({ text });
   for (const call of toolCalls) {
     parts.push({ functionCall: { id: call.id, name: call.name, args: call.args } });
@@ -153,10 +170,14 @@ export class GeminiAdapter implements ProviderAdapter {
     return estimateTokensByLength(text);
   }
 
+  supportsMedia(): boolean {
+    return true;
+  }
+
   formatRequest(params: Parameters<ProviderAdapter["formatRequest"]>[0]): AdapterRequest {
     const { maxOutputTokens } = this.options;
     const thinkingLevel = THINKING_LEVELS[params.effort];
-    const toolContext = collectToolContext(params.nodes);
+    const toolContext = collectToolContext(params.nodes, params.loadMedia);
     const body = {
       ...(params.systemPrompt
         ? { systemInstruction: { parts: [{ text: params.systemPrompt }] } }
