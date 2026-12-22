@@ -28,7 +28,7 @@ import {
 import { FileArtifactStore, sha256Hex } from "../src/core/artifact-store.js";
 import { listTrackedPids } from "../src/core/process-registry.js";
 import { FileSessionStore } from "../src/core/session-store.js";
-import type { LaneEvent, LaneTurnInput, SessionRecord } from "../src/core/types.js";
+import type { LaneEvent, LaneTurnInput, PricingTable, SessionRecord } from "../src/core/types.js";
 
 interface Script {
   messages?: (JsonObject | string)[];
@@ -493,6 +493,26 @@ describe("turn records", () => {
     });
     expect(records("usage_record")[0]!.costUsd).toBeGreaterThan(0);
     expect(lane.estimatedTokens).toBe(605);
+  });
+
+  test("a custom pricing table prices usage the vendor does not price", async () => {
+    const pricingTable: PricingTable = {
+      updatedAt: "2026-01-01",
+      currency: "USD",
+      models: {
+        "gemini-4": {
+          provider: "gemini",
+          modelId: "gemini-4",
+          inputPerMTok: 1_000,
+          outputPerMTok: 10_000,
+          cacheWrite5mPerMTok: 0,
+          cacheReadPerMTok: 100,
+          verifiedAt: "2026-01-01",
+        },
+      },
+    };
+    await collect(makeLane("agy", [{ messages: agyTurn() }], { pricingTable }).lane);
+    expect(records("usage_record")[0]!.costUsd).toBeCloseTo(0.2 + 0.09 + 0.25, 9);
   });
 
   test("agy falls back to the terminal response and usage when no steps are reported", async () => {

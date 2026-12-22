@@ -18,6 +18,7 @@ import {
   type LaneTurnInput,
   type NormalizedUsage,
   type PermissionMode,
+  type PricingTable,
   type SessionStore,
   type ToolCall,
   type ToolResult,
@@ -398,6 +399,7 @@ export interface CliLaneOptions {
   artifacts: ArtifactStore;
   binaryPath?: string;
   permissionMode?: PermissionMode;
+  pricingTable?: PricingTable;
   settings?: string | JsonObject;
   ttlMs?: number;
   contextBudgetTokens?: number;
@@ -463,7 +465,11 @@ export abstract class CliLane implements Lane {
     this.id = options.id;
     this.store = options.store;
     this.clock = options.clock ?? systemClock;
-    this.telemetry = new TelemetryTracker({ store: this.store, clock: this.clock });
+    this.telemetry = new TelemetryTracker({
+      store: this.store,
+      clock: this.clock,
+      pricingTable: options.pricingTable,
+    });
     const config = this.loadOrCreateConfig(provider);
     this.provider = config.provider;
     this.modelId = config.modelId;
