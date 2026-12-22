@@ -74,6 +74,7 @@ export interface WiredApiLaneOptions extends LaneTuning, ToolTuning {
   modelId?: string;
   effort?: string;
   systemPrompt?: string;
+  instructions?: string;
   store?: SessionStore;
   sessionId?: string;
   baseDir?: string;
@@ -253,6 +254,12 @@ function priceWith(telemetry: TelemetryTracker) {
   };
 }
 
+function buildSystemPrompt({ systemPrompt, instructions }: WiredApiLaneOptions): string {
+  const base = systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+  const extra = instructions?.trim();
+  return extra ? `${base}\n\n${extra}` : base;
+}
+
 function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLane {
   const { adapter, clock, permissions, projectRoot } = options;
   const services = getSessionServices(store, options);
@@ -277,7 +284,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     tools,
     modelId: options.modelId ?? adapter.profile.modelId,
     effort: options.effort ?? DEFAULT_EFFORT,
-    systemPrompt: options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+    systemPrompt: buildSystemPrompt(options),
     ttlMs: options.ttlMs,
     contextBudgetTokens: options.contextBudgetTokens,
     foldThresholdTokens: options.foldThresholdTokens,

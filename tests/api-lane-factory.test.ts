@@ -236,6 +236,21 @@ describe("non-git workspace", () => {
     expect(records("lane_create").map((record) => record.laneId)).toEqual(["lane_1", "lane_2"]);
   });
 
+  test("appends instructions once and keeps them fixed for the life of the lane", async () => {
+    wire([says("one"), says("two")], { systemPrompt: "base", instructions: "\nUse tabs.\n" });
+    await run();
+    await run();
+    expect(requests.map((request) => request.systemPrompt)).toEqual(
+      Array(2).fill("base\n\nUse tabs."),
+    );
+    await wired.store.close();
+    wire([says("three")], { systemPrompt: "base", instructions: "Use spaces." });
+    await run();
+    expect(requests[0]!.systemPrompt).toBe("base\n\nUse tabs.");
+    wire([], { store: wired.store, laneId: "plain", systemPrompt: "base", instructions: "  " });
+    expect(records("lane_create").at(-1)!.systemPrompt).toBe("base");
+  });
+
   test("releases the session lock when wiring fails", async () => {
     await wire([]).store.close();
     expect(() => wire([], { effort: "low" })).toThrow("different provider, model, or effort");
