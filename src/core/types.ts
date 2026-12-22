@@ -212,8 +212,15 @@ export interface SnapshotDiffResult {
   caveats: string[];
 }
 
+export interface RestoreResult {
+  restored: string[];
+  skipped: { path: string; reason: string }[];
+  hasUnknownChanges: boolean;
+}
+
 export interface SnapshotService {
   capture(label: string): Promise<SnapshotEntry>;
+  restore?(fromSnapshotId: string, toSnapshotId: string): Promise<RestoreResult>;
   diff(
     entrySnapshotId: string,
     exitSnapshotId: string,
