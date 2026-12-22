@@ -25,18 +25,30 @@ test("exports every public class and function", () => {
     "WorkspaceSnapshotService",
     "createWiredApiLane",
     "executeUnfold",
+    "findLatestSession",
     "formatEvalReportMarkdown",
     "getSessionServices",
+    "killAllChildProcesses",
+    "listSessions",
+    "listTrackedPids",
+    "loadConfig",
+    "loadInstructions",
     "loadPricingTable",
+    "registerChildProcess",
+    "repairCorruptLog",
+    "runDoctor",
     "runEvalSuite",
     "summarizeBranchDeterministic",
     "summarizeEpochDeterministic",
+    "terminateAllChildProcesses",
     "totalInputTokens",
+    "unregisterChildProcess",
   ] as const;
   for (const name of functions) expect(harness[name]).toBeFunction();
   expect(Object.entries(harness).filter(([, value]) => value === undefined)).toEqual([]);
   expect(harness.SCHEMA_VERSION).toBe(1);
   expect(harness.EVAL_ARMS).toEqual(["A", "B1", "B2", "B3"]);
+  expect(harness.DEFAULT_OUTPUT_LIMITS).toBeObject();
   expect(harness.SCENARIO_IDS).toHaveLength(6);
 });
 

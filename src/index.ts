@@ -1,11 +1,19 @@
 export * from "./core/types.js";
 export {
   FileSessionStore,
+  repairCorruptLog,
   resolveSessionDir,
   SessionCorruptError,
   SessionLockedError,
   type FileSessionStoreOptions,
 } from "./core/session-store.js";
+export {
+  killAllChildProcesses,
+  listTrackedPids,
+  registerChildProcess,
+  terminateAllChildProcesses,
+  unregisterChildProcess,
+} from "./core/process-registry.js";
 export { FileArtifactStore } from "./core/artifact-store.js";
 export { WorkspaceSnapshotService } from "./core/snapshot.js";
 export { DEFAULT_UNFOLD_MAX_CHARS, executeUnfold } from "./core/unfold.js";
@@ -65,7 +73,7 @@ export {
   type WiredApiLane,
   type WiredApiLaneOptions,
 } from "./api-lane/factory.js";
-export { CORE_TOOL_DEFINITIONS } from "./api-lane/tools.js";
+export { CORE_TOOL_DEFINITIONS, DEFAULT_OUTPUT_LIMITS } from "./api-lane/tools.js";
 export { AnthropicAdapter, type AnthropicAdapterOptions } from "./api-lane/adapters/anthropic.js";
 export { GeminiAdapter, type GeminiAdapterOptions } from "./api-lane/adapters/gemini.js";
 export {
@@ -83,6 +91,20 @@ export { MissingApiKeyError, ProviderHttpError } from "./api-lane/adapters/share
 export { ClaudeCliLane, type ClaudeCliLaneOptions } from "./cli-lane/claude-cli-lane.js";
 export { AgyCliLane, type AgyCliLaneOptions } from "./cli-lane/agy-cli-lane.js";
 export { CliBinaryNotFoundError, type CliLaneOptions } from "./cli-lane/cli-runner.js";
+export { loadConfig, type LoadConfigOptions, type LoadedConfig } from "./cli/config.js";
+export { runDoctor, type DoctorOptions, type DoctorReport } from "./cli/doctor.js";
+export {
+  loadInstructions,
+  type LoadInstructionsOptions,
+  type WorkspaceInstructions,
+} from "./cli/instructions.js";
+export {
+  findLatestSession,
+  listSessions,
+  readSessionRecords,
+  type SessionScanOptions,
+  type SessionSummary,
+} from "./cli/sessions.js";
 export {
   formatEvalReportMarkdown,
   runEvalSuite,

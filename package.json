@@ -4,9 +4,21 @@
   "type": "module",
   "private": true,
   "bin": {
-    "mh": "./src/cli/index.ts"
+    "mh": "./dist/cli/index.js"
   },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "start": "bun run src/cli/index.ts",
