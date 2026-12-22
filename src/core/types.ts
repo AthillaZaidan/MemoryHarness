@@ -43,6 +43,14 @@ export interface ToolCall {
   args: Record<string, unknown>;
 }
 
+export interface MediaBlock {
+  ref: string;
+  mediaType: string;
+  bytes: number;
+  name?: string;
+  pages?: number;
+}
+
 export interface ToolResult {
   toolUseId: string;
   content: string;
@@ -52,6 +60,7 @@ export interface ToolResult {
   bytes?: number;
   lines?: number;
   startLine?: number;
+  media?: MediaBlock[];
 }
 
 export type MessageRole = "system" | "developer" | "user" | "assistant" | "tool";
@@ -61,6 +70,7 @@ export interface CanonicalMessageView {
   text: string;
   toolCalls?: ToolCall[];
   toolResults?: ToolResult[];
+  media?: MediaBlock[];
 }
 
 export interface ContextNode {
@@ -452,6 +462,7 @@ export interface AdapterRequest {
   forkNodeId?: string;
   serializedPayload: string;
   headers?: Record<string, string>;
+  loadMedia?: (ref: string) => string | undefined;
 }
 
 export interface AdapterResponse {
@@ -483,6 +494,7 @@ export interface ProviderAdapter {
     tools: readonly ToolDefinition[];
     nodes: readonly ContextNode[];
     forkNodeId?: string;
+    loadMedia?: (ref: string) => string | undefined;
   }): AdapterRequest;
   send(
     request: AdapterRequest,
@@ -491,11 +503,13 @@ export interface ProviderAdapter {
   ): Promise<AdapterResponse>;
   parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse;
   estimateTokens(text: string): number;
+  supportsMedia?(mediaType: string): boolean | Promise<boolean>;
   dispose?(): void;
 }
 
 export interface LaneTurnInput {
   text: string;
+  media?: MediaBlock[];
   capsuleRef?: string;
   deltaText?: string;
   changedFiles?: string[];
