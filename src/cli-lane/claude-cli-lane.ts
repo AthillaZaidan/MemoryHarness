@@ -38,6 +38,15 @@ function describeFailure(message: JsonObject): string {
   return [...new Set(causes.filter(Boolean))].join("; ");
 }
 
+function describeBinaryBlock(block: unknown): string | undefined {
+  if (!isJsonObject(block)) return undefined;
+  const source = isJsonObject(block["source"]) ? block["source"] : block;
+  if (typeof source["data"] !== "string") return undefined;
+  const kind = readText(block["type"]) ?? "binary";
+  const mediaType = readText(source["media_type"]) ?? readText(source["mimeType"]) ?? "unknown";
+  return `[${kind} omitted: ${mediaType} ${Buffer.byteLength(source["data"], "base64")} bytes]`;
+}
+
 function flattenContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return content === undefined ? "" : JSON.stringify(content);
@@ -45,7 +54,7 @@ function flattenContent(content: unknown): string {
     .map((block: unknown) =>
       isJsonObject(block) && typeof block["text"] === "string"
         ? block["text"]
-        : JSON.stringify(block),
+        : (describeBinaryBlock(block) ?? JSON.stringify(block)),
     )
     .join("\n");
 }

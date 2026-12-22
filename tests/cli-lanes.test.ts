@@ -830,6 +830,78 @@ test("each integrity warning is emitted once per unchanged state", async () => {
   expect(await warnings()).toBe(0);
 });
 
+describe("tool result size", () => {
+  const claudeResult = (content: unknown): JsonObject[] => {
+    const messages = claudeTurn();
+    messages[3] = {
+      type: "user",
+      session_id: "sess-claude",
+      message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content }] },
+    };
+    return messages;
+  };
+  const loggedResult = () => records("turn_event").find((r) => r.type === "tool_result")!;
+
+  test("base64 blocks become short placeholders", async () => {
+    const data = Buffer.alloc(30_000, 7).toString("base64");
+    const { lane } = makeLane("claude", [
+      {
+        messages: claudeResult([
+          { type: "text", text: "shot" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data } },
+          { type: "image", data, mimeType: "image/jpeg" },
+        ]),
+      },
+    ]);
+    await collect(lane);
+    expect(loggedResult().toolResult).toBe(
+      "shot\n[image omitted: image/png 30000 bytes]\n[image omitted: image/jpeg 30000 bytes]",
+    );
+    expect(artifacts.list()).toHaveLength(0);
+  });
+
+  test.each(["claude", "agy"] as const)("%s spills oversized text into an artifact", async (vendor) => {
+    const body = "é line\n".repeat(3_000);
+    const messages =
+      vendor === "claude"
+        ? claudeResult(body)
+        : agyTurn().map((message, index) =>
+            index === 5
+              ? agyStep({
+                  step_index: 2,
+                  state: "DONE",
+                  step_type: "tool",
+                  tool_info: { name: "run_command", parameters: { CommandLine: "ls" }, output: body },
+                })
+              : message,
+          );
+    const { lane } = makeLane(vendor, [{ messages }]);
+    const events = await collect(lane);
+    const [entry] = artifacts.list("output");
+    expect(await artifacts.readViewText(entry!.ref)).toBe(body);
+    expect(entry).toMatchObject(
+      vendor === "claude" ? { tool: "Read" } : { tool: "run_command", command: "ls" },
+    );
+    expect(loggedResult().artifactRefs).toEqual([entry!.ref]);
+    expect(loggedResult().toolResult!.length).toBeLessThan(2_200);
+    expect(loggedResult().toolResult).toContain(entry!.ref);
+    expect(events).toContainEqual({
+      type: "tool_result",
+      toolResult: expect.objectContaining({
+        artifactRefs: [entry!.ref],
+        bytes: Buffer.byteLength(body),
+      }),
+    });
+  });
+
+  test("a result at the limit stays inline", async () => {
+    const { lane } = makeLane("claude", [{ messages: claudeResult("x".repeat(16 * 1024)) }]);
+    await collect(lane);
+    expect(loggedResult().toolResult).toHaveLength(16 * 1024);
+    expect(artifacts.list()).toHaveLength(0);
+  });
+});
+
 test("claude captures ttft_ms from result events", async () => {
   const { lane } = makeLane("claude", [
     {

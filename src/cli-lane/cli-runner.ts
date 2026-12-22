@@ -5,6 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import { sha256Hex } from "../core/artifact-store.js";
 import { CapsuleCompiler } from "../core/capsule.js";
 import { WorkspaceSnapshotService } from "../core/snapshot.js";
+import { truncateText } from "../core/summarizer.js";
 import { TelemetryTracker } from "../core/telemetry.js";
 import {
   systemClock,
@@ -26,6 +27,8 @@ import {
 export const DEFAULT_CLI_TTL_MS = 3_600_000;
 const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
 const STDERR_TAIL_CHARS = 2_000;
+const MAX_INLINE_RESULT_BYTES = 16 * 1024;
+const SPILLED_PREVIEW_CHARS = 2_000;
 const EXIT_DRAIN_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
 const MAX_PENDING_LINES = 1_024;
@@ -429,6 +432,7 @@ export abstract class CliLane implements Lane {
   private readonly cumulativeCostBySession = new Map<string, number>();
   private readonly artifactHashes: ArtifactHashCache = new Map();
   private reportedIssues: ReadonlyMap<string, string> = new Map();
+  private readonly toolCalls = new Map<string, ToolCall>();
   private running = false;
 
   protected constructor(options: CliLaneOptions, binaryName: string, provider: string) {
@@ -490,6 +494,7 @@ export abstract class CliLane implements Lane {
       yield { type: "turn_end", stopReason, lastSeq: this.store.getLastSeq() };
     } finally {
       this.running = false;
+      this.toolCalls.clear();
       if (!settled) {
         this.recordEvent(turnId, { type: "turn_end", text: "aborted" });
         this.keepVendorSession(parser.finish().sessionId);
@@ -612,7 +617,8 @@ export abstract class CliLane implements Lane {
       for (;;) {
         const next = await messages.next();
         if (next.done) return next.value;
-        for (const item of parser.accept(next.value)) {
+        for (const parsed of parser.accept(next.value)) {
+          const item = parsed.type === "tool_result" ? await this.spillResult(parsed) : parsed;
           this.recordItem(turnId, item);
           yield item;
         }
@@ -739,11 +745,40 @@ export abstract class CliLane implements Lane {
     }
   }
 
+  private async spillResult(
+    item: Extract<CliStreamItem, { type: "tool_result" }>,
+  ): Promise<CliStreamItem> {
+    const { content, toolUseId } = item.toolResult;
+    const bytes = Buffer.byteLength(content);
+    if (bytes <= MAX_INLINE_RESULT_BYTES) return item;
+    const call = this.toolCalls.get(toolUseId);
+    const command = call?.args["command"] ?? call?.args["CommandLine"];
+    const { ref, lines } = await this.options.artifacts.writeArtifact({
+      kind: "output",
+      view: "text",
+      content,
+      tool: call?.name,
+      command: typeof command === "string" ? command : undefined,
+    });
+    const preview = truncateText(content, SPILLED_PREVIEW_CHARS);
+    return {
+      type: "tool_result",
+      toolResult: {
+        ...item.toolResult,
+        content: `${preview}\n[full output: ${ref}, ${bytes} bytes, ${lines} lines]`,
+        artifactRefs: [ref],
+        bytes,
+        lines,
+      },
+    };
+  }
+
   private recordItem(turnId: string, item: CliStreamItem): void {
     if (item.type === "text") {
       this.recordEvent(turnId, { type: "assistant_text", text: item.text });
     } else if (item.type === "tool_call") {
       const { id, name, args } = item.toolCall;
+      this.toolCalls.set(id, item.toolCall);
       this.recordEvent(turnId, {
         type: "tool_call",
         toolName: name,
@@ -751,12 +786,13 @@ export abstract class CliLane implements Lane {
         toolArgs: args,
       });
     } else {
-      const { toolUseId, content, isError } = item.toolResult;
+      const { toolUseId, content, isError, artifactRefs } = item.toolResult;
       this.recordEvent(turnId, {
         type: "tool_result",
         toolCallId: toolUseId,
         toolResult: content,
         isError,
+        artifactRefs,
       });
     }
   }
