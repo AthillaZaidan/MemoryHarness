@@ -222,6 +222,22 @@ describe("inline screen", () => {
     expect(terminal.text).toBe("partial line\n⠹ working");
   });
 
+  test("holds output while a prompt is open, then writes it in order", () => {
+    const { screen, terminal, advance } = fakeScreen(ttyCaps());
+    screen.setStatus("working");
+    screen.stream("part");
+    const release = screen.hold();
+    terminal.write("Allow? y\n");
+    screen.stream("ial");
+    screen.commit("done");
+    screen.setStatus("still working");
+    advance();
+    expect(terminal.text).toBe("part\nAllow? y\n");
+    release();
+    release();
+    expect(terminal.text).toBe("part\nAllow? y\nial\ndone\n⠙ still working");
+  });
+
   test("throttles status changes and wraps every repaint in synchronized output", () => {
     const { screen, terminal, advance } = fakeScreen(ttyCaps());
     for (let index = 0; index < 50; index += 1) screen.setStatus(`step ${index}`);

@@ -7,6 +7,7 @@ export interface Screen {
   stream(text: string): void;
   setStatus(text: string | undefined): void;
   flush(): void;
+  hold(): () => void;
   close(): void;
 }
 
@@ -44,6 +45,7 @@ export class InlineScreen implements Screen {
   private frame = 0;
   private lastPaintAt = Number.NEGATIVE_INFINITY;
   private stopSpinner: (() => void) | undefined;
+  private held: (() => void)[] | undefined;
 
   constructor(options: InlineScreenOptions) {
     this.output = options.output;
@@ -53,11 +55,13 @@ export class InlineScreen implements Screen {
   }
 
   commit(text: string): void {
+    if (this.held) return void this.held.push(() => this.commit(text));
     const separator = this.isAtLineStart ? "" : "\n";
     this.writePermanent(`${separator}${text}${text.endsWith("\n") ? "" : "\n"}`, true);
   }
 
   stream(text: string): void {
+    if (this.held) return void this.held.push(() => this.stream(text));
     if (text) this.writePermanent(text, false);
   }
 
@@ -77,8 +81,23 @@ export class InlineScreen implements Screen {
     this.paint();
   }
 
+  hold(): () => void {
+    if (this.held) throw new Error("The screen is already held");
+    this.hideStatus();
+    if (!this.isAtLineStart) this.writePermanent("\n", false);
+    const held: (() => void)[] = [];
+    this.held = held;
+    return () => {
+      if (this.held !== held) return;
+      this.held = undefined;
+      for (const write of held) write();
+      this.paint();
+    };
+  }
+
   close(): void {
     if (this.isClosed) return;
+    this.held = undefined;
     this.clearStatus();
     if (!this.isAtLineStart) this.writePermanent("\n", false);
     this.isClosed = true;
@@ -101,7 +120,7 @@ export class InlineScreen implements Screen {
   }
 
   private renderStatus(): string {
-    if (this.status === undefined || !this.isAtLineStart) return "";
+    if (this.status === undefined || !this.isAtLineStart || this.held) return "";
     const frames = this.caps.unicode ? UNICODE_FRAMES : ASCII_FRAMES;
     const spinner = frames[this.frame % frames.length]!;
     const text = truncateWidth(
@@ -128,6 +147,10 @@ export class InlineScreen implements Screen {
     this.stopSpinner?.();
     this.stopSpinner = undefined;
     this.status = undefined;
+    this.hideStatus();
+  }
+
+  private hideStatus(): void {
     if (!this.isStatusVisible) return;
     this.isStatusVisible = false;
     this.output.write(`${BEGIN_SYNC}${CLEAR_LINE}${END_SYNC}`);
