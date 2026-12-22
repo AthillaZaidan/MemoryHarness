@@ -194,7 +194,7 @@ export class GeminiAdapter implements ProviderAdapter {
         inputUncached: Math.max(0, asCount(usage["promptTokenCount"]) - cacheRead),
         cacheWrite: 0,
         cacheRead,
-        outputTokens: asCount(usage["candidatesTokenCount"]),
+        outputTokens: asCount(usage["candidatesTokenCount"]) + asCount(usage["thoughtsTokenCount"]),
         raw: payload["usageMetadata"],
       },
     };

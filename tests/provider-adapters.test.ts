@@ -69,6 +69,7 @@ describe("GeminiAdapter", () => {
           promptTokenCount: 5000,
           cachedContentTokenCount: 4096,
           candidatesTokenCount: 12,
+          thoughtsTokenCount: 30,
         },
       },
       "req_7",
@@ -79,7 +80,7 @@ describe("GeminiAdapter", () => {
       text: "hi",
       toolCalls: [{ id: "req_7_call_1", name: "grep", args: { pattern: "x" } }],
       rawProviderBlocks: parts,
-      usage: { inputUncached: 904, cacheWrite: 0, cacheRead: 4096, outputTokens: 12 },
+      usage: { inputUncached: 904, cacheWrite: 0, cacheRead: 4096, outputTokens: 42 },
     });
   });
 
