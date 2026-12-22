@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureArtifactRecorded } from "./session-store.js";
+import { ensureArtifactRecorded, visibleRecords } from "./session-store.js";
 import { truncateText } from "./summarizer.js";
 import type {
   ArtifactRegisterRecord,
@@ -256,7 +256,7 @@ async function inspectWorkspace(
   sinceSeq: number,
   persist: boolean,
 ): Promise<WorkspaceState> {
-  const records = store.getRecords();
+  const records = visibleRecords(store);
   const baseline = findBaseline(records, sinceSnapshotId, sinceSeq);
   const untracked = hasUntrackedCliActivity(records, baseline?.seq ?? sinceSeq);
   if (!baseline) return { changedFiles: untracked ? "unknown" : [], knownFiles: [] };
@@ -403,7 +403,7 @@ export class CapsuleCompiler {
     workspace: WorkspaceState,
     modelSection?: ModelSection,
   ): { facts: CapsuleFacts; text: string } {
-    const records = store.getRecords();
+    const records = visibleRecords(store);
     const registered = indexArtifacts(records);
     const closes = records.filter(isKind("branch_close"));
     const messages = listUserMessages(records);
@@ -442,7 +442,7 @@ export class CapsuleCompiler {
     workspace: WorkspaceState,
     toSeq: number,
   ): DeltaPayload {
-    const all = store.getRecords();
+    const all = visibleRecords(store);
     const recent = all.filter(
       (record) =>
         record.seq > sinceSeq && !("laneId" in record && excludeLaneIds.includes(record.laneId)),
