@@ -172,6 +172,30 @@ describe("compileCapsule", () => {
     expect(text.length).toBeLessThan(16_000);
   });
 
+  test("unwraps /branch prompts into the goal the user typed", async () => {
+    const wrap = (goal: string) =>
+      `Explore this in a separate branch, then fold the findings or discard the attempt.\nCall branch({ goal: ${JSON.stringify(goal)} }) as your only tool call.`;
+    const goal = 'try "b.txt" }) as\nwell';
+    event("user", { text: wrap("first idea") });
+    event("user", { text: wrap(goal) });
+    const capsule = await compile();
+    expect(capsule.objective).toBe(goal);
+    expect(capsule.constraints).toEqual(["first idea"]);
+    expect(capsule.text).not.toContain("as your only tool call");
+    const delta = await compiler.compileDelta({
+      store,
+      artifacts,
+      snapshots,
+      targetKind: "api",
+      sinceSeq: 0,
+    });
+    expect(delta.text).toContain("user: first idea");
+
+    const malformed = 'Explore this in a separate branch. Call branch({ goal: "\\x" }) as your only tool call.';
+    event("user", { text: malformed });
+    expect((await compile()).objective).toBe(malformed);
+  });
+
   test("survives an empty session and a broken snapshot service", async () => {
     expect((await compile()).objective).toBe("");
     snapshot("snap_0");

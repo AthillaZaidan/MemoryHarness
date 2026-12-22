@@ -33,6 +33,8 @@ const MAX_MODEL_ITEMS = 8;
 
 const CONSTRAINT_RE =
   /\b(?:must|never|always|only|don'?t|do not|avoid|without|required?|keep|ensure|constraint|jangan|harus|wajib)\b/i;
+const BRANCH_PROMPT_RE =
+  /^Explore this in a separate branch\b[\s\S]*\bCall branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 const LEDGER_REF_RE =
   /(?<![\w/\\])((?:out|br|cap|ep)_\d+)(?!\w|\.\w)(\s*[:,(]?\s*(?:#?L|lines?\s+)\d+(?:\s*[-–]\s*L?\d+)?\)?|:\d+(?:-\d+)?)?/gi;
 
@@ -84,11 +86,21 @@ function keepLatest(items: readonly string[], limit: number): string[] {
   return omitted > 0 ? [`(${omitted} earlier omitted)`, ...items.slice(-limit)] : [...items];
 }
 
+function extractRequest(text: string): string {
+  const quotedGoal = BRANCH_PROMPT_RE.exec(text)?.[1];
+  if (quotedGoal === undefined) return text;
+  try {
+    return String(JSON.parse(quotedGoal)).trim() || text;
+  } catch {
+    return text;
+  }
+}
+
 function listUserMessages(records: readonly SessionRecord[]): string[] {
   return records
     .filter(isKind("turn_event"))
     .filter((event) => event.type === "user" && !event.text?.startsWith(HARNESS_TEXT_PREFIX))
-    .map((event) => event.text?.trim() ?? "")
+    .map((event) => extractRequest(event.text?.trim() ?? ""))
     .filter(Boolean);
 }
 
@@ -440,9 +452,8 @@ export class CapsuleCompiler {
     const closes = recent.filter(isKind("branch_close"));
     const branchCloses = [...describeFolds(closes), ...describeDiscards(closes)];
     const conversation = recent.filter(isKind("turn_event")).flatMap((event) => {
-      if (event.type === "user" && listUserMessages([event]).length > 0) {
-        return [`user: ${truncateText(event.text!.trim(), MAX_CONSTRAINT_MESSAGE_CHARS)}`];
-      }
+      const [request] = listUserMessages([event]);
+      if (request) return [`user: ${truncateText(request, MAX_CONSTRAINT_MESSAGE_CHARS)}`];
       return event.type === "assistant_text" && event.text?.trim()
         ? [`assistant: ${truncateText(event.text.trim(), MAX_ASSISTANT_CHARS)}`]
         : [];
