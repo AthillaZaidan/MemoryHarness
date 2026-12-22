@@ -385,6 +385,18 @@ describe("interrupting a prompt from the background", () => {
   });
 });
 
+describe("typing before a question", () => {
+  test("does not answer the question and is kept for the next prompt", async () => {
+    const harness = start();
+    harness.type("later\r");
+    await settle();
+    const answer = harness.controller.ask("which? ");
+    harness.type("2\r");
+    expect(await answer).toBe("2");
+    expect(await harness.controller.read("> ")).toBe("later");
+  });
+});
+
 describe("permission prompt", () => {
   const request: PermissionRequest = {
     toolName: "run_shell",

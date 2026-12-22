@@ -93,9 +93,9 @@ class TerminalInputFilter extends Transform {
     return this;
   }
 
-  setMode(mode: FilterMode): void {
+  setMode(mode: FilterMode, { usesTypeAhead = false } = {}): void {
     this.mode = mode;
-    if (mode !== "line" || !this.typeAhead) return;
+    if (!usesTypeAhead || !this.typeAhead) return;
     const { typeAhead } = this;
     this.typeAhead = "";
     this.accept(typeAhead);
@@ -424,7 +424,7 @@ class ReadlineInputController implements InputController {
       }
     }
     this.showPrompt(waiter.parts.length > 0 ? waiter.continuationPrompt : waiter.prompt);
-    this.filter?.setMode("line");
+    this.filter?.setMode("line", { usesTypeAhead: waiter.kind === "prompt" });
   }
 
   private showPrompt(prompt: string): void {
