@@ -169,6 +169,39 @@ describe("preview line accounting", () => {
     expectHonestCoverage(res!.content, 200);
   });
 
+  test("surfaces an error buried in a 2,000-item JSON array in the first preview", async () => {
+    const { store } = createHarness();
+    const items = Array.from({ length: 2_000 }, (_, id) => ({
+      id,
+      status: id === 1_234 ? "crashed" : "ok",
+      error: id === 1_234 ? "ECONNREFUSED: database unreachable" : null,
+      failed: id === 1_234,
+    }));
+    const [res] = await interceptToolOutputs(store, [
+      { ...base, toolName: "run_shell", command: "curl api", content: JSON.stringify(items) },
+    ]);
+    const content = res!.content;
+    const totalLines = store.get("out_1")!.lines;
+
+    expect(content).toContain("view=json_pretty");
+    expect(content).toContain("JSON array (2000 items");
+    expect(content).toContain("--- signals: 2 matches");
+    expect(content).toContain('"error": "ECONNREFUSED: database unreachable"');
+    expect(content).toContain('"id": 1234,');
+    expect(content).toContain(`--- tail (L${totalLines - 11}-${totalLines}) ---`);
+    expect(content).toContain('"id": 1999,');
+    expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(8 * 1024);
+    expectHonestCoverage(content, totalLines);
+
+    const errorLine = Number(/^L(\d+): .*ECONNREFUSED/m.exec(content)![1]);
+    const unfolded = await executeUnfold(store, {
+      ref: "out_1",
+      startLine: errorLine,
+      endLine: errorLine,
+    });
+    expect(unfolded.content).toContain("ECONNREFUSED");
+  });
+
   test("grep previews count only the matches they show", async () => {
     const { store } = createHarness();
     const lines = Array.from(

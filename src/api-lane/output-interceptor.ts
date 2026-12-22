@@ -31,10 +31,12 @@ export const DEFAULT_INTERCEPTOR_CONFIG: InterceptorConfig = {
 };
 
 const SIGNAL_RE = /error|fatal|panic|exception|traceback|assert|fail/i;
+const EMPTY_JSON_VALUE_RE = /: (?:null|false|0|""|\[\]|\{\}),?$/;
 const BINARY_PROBE_BYTES = 8 * 1024;
 const HEAD_LINES = 30;
 const TAIL_LINES = 60;
 const JSON_HEAD_LINES = 12;
+const JSON_TAIL_LINES = 12;
 const READ_FILE_HEAD_LINES = 80;
 const GREP_HEAD_LINES = 40;
 const SIGNAL_CONTEXT_LINES = 3;
@@ -175,6 +177,14 @@ function clipLineAtSignal(lineNum: number, lineText: string, maxChars?: number):
   return clipLine(lineNum, lineText, Math.max(0, matchAt - lead), maxChars);
 }
 
+function isTextSignal(line: string): boolean {
+  return SIGNAL_RE.test(line);
+}
+
+function isJsonSignal(line: string): boolean {
+  return SIGNAL_RE.test(line) && !EMPTY_JSON_VALUE_RE.test(line);
+}
+
 interface SignalCluster {
   startLine: number;
   endLine: number;
@@ -186,6 +196,7 @@ function findSignalClusters(
   lines: readonly string[],
   headEnd: number,
   tailStart: number,
+  isSignal: (line: string) => boolean,
 ): { totalMatches: number; selected: SignalCluster[] } {
   const bySignature = new Map<string, SignalCluster[]>();
   const orderedFirst: SignalCluster[] = [];
@@ -194,7 +205,7 @@ function findSignalClusters(
   for (let i = 0; i < lines.length; i += 1) {
     const lineNum = i + 1;
     const text = lines[i]!;
-    if (!SIGNAL_RE.test(text)) {
+    if (!isSignal(text)) {
       continue;
     }
     totalMatches += 1;
@@ -402,7 +413,7 @@ function fitSummary(summary: string, budgetBytes: number): string {
 interface PreviewLayout {
   headLines: number;
   tailLines: number;
-  showSignals: boolean;
+  isSignal?: (line: string) => boolean;
   intro?: string;
   describeHead: (lastLine: number) => string;
   describeAfter?: (lastHeadLine: number) => string;
@@ -436,7 +447,6 @@ function readFileLayout(
   return {
     headLines: READ_FILE_HEAD_LINES,
     tailLines: 0,
-    showSignals: false,
     describeHead: (lastLine) => {
       const fileLines = offset > 0 ? ` file lines ${offset + 1}-${offset + lastLine}` : "";
       return `--- head (L1-${lastLine})${fileLines} ---`;
@@ -467,8 +477,8 @@ function selectLayout(params: {
   if (view === "json_pretty") {
     return {
       headLines: JSON_HEAD_LINES,
-      tailLines: 0,
-      showSignals: false,
+      tailLines: JSON_TAIL_LINES,
+      isSignal: isJsonSignal,
       intro: `--- json outline ---\n${fitSummary(buildJsonOutline(viewText), budgetBytes)}`,
       describeHead,
     };
@@ -481,12 +491,11 @@ function selectLayout(params: {
     return {
       headLines: GREP_HEAD_LINES,
       tailLines: 0,
-      showSignals: false,
       describeHead: (lastLine) => `--- first matches (L1-${lastLine}) ---`,
       describeAfter: () => fileSummary,
     };
   }
-  return { headLines: HEAD_LINES, tailLines: TAIL_LINES, showSignals: true, describeHead };
+  return { headLines: HEAD_LINES, tailLines: TAIL_LINES, isSignal: isTextSignal, describeHead };
 }
 
 function renderPreviewBody(
@@ -607,8 +616,13 @@ function composePreview(params: {
   const headShare = layout.tailLines > 0 ? RESERVED_HEAD_SHARE : 1;
   const headEnd = extendHead(usedBytes + Math.floor(available * headShare));
 
-  if (layout.showSignals) {
-    const { totalMatches, selected } = findSignalClusters(lines, headEnd, tailStart);
+  if (layout.isSignal !== undefined) {
+    const { totalMatches, selected } = findSignalClusters(
+      lines,
+      headEnd,
+      tailStart,
+      layout.isSignal,
+    );
     signalMatches = totalMatches;
     const matchShare = Math.floor((budgetBytes - usedBytes) / Math.max(1, selected.length));
     const shown = selected.filter(({ matchLine }) => {
