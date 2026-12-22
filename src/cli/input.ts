@@ -39,6 +39,7 @@ export interface InputControllerOptions {
 export interface ReadOptions {
   signal?: AbortSignal;
   continuationPrompt?: string;
+  keepDraft?: boolean;
 }
 
 export interface InputController {
@@ -48,6 +49,7 @@ export interface InputController {
   readKey(signal?: AbortSignal): Promise<string | undefined>;
   drain(): Promise<void>;
   takeQueuedLines(): string[];
+  interject<T>(run: () => Promise<T>): Promise<T>;
   redraw(): void;
   close(): void;
 }
@@ -97,6 +99,10 @@ class TerminalInputFilter extends Transform {
     const { typeAhead } = this;
     this.typeAhead = "";
     this.accept(typeAhead);
+  }
+
+  prepend(draft: string): void {
+    this.typeAhead = `${draft}${this.typeAhead}`;
   }
 
   takeLines(cleanPaste: (text: string) => string): string[] {
@@ -214,6 +220,7 @@ interface Waiter {
   prompt: string;
   continuationPrompt: string;
   parts: string[];
+  isCancelled?: boolean;
   settle(value: string | undefined): void;
 }
 
@@ -292,8 +299,37 @@ class ReadlineInputController implements InputController {
   }
 
   read(prompt: string, options: ReadOptions = {}): Promise<string | undefined> {
-    const { signal, continuationPrompt = "... " } = options;
-    return this.wait("prompt", prompt, continuationPrompt, signal);
+    const { signal, continuationPrompt = "... ", keepDraft = false } = options;
+    if (!keepDraft || !signal) return this.wait("prompt", prompt, continuationPrompt, signal);
+    const pending = this.wait("prompt", prompt, continuationPrompt, undefined);
+    const { waiter } = this;
+    if (!waiter) return pending;
+    const cancel = (): void => {
+      waiter.isCancelled = true;
+      if (this.waiter !== waiter) return;
+      this.stashDraft(waiter);
+      waiter.settle(undefined);
+    };
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+    return pending.finally(() => signal.removeEventListener("abort", cancel));
+  }
+
+  async interject<T>(run: () => Promise<T>): Promise<T> {
+    const { waiter } = this;
+    if (waiter?.kind !== "prompt") return run();
+    this.stashDraft(waiter);
+    this.waiter = undefined;
+    this.filter?.setMode("idle");
+    try {
+      return await run();
+    } finally {
+      if (this.isClosed || waiter.isCancelled) waiter.settle(undefined);
+      else {
+        this.waiter = waiter;
+        this.start(waiter);
+      }
+    }
   }
 
   ask(question: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -320,8 +356,11 @@ class ReadlineInputController implements InputController {
 
   takeQueuedLines(): string[] {
     const lines = this.filter?.takeLines(cleanPaste) ?? [];
-    for (const line of lines) this.remember(line, line);
-    return lines;
+    return lines.map((line) => {
+      const text = this.expandPlaceholders(line);
+      this.remember(text, line);
+      return text;
+    });
   }
 
   redraw(): void {
@@ -420,9 +459,24 @@ class ReadlineInputController implements InputController {
 
   private submit(waiter: Waiter): void {
     const typed = waiter.parts.join("\n");
-    const text = typed.replace(PLACEHOLDER, (token) => this.placeholders.get(token) ?? token);
+    const text = this.expandPlaceholders(typed);
     this.remember(text, typed);
     waiter.settle(text);
+  }
+
+  private expandPlaceholders(typed: string): string {
+    return typed.replace(PLACEHOLDER, (token) => this.placeholders.get(token) ?? token);
+  }
+
+  private stashDraft(waiter: Waiter): void {
+    const { rl, filter } = this;
+    if (!this.isInteractive) return;
+    const draft = [...waiter.parts, rl.line].join("\n");
+    waiter.parts = [];
+    rl.write(null, { ctrl: true, name: "e" });
+    rl.write(null, { ctrl: true, name: "u" });
+    this.options.output.write("\r\x1b[J");
+    if (draft) filter?.prepend(draft);
   }
 
   private remember(text: string, typed: string): void {
