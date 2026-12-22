@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   createReadStream,
+  ftruncateSync,
   openSync,
   renameSync,
   writeSync,
@@ -27,6 +28,7 @@ import {
   assertWritableWorkspacePath,
   sanitizeShellEnv,
 } from "../core/permissions.js";
+import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import type {
   PermissionPolicy,
   PermissionRequest,
@@ -37,6 +39,8 @@ import type {
 export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
 export const MAX_SHELL_TIMEOUT_MS = 600_000;
 export const SHELL_CAPTURE_CAP_BYTES = 10 * 1024 * 1024;
+const CAPTURE_HEAD_FRACTION = 0.2;
+const CAPTURE_NOTE_RESERVE_BYTES = 1024;
 const MAX_READ_BYTES = 10 * 1024 * 1024;
 const MAX_GREP_MATCHES = 5_000;
 const MAX_GLOB_RESULTS = 5_000;
@@ -890,6 +894,104 @@ function excerptAround(line: string, matchIndex: number): string {
   return `[chars ${start}+ of ${line.length}] ${window.replace(/[\uD800-\uDBFF]$/, "")}`;
 }
 
+function writeFully(fd: number, content: Uint8Array, position: number): void {
+  let offset = 0;
+  while (offset < content.length) {
+    offset += writeSync(fd, content, offset, content.length - offset, position + offset);
+  }
+}
+
+const isContinuationByte = (byte: number | undefined): boolean =>
+  byte !== undefined && (byte & 0xc0) === 0x80;
+
+function dropPartialFirstCharacter(content: Buffer): Buffer {
+  let start = 0;
+  while (start < 3 && isContinuationByte(content[start])) start += 1;
+  return content.subarray(start);
+}
+
+function dropPartialLastCharacter(content: Buffer): Buffer {
+  let lead = content.length - 1;
+  while (lead >= 0 && content.length - lead < 4 && isContinuationByte(content[lead])) lead -= 1;
+  const byte = content[lead];
+  if (byte === undefined || byte < 0xc0) return content;
+  const expected = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2;
+  return content.length - lead < expected ? content.subarray(0, lead) : content;
+}
+
+class HeadTailCapture {
+  private readonly fd: number | undefined;
+  private readonly headCapacity: number;
+  private readonly tailCapacity: number;
+  private readonly head: Buffer[] = [];
+  private headBytes = 0;
+  private ring: Buffer | undefined;
+  private tailBytes = 0;
+
+  constructor(capBytes: number, fd: number | undefined) {
+    const usable = Math.max(0, capBytes - Math.min(CAPTURE_NOTE_RESERVE_BYTES, capBytes >> 1));
+    this.fd = fd;
+    this.headCapacity = Math.floor(capBytes * CAPTURE_HEAD_FRACTION);
+    this.tailCapacity = Math.max(1, usable - this.headCapacity);
+  }
+
+  append(chunk: Buffer): void {
+    const written = this.headBytes + this.tailBytes;
+    const room = this.headCapacity + this.tailCapacity - written;
+    if (this.fd !== undefined && room > 0) writeFully(this.fd, chunk.subarray(0, room), written);
+    const forHead = chunk.subarray(0, this.headCapacity - this.headBytes);
+    if (forHead.length > 0) {
+      this.head.push(forHead);
+      this.headBytes += forHead.length;
+    }
+    this.appendToRing(chunk.subarray(forHead.length));
+  }
+
+  finish(describe: (droppedBytes: number) => string[]): Buffer {
+    const tail = this.readRing();
+    const droppedBytes = this.tailBytes - tail.length;
+    const kept =
+      droppedBytes > 0
+        ? this.joinAroundGap(dropPartialLastCharacter(Buffer.concat(this.head)), tail)
+        : Buffer.concat([...this.head, tail]);
+    const notes = describe(droppedBytes);
+    if (kept.length === 0 && notes.length === 0) notes.push("(no output)");
+    const separator = kept.length === 0 || kept.at(-1) === 0x0a || notes.length === 0 ? "" : "\n";
+    const output = Buffer.concat([kept, Buffer.from(`${separator}${notes.join("\n")}`)]);
+    if (this.fd !== undefined) {
+      const unchanged = droppedBytes > 0 ? 0 : kept.length;
+      ftruncateSync(this.fd, unchanged);
+      writeFully(this.fd, output.subarray(unchanged), unchanged);
+    }
+    return output;
+  }
+
+  private appendToRing(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.ring ??= Buffer.allocUnsafe(this.tailCapacity);
+    const kept = chunk.subarray(Math.max(0, chunk.length - this.tailCapacity));
+    const position = (this.tailBytes + chunk.length - kept.length) % this.tailCapacity;
+    const copied = kept.copy(this.ring, position);
+    kept.copy(this.ring, 0, copied);
+    this.tailBytes += chunk.length;
+  }
+
+  private readRing(): Buffer {
+    if (!this.ring) return Buffer.alloc(0);
+    if (this.tailBytes <= this.tailCapacity) return this.ring.subarray(0, this.tailBytes);
+    const start = this.tailBytes % this.tailCapacity;
+    return Buffer.concat([this.ring.subarray(start), this.ring.subarray(0, start)]);
+  }
+
+  private joinAroundGap(head: Buffer, rawTail: Buffer): Buffer {
+    const tail = dropPartialFirstCharacter(rawTail);
+    const omitted = this.headBytes + this.tailBytes - head.length - tail.length;
+    const lead = head.length === 0 || head.at(-1) === 0x0a ? "" : "\n";
+    const marker = `${lead}[... ${omitted} bytes of output omitted ...]\n`;
+    return Buffer.concat([head, Buffer.from(marker), tail]);
+  }
+}
+
 export class CodingTools {
   private readonly options: CodingToolsOptions;
 
@@ -1155,33 +1257,14 @@ export class CodingTools {
 
     const target = await this.options.beginShellCapture?.(command);
     const captureFd = target ? openSync(target.partialPath, "wx", 0o600) : undefined;
-    const chunks: Buffer[] = [];
-    let capturedBytes = 0;
-    let droppedBytes = 0;
     const cap = this.options.shellCaptureCapBytes ?? SHELL_CAPTURE_CAP_BYTES;
-    const capture = (chunk: Buffer): void => {
-      const kept = chunk.subarray(0, Math.max(0, cap - capturedBytes));
-      droppedBytes += chunk.length - kept.length;
-      if (kept.length === 0) return;
-      capturedBytes += kept.length;
-      chunks.push(kept);
-    };
-    let writtenChunks = 0;
-    const flush = (): void => {
-      if (captureFd === undefined) return;
-      for (; writtenChunks < chunks.length; writtenChunks += 1) {
-        const chunk = chunks[writtenChunks]!;
-        let offset = 0;
-        while (offset < chunk.length) offset += writeSync(captureFd, chunk, offset);
-      }
-    };
+    const capture = new HeadTailCapture(cap, captureFd);
 
     try {
-      const outcome = await this.spawnShell(command, cwd, timeoutMs, signal, (chunk) => {
-        capture(chunk);
-        flush();
-      });
-      const notes = [
+      const outcome = await this.spawnShell(command, cwd, timeoutMs, signal, (chunk) =>
+        capture.append(chunk),
+      );
+      const output = capture.finish((droppedBytes) => [
         ...(droppedBytes > 0
           ? [`[capture capped at ${cap / (1024 * 1024)} MB; ${droppedBytes} bytes dropped]`]
           : []),
@@ -1192,14 +1275,7 @@ export class CodingTools {
           ? [`[terminated by ${outcome.signal}]`]
           : []),
         ...(outcome.exitCode ? [`[exit code ${outcome.exitCode}]`] : []),
-      ];
-      if (chunks.length === 0 && notes.length === 0) notes.push("(no output)");
-      if (notes.length > 0) {
-        const endsCleanly = chunks.length === 0 || chunks.at(-1)!.at(-1) === 0x0a;
-        chunks.push(Buffer.from(`${endsCleanly ? "" : "\n"}${notes.join("\n")}`));
-        flush();
-      }
-      const output = Buffer.concat(chunks);
+      ]);
       if (target) renameSync(target.partialPath, target.finalPath);
       return {
         rawText: output.toString("utf8"),
@@ -1239,6 +1315,7 @@ export class CodingTools {
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
+      registerChildProcess(child.pid);
       let timedOut = false;
       let aborted = false;
       let settled = false;
@@ -1290,12 +1367,18 @@ export class CodingTools {
       if (signal?.aborted) onAbort();
       child.stdout.on("data", receive);
       child.stderr.on("data", receive);
-      child.on("error", (error) => settle(() => reject(error)));
+      child.on("error", (error) => {
+        unregisterChildProcess(child.pid);
+        settle(() => reject(error));
+      });
       child.on("exit", (exitCode, exitSignal) => {
         clearTimeout(timer);
         drainTimer = setTimeout(() => finish(exitCode, exitSignal, true), PIPE_DRAIN_GRACE_MS);
       });
-      child.on("close", (exitCode, exitSignal) => finish(exitCode, exitSignal, false));
+      child.on("close", (exitCode, exitSignal) => {
+        unregisterChildProcess(child.pid);
+        finish(exitCode, exitSignal, false);
+      });
     });
   }
 }

@@ -27,6 +27,7 @@ import {
   DenyAllPermissionPolicy,
   InteractivePermissionPolicy,
 } from "../src/core/permissions.js";
+import { listTrackedPids } from "../src/core/process-registry.js";
 import type { PermissionPolicy, PermissionRequest } from "../src/core/types.js";
 
 let base: string;
@@ -561,14 +562,62 @@ describe("run_shell", () => {
     expect(result.capture).toMatchObject({ ref: "out_1", path: finalPath, bytes: 6, lines: 1 });
   });
 
-  test("caps captured output and flags the dropped bytes", async () => {
+  test("keeps the head and tail of capped output, on disk as well", async () => {
+    const partialPath = path.join(base, "out_2.partial");
+    const finalPath = path.join(base, "out_2.txt");
     const result = await run(
       "run_shell",
-      { command: "head -c 3000000 /dev/zero | tr '\\0' x" },
-      { shellCaptureCapBytes: 1024 * 1024 },
+      { command: "echo START; head -c 3000000 /dev/zero | tr '\\0' x; echo; echo FINAL ERROR; exit 2" },
+      {
+        shellCaptureCapBytes: 1024 * 1024,
+        beginShellCapture: async () => ({ ref: "out_2", partialPath, finalPath }),
+      },
     );
-    expect(result.rawText).toContain("[capture capped at 1 MB; 1951424 bytes dropped]");
-    expect(result.rawText.length).toBeLessThan(1024 * 1024 + 200);
+    const { rawText } = result;
+    const marker = /x\n\[\.\.\. (\d+) bytes of output omitted \.\.\.\]\nx/.exec(rawText)!;
+    expect(rawText).toStartWith("START\nxxx");
+    expect(marker.index).toBe(Math.floor(1024 * 1024 * 0.2) - 1);
+    expect(Number(marker[1])).toBe(3_000_019 - (1024 * 1024 - 1024));
+    expect(rawText).toMatch(
+      /x\nFINAL ERROR\n\[capture capped at 1 MB; \d+ bytes dropped\]\n\[exit code 2\]$/,
+    );
+    expect(Buffer.byteLength(rawText)).toBeLessThanOrEqual(1024 * 1024);
+    expect(readFileSync(finalPath, "utf8")).toBe(rawText);
+    expect(result.capture!.bytes).toBe(Buffer.byteLength(rawText));
+  });
+
+  test("never splits a character at the cut", async () => {
+    for (const pad of ["", "a", "ab"]) {
+      const { rawText } = await run(
+        "run_shell",
+        { command: `printf '${pad}'; yes \u20ac | head -n 5000 | tr -d '\\n'` },
+        { shellCaptureCapBytes: 4_096 },
+      );
+      expect(rawText).toContain("bytes of output omitted");
+      expect(rawText).not.toContain("\uFFFD");
+    }
+  });
+
+  test("keeps ring order when output arrives in many chunks", async () => {
+    const { rawText } = await run(
+      "run_shell",
+      { command: "i=0; while [ $i -lt 3000 ]; do echo $i; i=$((i+1)); done" },
+      { shellCaptureCapBytes: 8_192 },
+    );
+    const tail = rawText.split("omitted ...]\n")[1]!.split("\n").slice(1, -1).map(Number);
+    expect(tail.at(-1)).toBe(2_999);
+    tail.forEach((value, index) => expect(value).toBe(tail[0]! + index));
+  });
+
+  test("tracks the child pid only while it runs", async () => {
+    const before = listTrackedPids();
+    const pending = run("run_shell", { command: "echo $$; sleep 0.3" });
+    await Bun.sleep(150);
+    const during = listTrackedPids().filter((pid) => !before.includes(pid));
+    const pid = Number.parseInt((await pending).rawText, 10);
+    expect(during).toContain(pid);
+    await Bun.sleep(20);
+    expect(listTrackedPids()).not.toContain(pid);
   });
 });
 
