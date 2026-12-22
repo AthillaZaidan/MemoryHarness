@@ -162,7 +162,7 @@ function describeFailure(error: unknown): string {
 }
 
 export function requestTokens(usage: NormalizedUsage): number {
-  return totalInputTokens(usage) + usage.outputTokens;
+  return usage.contextTokens ?? totalInputTokens(usage) + usage.outputTokens;
 }
 
 export class BranchController {
