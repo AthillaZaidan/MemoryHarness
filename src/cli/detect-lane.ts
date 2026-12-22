@@ -21,8 +21,25 @@ export function ollamaUrl(env: NodeJS.ProcessEnv = process.env): string {
   }
 }
 
+const OLLAMA_SHOW_TIMEOUT_MS = 3_000;
+
 export function ollamaBaseUrl(env?: NodeJS.ProcessEnv): string {
   return `${ollamaUrl(env)}/v1`;
+}
+
+export async function ollamaSupportsImages(baseUrl: string, model: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${baseUrl.replace(/\/v1\/?$/, "")}/api/show`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model }),
+      signal: AbortSignal.timeout(OLLAMA_SHOW_TIMEOUT_MS),
+    });
+    const { capabilities } = (await response.json()) as { capabilities?: unknown };
+    return Array.isArray(capabilities) && capabilities.includes("vision");
+  } catch {
+    return false;
+  }
 }
 
 export interface CommandResult {

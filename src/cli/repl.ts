@@ -58,6 +58,7 @@ import { loadConfig, PERMISSION_MODES, readPermissionRules } from "./config.js";
 import {
   detectLane,
   ollamaBaseUrl,
+  ollamaSupportsImages,
   pickOllamaModel,
   probeOllama,
   type DetectedLane,
@@ -273,6 +274,7 @@ function createAdapter(request: CreateLaneRequest, endpoint: string | undefined)
         sessionId,
         systemRole: "system",
         sendReasoningEffort: false,
+        supportsImages: () => ollamaSupportsImages(endpoint ?? ollamaBaseUrl(), modelId),
       });
     case "claude-cli":
       return createClaudeCliAdapter({ cwd: store.projectRoot, modelId });
