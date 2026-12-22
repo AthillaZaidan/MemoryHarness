@@ -34,7 +34,7 @@ Permission modes:
   ask             Ask before each edit and shell command; without a terminal, deny them
   auto-read       Read-only: deny edits and shell commands without asking
   allow-session   Approve file edits; still ask before shell commands
-  yolo            Approve everything (API lanes only)
+  yolo            Approve everything
 
 Headless options:
   -p, --print <prompt>      Print only the final answer; logs go to stderr. Piped input
