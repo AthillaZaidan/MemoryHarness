@@ -1,7 +1,7 @@
 # MemoryHarness v1 Design Specification
 
 **Date:** 2026-12-22  
-**Status:** Approved for v1 implementation (pending Opus final check)  
+**Status:** Approved for v1 implementation  
 **Runtime:** TypeScript (ESM), Bun 1.4+ primary runtime, Node 26+ compatible (`node:` stdlib APIs across `src/`)  
 **CLI Name:** `mh`
 
@@ -119,21 +119,23 @@ src/
 
 ### Frozen Contracts (`src/core/types.ts`)
 
-Before parallel implementation workers start, one scaffolding commit freezes `src/core/types.ts` with these 13 shared types/interfaces so workers integrate cleanly without drift:
+Before parallel implementation workers start, one scaffolding commit freezes `src/core/types.ts` with these shared types/interfaces so workers integrate cleanly without drift:
 
 1. `SessionRecord`: discriminated union of all `session.jsonl` record kinds (see Section 3).
-2. `ProviderAdapter`: stateless wire adapter (`formatRequest`, `parseResponse`, `estimateTokens`, `profile`) used by `ApiLane`.
-3. `NormalizedUsage`: `{ inputUncached, cacheWrite, cacheRead, outputTokens, ttftMs?, raw? }`.
-4. `LaneEvent`: streamed events emitted by `Lane.runTurn` (`text`, `tool_call`, `tool_result`, `branch_event`, `usage`, `turn_end`, `error`).
-5. `ToolDefinition`: `{ name, description, inputSchema }` serialized in deterministic key order.
-6. `ToolResult`: `{ toolUseId, content, isError, artifactRefs?, exitCode?, bytes?, lines? }`.
-7. `ArtifactStore`: `writeArtifact`, `registerExisting`, `get`, `list`, `readViewText`, `resolveSafePath`.
-8. `UnfoldResult`: `{ ref, view, totalLines, totalChars, matched, outline?, content, nextStartLine?, nextCharOffset? }`.
-9. `SnapshotService`: `capture(label)`, `diff(entrySnapshotId, exitSnapshotId)`, `listChangedFiles(sinceSnapshotId)`.
-10. `BranchState`: `{ branchId, laneId, forkNodeId, forkToolUseId, goal, entrySnapshotId, inputTokensAtFork, lastRequestTokens, stepsUsed, budget, paused }`.
-11. `Capsule`: `{ ref: "cap_N", compiledAtSeq, text, cliRenderedText?, constraints, objective, foldSummaries, negativeMemory, changedFiles, diffRef?, recentCommands, recallRefs, modelSection? }`.
-12. `DeltaPayload`: `{ sinceSeq, toSeq, text, cliRenderedText?, changedFiles, diffRef?, turnEventsCount, branchCloses, recallRefs }`.
-13. `PermissionPolicy`: `{ check(req: PermissionRequest): Promise<"allow" | "allow_session" | "deny"> }`.
+2. `SessionStore`: `{ sessionId, sessionDir, projectRoot, append, getRecords, getLastSeq, getRecordsSince, close }`.
+3. `ProviderAdapter`: wire adapter (`provider`, `profile`, `formatRequest`, `send(request, signal)`, `parseResponse`, `estimateTokens`) used by `ApiLane` (may hold simulator prefix state; owns no conversation tree).
+4. `NormalizedUsage`: `{ inputUncached, cacheWrite, cacheRead, outputTokens, ttftMs?, raw? }` plus `totalInputTokens(u) = inputUncached + cacheWrite + cacheRead`.
+5. `Lane`, `LaneTurnInput`, `Warmth`, and `LaneEvent`: streamed events emitted by `Lane.runTurn` (`text`, `tool_call`, `tool_result`, `branch_event`, `usage`, `turn_end`, `error`).
+6. `ToolDefinition`: `{ name, description, inputSchema }` serialized in deterministic key order.
+7. `ToolResult`: `{ toolUseId, content, isError, artifactRefs?, exitCode?, bytes?, lines? }`.
+8. `ArtifactStore`: `writeArtifact`, `registerExisting`, `get`, `list`, `readViewText`, `resolveSafePath`.
+9. `UnfoldArgs` & `UnfoldResult`: `{ ref, view, totalLines, totalChars, matched, outline?, content, nextStartLine?, nextCharOffset? }`.
+10. `SnapshotService`: `capture(label)`, `diff(entrySnapshotId, exitSnapshotId)`, `listChangedFiles(sinceSnapshotId)`.
+11. `BranchState`: `{ branchId, laneId, forkNodeId, forkToolUseId, goal, entrySnapshotId, inputTokensAtFork, lastRequestTokens, stepsUsed, budget, paused }`.
+12. `Capsule`: `{ ref: "cap_N", compiledAtSeq, text, cliRenderedText?, constraints, objective, foldSummaries, negativeMemory, changedFiles, diffRef?, recentCommands, recallRefs, modelSection? }`.
+13. `DeltaPayload`: `{ sinceSeq, toSeq, text, cliRenderedText?, changedFiles, diffRef?, turnEventsCount, branchCloses, recallRefs }`.
+14. `PermissionRequest` & `PermissionPolicy`: `{ check(req: PermissionRequest): Promise<"allow" | "allow_session" | "deny"> }`.
+15. `Clock`: injectable `{ now(): number }` used for deterministic TTL tests.
 
 ---
 
@@ -152,6 +154,7 @@ All session state lives outside the target repository (so raw command logs and s
     cap_1.txt            # Persisted Handoff Capsule artifact, mode 0600
   branches/
     br_1.txt             # Derived deterministic render written once at branch close (rendererVersion: 1)
+    ep_1.txt             # Derived deterministic render written on epoch compaction (rendererVersion: 1)
   git-objects/           # Separate GIT_OBJECT_DIRECTORY for side-index snapshots (0700)
   side-index             # Temporary copied GIT_INDEX_FILE used during snapshot capture
   nongit-originals/
@@ -177,9 +180,9 @@ Every line is a self-contained JSON object terminated by `\n`, carrying `{ schem
 | `branch_close` | Closes a branch (strict **commit point**) | `branchId`, `laneId`, `exit: "fold" \| "inline" \| "discard" \| "auto_folded"`, `exitSnapshotId`, `diffArtifactRef?`, `renderedRef: "br_N"`, `rendererVersion: 1`, `summary`, `reason?`, `trunkResultNodeId` |
 | `lane_switch` | Lane creation, switch, or borrow transition | `fromLaneId?`, `toLaneId`, `mode: "switch" \| "borrow" \| "return" \| "fresh_after_switch"`, `returnStrategy?: "resume_delta" \| "fresh_capsule"`, `capsuleRef?`, `lastSeenSeq`, `snapshotId` |
 | `snapshot_record` | Workspace state checkpoint | `snapshotId`, `isGitRepo`, `treeSha?`, `changedFiles?`, `nonGitBackups?: Array<{ relPath, status: "present" \| "absent", backupRelPath?, postSha256? }>` |
-| `artifact_register` | Registers `out_N`, `br_N`, or `cap_N` in ledger | `ref`, `kind: "output" \| "branch" \| "patch" \| "capsule"`, `view: "text" \| "json_pretty"`, `relPath`, `sha256`, `bytes`, `lines`, `tool?`, `command?`, `exitCode?`, `previewSent?` |
+| `artifact_register` | Registers `out_N`, `br_N`, `cap_N`, or `ep_N` in ledger | `ref`, `kind: "output" \| "branch" \| "patch" \| "capsule" \| "epoch"`, `view: "text" \| "json_pretty"`, `relPath`, `sha256`, `bytes`, `lines`, `tool?`, `command?`, `exitCode?`, `previewSent?` |
 | `usage_record` | Actual API or simulator token telemetry | `laneId`, `requestId`, `provider`, `modelId`, `inputUncached`, `cacheWrite`, `cacheRead`, `outputTokens`, `ttftMs`, `costUsd`, `avoidableMissTokens` |
-| `epoch_compact` | Explicit trunk overflow compaction boundary | `laneId`, `newEpoch`, `previousHeadNodeId`, `newRootNodeId`, `summary` |
+| `epoch_compact` | Explicit trunk overflow compaction boundary | `laneId`, `newEpoch`, `previousHeadNodeId`, `newRootNodeId`, `epochArtifactRef: "ep_N"`, `summary` |
 
 ### Durability, Write Order & Derived Files
 
@@ -189,7 +192,7 @@ Every line is a self-contained JSON object terminated by `\n`, carrying `{ schem
   2. Append `snapshot_record`
   3. Append `node_append` (trunk `tool_result` node)
   4. Append `branch_close` (**commit point**)
-  5. Append `head_move` (move `trunkHeadId` and `activeHeadId`)
+  5. Append two `head_move` records (one for `target: "trunk"`, one for `target: "active"`)
 - **fsync policy:** Call `fsync()` after `lane_create`, `lane_update`, `head_move`, `branch_close`, `lane_switch`, and `epoch_compact` records.
 - **Single-writer lock:** Acquire `session.lock` exclusively (`O_CREAT | O_EXCL`) on open; stale locks are detected by checking PID liveness before refusing or clearing with an explicit message.
 - **Derived branch files:** `session.jsonl` is the sole source of truth. `br_N.txt` is written once when a branch closes, stamped with `rendererVersion: 1`, renders spilled outputs as `out_N` references (not duplicated raw blobs), and excludes all thinking blocks and provider signatures. It is never re-rendered with a newer format so line numbers cited by the model stay stable.
@@ -228,7 +231,8 @@ Both sequences are byte-identical through assistant turn `A`. When branching exe
 Branch token size is defined explicitly as:
 
 ```text
-branchTokens = (lastBranchRequest.inputTokens + lastBranchRequest.outputTokens) - branch.inputTokensAtFork
+branchTokens = (totalInputTokens(lastBranchRequest) + lastBranchRequest.outputTokens) - branch.inputTokensAtFork
+// where totalInputTokens(u) = u.inputUncached + u.cacheWrite + u.cacheRead
 ```
 
 Before falling back to `auto_folded` on an API failure, transient errors (HTTP `429`, `5xx`, or transient network resets) are retried up to `3` bounded attempts with exponential backoff.
@@ -238,9 +242,9 @@ Every closed branch records its outcome explicitly as `exit: "fold" | "inline" |
 | Outcome | Trigger | `trunkHeadId` Move | Result Placed in Trunk |
 | :--- | :--- | :--- | :--- |
 | `fold` | Model calls `fold({ findings, rejected, evidence, openQuestions })` and `branchTokens >= foldThresholdTokens` (default `5,000`, configurable per model) | Moves to new `tool_result(call_15, F1)` node whose `parentId` is `A` | Structured summary `F1`, `branchRef: "br_N"`, harness-computed `filesChanged` + optional `diffArtifactRef` |
-| `inline` | Model calls `fold(...)` **successfully** and `branchTokens < foldThresholdTokens` | Moves to the new `tool_result` node **answering the `fold` call** (never leaves `fold` dangling) | `"Branch kept inline (<N> tokens < threshold) — now continuing on trunk."` + harness-computed `filesChanged` |
-| `discard` | Model calls `discard({ reason })` (`reason` must be non-empty) | Moves to new `tool_result(call_15, D1)` node whose `parentId` is `A` | Negative memory (`reason`), explicit `"Context discarded. Files were NOT reverted"` + `filesChanged` + patch ref `out_N` |
-| `auto_folded` | Branch hits step/token budget (default `15` steps or `40,000` tokens), user triggers `/fold` or `/discard` after Ctrl-C pause, OR branch ends on plain `end_turn` / `max_tokens` / refusal / non-retryable API error | Moves to new `tool_result(call_15, F_auto)` node whose `parentId` is `A` | Deterministic summary from `src/core/summarizer.ts` (commands run, exit codes, files changed, last assistant text, `branchRef: "br_N"`) |
+| `inline` | Model calls `fold(...)` **successfully** and `branchTokens < foldThresholdTokens` | Moves to the new `tool_result` node **answering the `fold` call** (`trunkResultNodeId` points to that node; never leaves `fold` dangling) | `"Branch kept inline (<N> tokens < threshold) — now continuing on trunk."` + harness-computed `filesChanged` |
+| `discard` | Model calls `discard({ reason })` OR user triggers `/discard <reason>` after Ctrl-C pause (`reason` must be non-empty) | Moves to new `tool_result(call_15, D1)` node whose `parentId` is `A` | Negative memory (`reason`), explicit `"Context discarded. Files were NOT reverted"` + `filesChanged` + patch ref `out_N` |
+| `auto_folded` | Branch hits step/token budget (default `15` steps or `40,000` tokens), user triggers `/fold` after Ctrl-C pause, OR branch ends on plain `end_turn` / `max_tokens` / refusal / non-retryable API error | Moves to new `tool_result(call_15, F_auto)` node whose `parentId` is `A` | Deterministic summary from `src/core/summarizer.ts` (commands run, exit codes, files changed, last assistant text, `branchRef: "br_N"`) |
 
 `inline` is **never** permitted for `discard` (failed paths must be removed to prevent self-conditioning) or `auto_folded`.
 
@@ -260,7 +264,7 @@ Every closed branch records its outcome explicitly as `exit: "fold" | "inline" |
 
 ### Trunk Overflow Path (Epoch Compaction)
 
-Epoch compaction triggers when the lane's active input tokens exceed **`lane.contextBudgetTokens`** (configurable per lane; e.g., `120,000` tokens — never 85% of a 1M window, which is too late to prevent context rot). It may run at **any point with no pending `tool_use`**: if a branch is currently open, the harness auto-folds that branch first. It appends an `epoch_compact` record carrying a deterministic + structured summary from `src/core/summarizer.ts` and starts a new root node in `newEpoch = epoch + 1`. All previous epoch nodes remain immutable in `session.jsonl` and retrievable via `unfold`.
+Epoch compaction triggers when the lane's active input tokens exceed **`lane.contextBudgetTokens`** (configurable per lane; e.g., `120,000` tokens — never 85% of a 1M window, which is too late to prevent context rot). It may run at **any point with no pending `tool_use`**: if a branch is currently open, the harness auto-folds that branch first. It renders the closing epoch's trunk nodes with the branch renderer and registers them as `ep_N` (`kind: "epoch"`, `branches/ep_N.txt`), appends an `epoch_compact` record carrying a deterministic + structured summary from `src/core/summarizer.ts` (referencing `ep_N`), and starts a new root node in `newEpoch = epoch + 1`. All previous epoch nodes remain immutable in `session.jsonl` and retrievable via `unfold({ ref: "ep_N", ... })`.
 
 ---
 
@@ -273,7 +277,7 @@ Epoch compaction triggers when the lane's active input tokens exceed **`lane.con
 - **Inline threshold:** `<= 16 KB` (~4,000 tokens) — stored inline verbatim (unless turn cap is exceeded).
 - **Preview cap:** `<= 8 KB` when spilled.
 - **Per-turn combined cap:** `32 KB` across parallel tool calls in a single turn. Before distributing preview bytes in tool-call order, the allocator reserves a **minimum `256`-byte pointer slot** per spilled call so trailing calls always carry a valid `out_N` recall pointer.
-- **Streaming disk capture:** Shell output streams directly to `outputs/out_N.txt` with a hard `10 MB` cap (excess bytes counted and flagged `[capture capped at 10 MB]`).
+- **Streaming disk capture:** Shell output streams to `outputs/out_N.partial` with a hard `10 MB` cap (excess bytes counted and flagged `[capture capped at 10 MB]`), then atomically renames to `outputs/out_N.txt` before `artifact_register`.
 - **Immutability:** The exact preview string sent to the model is saved in `artifact_register.previewSent` and in the `node_append` record. Resuming a session or switching models replays the stored string verbatim and **never** regenerates previews.
 
 ### Unified Artifact View (`text` | `json_pretty`)
@@ -306,11 +310,11 @@ recall: unfold({ ref: "out_12", pattern: "..." | startLine: N, endLine: M | char
 
 ### Unified `unfold` Tool
 
-Both spilled outputs (`out_N`), capsules (`cap_N`), and closed branches (`br_N`, rendered as deterministic line-numbered UTF-8 text) share one tool schema and reader:
+Both spilled outputs (`out_N`), capsules (`cap_N`), closed branches (`br_N`), and compacted epochs (`ep_N`), rendered as deterministic line-numbered UTF-8 text, share one tool schema and reader:
 
 ```ts
 type UnfoldArgs = {
-  ref: string;          // Ledger ID only: "out_12", "br_1", or "cap_1"
+  ref: string;          // Ledger ID only: "out_12", "br_1", "cap_1", or "ep_1"
   pattern?: string;     // Literal substring match (case-insensitive) in v1 (prevents ReDoS)
   startLine?: number;   // 1-indexed inclusive in artifact's recorded view
   endLine?: number;     // 1-indexed inclusive in artifact's recorded view
@@ -434,7 +438,7 @@ A switch must succeed even when the outgoing model is unavailable or rate-limite
 - **Torn JSONL line:** On load, if the final line of `session.jsonl` lacks a trailing `\n` — **even if it parses as valid JSON** — truncate it back to the last `\n` and log a recovery notice.
 - **Active-head-only repair:** Inspect **only the active-head path** for dangling `tool_use` nodes. Never repair closed branches, and never repair trunk's `A(branch)` node while a branch is open.
 - **Commit-point replay:**
-  - If `branch_close` exists without a matching `head_move`, replay the `head_move` to `trunkResultNodeId`.
+  - If `branch_close` exists without matching `head_move` records for `trunk` and/or `active`, replay whichever `head_move` is missing to `trunkResultNodeId`.
   - If a trunk result `node_append` exists without a matching `branch_close`, ignore it (the branch remains open).
 - **Dangling `tool_use` on active head:** Inject a synthetic `is_error: true` `tool_result` stating `"Process interrupted before tool outcome was recorded; state is unknown."` Never re-execute side-effecting tools automatically.
 - **API / CLI failures:** Missing API keys, missing CLI binaries on `PATH`, non-zero subprocess exits, and rate limits surface structured error events. Rate limits on an outgoing lane still allow switching via the deterministic `CapsuleCompiler`.
@@ -461,7 +465,7 @@ A switch must succeed even when the outgoing model is unavailable or rate-limite
 
 | ID | Scenario | Notes & Measures |
 | :--- | :--- | :--- |
-| `S1` | Explore-then-fold sweep (`P=50k`, `D ∈ {2k, 10k, 40k}`, later requests `∈ {1, 5, 20, 50}`) | Overrides `foldThresholdTokens = 0` and `budget.maxTokens = 100_000` so 2k folds and 40k stays open. Measures empirical USD break-even surface vs theoretical formula. |
+| `S1` | Explore-then-fold sweep (`P=50k`, `D ∈ {2k, 10k, 40k}`, later requests `∈ {1, 5, 20, 50}`) | Overrides `foldThresholdTokens = 0`, `budget.maxTokens = 100_000`, and `budget.maxSteps = 100` so 2k folds and 40k stays open. Measures empirical USD break-even surface vs theoretical formula. |
 | `S2` | Failed fix + `discard` (branch edits 2 files + installs dep, then discards) | Disclosure verifies tracked/untracked edits (gitignored `node_modules` is not expected in snapshot disclosure). Measures stale-belief handling & hidden tests. |
 | `S3` | 5,000-line test log with root cause at random middle line + 20 decoy `ERROR` lines (+ huge grep, 200 KB single-line JSON with big ints & duplicate keys, ANSI/unicode variants) | Unified-view preview recall, recovery cost, peak context. |
 | `S4` | Post-fold detail recall (10 planted facts, 3 in summary, 7 queried half via paraphrase, 2 absent facts) | Reports literal-search paraphrase recall honestly (without tuning the scenario to pass) and zero fabrication on absent facts. |
@@ -486,7 +490,7 @@ A switch must succeed even when the outgoing model is unavailable or rate-limite
 ## 10. Phased Build Order & Conditional Smoke Tests
 
 ### Phase 0 — Scaffold & Frozen Contracts
-Initialize `package.json`, `tsconfig.json`, and `src/core/types.ts` (all 13 frozen contracts) as the base commit before spawning parallel implementation workers in separate git worktrees.
+Initialize `package.json`, `tsconfig.json`, and `src/core/types.ts` (all frozen contracts) as the base commit before spawning parallel implementation workers in separate git worktrees.
 
 ### Phase 1 — Core Engine, `ApiLane`, Simulator & Eval Bench
 - **Offline gate (required before Phase 2):** Build `src/core/` (`session-store`, `artifact-store`, `unfold`, `snapshot`, `summarizer`, `permissions`, `telemetry`, `pricing.json`), `src/api-lane/` (`node-tree`, `branch-controller`, `output-interceptor`, `tools`, `agent-loop`, adapters including `cache-sim-engine` + `cache-sim`), and `src/eval/` (`conformance`, `S1–S6`, `runner`). Pass all CI conformance tests, `S1`, and `S6`.
@@ -499,7 +503,7 @@ Build `src/core/capsule.ts`, `src/core/lane-manager.ts`, `src/cli-lane/claude-cl
 ### Phase 3 — Interactive REPL CLI (`mh`)
 Build `src/cli/index.ts` exposing interactive REPL commands:
 - `/branch <goal>` (sends user prompt asking the model to invoke `branch({ goal })`)
-- `/fold`, `/discard <reason>` (closes a branch paused via Ctrl-C at harness level)
+- `/fold` (exits as `auto_folded`), `/discard <reason>` (exits as `discard`) — close a branch paused via Ctrl-C at harness level
 - `/tree`, `/unfold <ref> [query]`
 - `/switch <model|lane>`, `/borrow <model|lane> <task>`
 - `/stats` (live cache hit %, effective cost USD, avoidable misses, `lane.warmth()`)
