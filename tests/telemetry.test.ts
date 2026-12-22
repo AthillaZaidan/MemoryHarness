@@ -140,6 +140,50 @@ describe("TelemetryTracker", () => {
     expect(summary.trunkContextArea).toBe(20_000);
   });
 
+  test("prices exact ids, aliases, and dated snapshots but never sibling models", () => {
+    const tracker = new TelemetryTracker({ store: createMockStore() });
+    const priced = (modelId: string, provider?: string) =>
+      tracker.getPricingEntry(modelId, provider)?.modelId;
+    expect(priced("gpt-5-6")).toBe("gpt-5-6");
+    expect(priced("gpt-5.6")).toBe("gpt-5-6");
+    expect(priced("gpt-5-6-20261101", "openai")).toBe("gpt-5-6");
+    expect(priced("gemini-4-pro-20261101")).toBe("gemini-4-pro");
+    expect(priced("models/gemini-4")).toBe("gemini-4");
+    for (const [modelId, provider] of [
+      ["gpt-5-6-mini", "openai"],
+      ["gemini-4-flash", "gemini"],
+      ["gpt-5-6-mini-20261101", "openai"],
+      ["gpt-5-60", "openai"],
+      ["gpt-5-6-20269999", "openai"],
+      ["constructor", undefined],
+    ] as const) {
+      expect(priced(modelId, provider)).toBeUndefined();
+    }
+  });
+
+  test("keeps the trunk and branch split in a tracker created after a resume", () => {
+    const store = createMockStore();
+    const before = new TelemetryTracker({ store });
+    const record = (requestId: string, inputUncached: number, isTrunk: boolean) =>
+      before.recordUsage({
+        laneId: "lane_1",
+        requestId,
+        provider: "openai",
+        modelId: "gpt-5-6",
+        usage: { inputUncached, cacheWrite: 0, cacheRead: 0, outputTokens: 1 },
+        isTrunk,
+      });
+    expect(record("req_1", 100, true).isTrunk).toBe(true);
+    expect(record("req_2", 900, false).isTrunk).toBe(false);
+    const after = new TelemetryTracker({ store }).getSummary();
+    expect(after).toEqual(before.getSummary());
+    expect(after).toMatchObject({
+      peakTrunkContext: 100,
+      peakBranchContext: 900,
+      trunkContextArea: 100,
+    });
+  });
+
   test("throws on unknown model pricing entry", () => {
     const tracker = new TelemetryTracker({ store: createMockStore() });
     expect(() =>

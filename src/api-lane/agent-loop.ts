@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureArtifactRecorded } from "../core/session-store.js";
+import { ensureArtifactRecorded, recordsOfKind } from "../core/session-store.js";
 import { renderNodesAsBranchText, summarizeEpochDeterministic } from "../core/summarizer.js";
 import {
   RENDERER_VERSION,
@@ -734,9 +734,9 @@ export class ApiLane implements Lane {
       costUsd: 0,
       avoidableMissTokens: 0,
     };
-    const alreadyRecorded = this.store
-      .getRecords()
-      .some((record) => record.kind === "usage_record" && record.requestId === request.requestId);
+    const alreadyRecorded = recordsOfKind(this.store, "usage_record").some(
+      (record) => record.requestId === request.requestId,
+    );
     if (!alreadyRecorded) {
       this.store.append({
         kind: "usage_record",
@@ -751,6 +751,7 @@ export class ApiLane implements Lane {
         ttftMs: usage.ttftMs ?? 0,
         costUsd: price.costUsd,
         avoidableMissTokens: price.avoidableMissTokens,
+        isTrunk: request.forkNodeId === undefined,
       });
     }
     return { type: "usage", usage, ...price };

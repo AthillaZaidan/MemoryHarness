@@ -300,6 +300,7 @@ describe("branching", () => {
         renderedRef: "br_1",
       },
     ]);
+    expect(records("usage_record").map((r) => r.isTrunk)).toEqual([true, false, false, true]);
     const [, inside, , after] = adapter.requests;
     expect(inside!.forkNodeId).toBe(inside!.nodes[1]!.nodeId);
     expect(after!.forkNodeId).toBeUndefined();

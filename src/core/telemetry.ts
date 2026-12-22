@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { recordsOfKind } from "./session-store.js";
 import {
   type Clock,
   type NormalizedUsage,
@@ -11,6 +12,16 @@ import {
 } from "./types.js";
 
 const DEFAULT_PRICING_URL = new URL("./pricing.json", import.meta.url);
+
+const MODEL_ALIASES: Readonly<Record<string, string>> = {
+  "claude-sonnet-5.6": "claude-sonnet-5-6",
+  "claude-opus-5.6": "claude-opus-5-6",
+  "gpt-5.6": "gpt-5-6",
+  "models/gemini-4": "gemini-4",
+  "models/gemini-4-pro": "gemini-4-pro",
+};
+
+const DATE_SUFFIX = /-20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/;
 
 let cachedDefaultPricing: PricingTable | null = null;
 
@@ -163,7 +174,6 @@ export class TelemetryTracker {
   private readonly store: SessionStore;
   private readonly pricingTable: PricingTable;
   private readonly clock: Clock;
-  private readonly trunkByRequestId = new Map<string, boolean>();
 
   constructor(options: TelemetryTrackerOptions) {
     this.store = options.store;
@@ -171,21 +181,14 @@ export class TelemetryTracker {
     this.clock = options.clock ?? systemClock;
   }
 
-  getPricingEntry(modelId: string, provider?: string): PricingEntry | undefined {
-    const exact = this.pricingTable.models[modelId];
-    if (exact !== undefined) {
-      return exact;
-    }
-    if (provider !== undefined) {
-      for (const entry of Object.values(this.pricingTable.models)) {
-        if (entry.provider === provider && modelId.startsWith(entry.modelId)) {
-          return entry;
-        }
-      }
-    }
-    for (const entry of Object.values(this.pricingTable.models)) {
-      if (modelId.startsWith(entry.modelId)) {
-        return entry;
+  getPricingEntry(modelId: string, _provider?: string): PricingEntry | undefined {
+    const { models } = this.pricingTable;
+    for (const candidate of [modelId, modelId.replace(DATE_SUFFIX, "")]) {
+      const canonical = Object.hasOwn(MODEL_ALIASES, candidate)
+        ? MODEL_ALIASES[candidate]!
+        : candidate;
+      for (const id of [candidate, canonical]) {
+        if (Object.hasOwn(models, id)) return models[id];
       }
     }
     return undefined;
@@ -211,9 +214,6 @@ export class TelemetryTracker {
       cacheWriteTtl: params.cacheWriteTtl,
       timestampMs,
     });
-    const isTrunk = params.isTrunk ?? true;
-    this.trunkByRequestId.set(params.requestId, isTrunk);
-
     return this.store.append({
       kind: "usage_record",
       laneId: params.laneId,
@@ -227,11 +227,11 @@ export class TelemetryTracker {
       ttftMs: params.ttftMs ?? params.usage.ttftMs ?? 0,
       costUsd,
       avoidableMissTokens: params.avoidableMissTokens ?? 0,
+      isTrunk: params.isTrunk ?? true,
     });
   }
 
   getSummary(laneId?: string): TelemetrySummary {
-    const records = this.store.getRecords();
     let requestCount = 0;
     let totalInput = 0;
     let totalInputUncached = 0;
@@ -245,10 +245,7 @@ export class TelemetryTracker {
     let peakBranchContext = 0;
     let trunkContextArea = 0;
 
-    for (const rec of records) {
-      if (rec.kind !== "usage_record") {
-        continue;
-      }
+    for (const rec of recordsOfKind(this.store, "usage_record")) {
       if (laneId !== undefined && rec.laneId !== laneId) {
         continue;
       }
@@ -266,8 +263,7 @@ export class TelemetryTracker {
         peakContext = reqInput;
       }
 
-      const isTrunk = this.trunkByRequestId.get(rec.requestId) ?? true;
-      if (isTrunk) {
+      if (rec.isTrunk ?? true) {
         trunkContextArea += reqInput;
         if (reqInput > peakTrunkContext) {
           peakTrunkContext = reqInput;
