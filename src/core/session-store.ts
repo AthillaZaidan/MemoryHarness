@@ -59,6 +59,7 @@ export interface FileSessionStoreOptions {
   sessionId?: string;
   baseDir?: string;
   isGitRepo?: boolean;
+  parentSessionId?: string;
   clock?: Clock;
   onNotice?: (notice: string) => void;
   fsync?: boolean;
@@ -363,6 +364,7 @@ export class FileSessionStore implements SessionStore {
           projectRoot: this.projectRoot,
           isGitRepo: options.isGitRepo ?? detectGitRepo(this.projectRoot),
           rendererVersion: RENDERER_VERSION,
+          parentSessionId: options.parentSessionId,
         });
       }
       for (const laneId of listNodeLaneIds(this.getRecordsByKind("node_append"))) {
