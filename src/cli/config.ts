@@ -3,12 +3,19 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parsePermissionRules, type PermissionRule } from "../core/permission-rules.js";
 import type { PermissionMode, PricingEntry } from "../core/types.js";
+import {
+  mergeMcpServers,
+  parseMcpServers,
+  readSharedMcpFile,
+  type ParsedMcpServers,
+} from "../mcp/config.js";
 import { SEARCH_PROVIDERS, type SearchSettings } from "../web/search.js";
 import { isLaneKind, type LaneKind } from "./repl.js";
 import type { Theme } from "./ui/caps.js";
 import { sanitizeLine, truncateWidth } from "./ui/width.js";
 
 export const WORKSPACE_CONFIG_NAME = ".memoryharness.json";
+const USER_CONFIG_LABEL = "~/.memoryharness/config.json";
 
 export interface WorkspaceConfig {
   lane?: LaneKind;
@@ -17,6 +24,7 @@ export interface WorkspaceConfig {
   contextBudgetTokens?: number;
   theme?: Theme;
   permissionRules?: Record<string, unknown>;
+  mcpServers?: Record<string, unknown>;
 }
 
 export interface UserConfig extends WorkspaceConfig {
@@ -110,6 +118,7 @@ const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
     accepts: (value) =>
       parsePermissionRules(value)?.every(({ action }) => action !== "allow") ?? false,
   },
+  mcpServers: { expected: "an object that maps names to MCP servers", accepts: isObject },
 };
 
 const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
@@ -192,6 +201,18 @@ export function readPermissionRules({ permissionRules }: WorkspaceConfig): Permi
   return parsePermissionRules(permissionRules ?? {}) ?? [];
 }
 
+export function readMcpServers({
+  user,
+  workspace,
+  projectRoot,
+}: Pick<LoadedConfig, "user" | "workspace"> & { projectRoot: string }): ParsedMcpServers {
+  return mergeMcpServers([
+    parseMcpServers(user.mcpServers, { scope: "user", source: USER_CONFIG_LABEL }),
+    parseMcpServers(workspace.mcpServers, { scope: "workspace", source: WORKSPACE_CONFIG_NAME }),
+    readSharedMcpFile(projectRoot),
+  ]);
+}
+
 export function userConfigPath(homeDir: string = homedir()): string {
   return path.join(homeDir, ".memoryharness", "config.json");
 }
@@ -209,7 +230,7 @@ function mergeLayers(user: UserConfig, workspace: WorkspaceConfig): UserConfig {
 export function loadConfig({ workspace, homeDir }: LoadConfigOptions): LoadedConfig {
   const user = readLayer<UserConfig>(
     userConfigPath(homeDir),
-    "~/.memoryharness/config.json",
+    USER_CONFIG_LABEL,
     USER_RULES,
   );
   const local = readLayer<WorkspaceConfig>(
