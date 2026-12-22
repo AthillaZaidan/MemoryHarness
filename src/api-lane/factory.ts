@@ -35,6 +35,7 @@ import {
 } from "./output-interceptor.js";
 import {
   CodingTools,
+  DEFAULT_OUTPUT_LIMITS,
   type CodingToolsOptions,
   type ShellCapture,
   type ShellCaptureTarget,
@@ -60,9 +61,12 @@ type LaneTuning = Pick<
   | "maxStepsPerTurn"
 >;
 
-type ShellTuning = Pick<CodingToolsOptions, "env" | "shellTimeoutMs" | "shellCaptureCapBytes">;
+type ToolTuning = Pick<
+  CodingToolsOptions,
+  "env" | "shellTimeoutMs" | "shellCaptureCapBytes" | "outputLimits"
+>;
 
-export interface WiredApiLaneOptions extends LaneTuning, ShellTuning {
+export interface WiredApiLaneOptions extends LaneTuning, ToolTuning {
   projectRoot: string;
   adapter: ProviderAdapter;
   permissions: PermissionPolicy;
@@ -260,6 +264,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     env: options.env,
     shellTimeoutMs: options.shellTimeoutMs,
     shellCaptureCapBytes: options.shellCaptureCapBytes,
+    outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
     beginShellCapture: async () => spool.begin(),
     ...trackNonGitEdits(services),
   });

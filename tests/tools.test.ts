@@ -19,6 +19,7 @@ import path from "node:path";
 import {
   CORE_TOOL_DEFINITIONS,
   CodingTools,
+  DEFAULT_OUTPUT_LIMITS,
   type CodingToolsOptions,
 } from "../src/api-lane/tools.js";
 import {
@@ -103,6 +104,31 @@ describe("read_file", () => {
       expect(result.isError).toBe(true);
       expect(result.rawText).not.toContain("two secret");
     }
+  });
+
+  test("bounds output to whole lines and says where to continue", async () => {
+    const limits = { outputLimits: DEFAULT_OUTPUT_LIMITS };
+    const read = (args: Record<string, unknown>) =>
+      run("read_file", { path: "big.txt", ...args }, limits);
+    writeFileSync(path.join(root, "big.txt"), "x\n".repeat(5_000));
+    const first = await read({});
+    expect(first.startLine).toBe(1);
+    expect(first.rawText).toEndWith("x\n[lines 1-2000 of 5000; continue with startLine=2001]");
+    const second = await read({ startLine: 2_001 });
+    expect(second.startLine).toBe(2_001);
+    expect(second.rawText).toEndWith("[lines 2001-4000 of 5000; continue with startLine=4001]");
+    expect((await read({ startLine: 4_001 })).rawText).toBe(Array(1_000).fill("x").join("\n"));
+    expect((await read({ startLine: 10, endLine: 11 })).rawText).toBe("x\nx");
+
+    writeFileSync(path.join(root, "big.txt"), `${"\u00e9".repeat(49)}\n`.repeat(1_000));
+    const wide = (await read({})).rawText;
+    const [body, note] = wide.split("\n[");
+    expect(Buffer.byteLength(body!)).toBeLessThan(15 * 1024);
+    expect(note).toBe("lines 1-155 of 1000; continue with startLine=156]");
+
+    writeFileSync(path.join(root, "big.txt"), "y".repeat(20_000));
+    expect((await read({})).rawText).toHaveLength(20_000);
+    expect((await run("read_file", { path: "src/a.ts" }, limits)).rawText).toBe("one\ntwo\nthree\n");
   });
 
   test("summarizes binary files", async () => {
@@ -369,6 +395,16 @@ describe("grep and glob", () => {
     expect(rawText).toStartWith("huge.log:1: ");
     expect(rawText.split("\n")).toHaveLength(1);
     expect(rawText).toContain("NEEDLE");
+  });
+
+  test("stops at the configured match limit", async () => {
+    writeFileSync(path.join(root, "src/many.ts"), "hit\n".repeat(150));
+    const search = async (options: Partial<CodingToolsOptions>) =>
+      (await run("grep", { pattern: "hit" }, options)).rawText.split("\n");
+    expect(await search({})).toHaveLength(150);
+    const limited = await search({ outputLimits: DEFAULT_OUTPUT_LIMITS });
+    expect(limited).toHaveLength(101);
+    expect(limited.at(-1)).toBe("[stopped after 100 matches; narrow the search]");
   });
 
   test("reports skipped binary and unreadable files", async () => {

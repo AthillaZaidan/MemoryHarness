@@ -86,7 +86,7 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "read_file",
     description:
-      "Read a UTF-8 text file in the workspace. Use startLine and endLine (1-indexed, inclusive) for part of a large file.",
+      "Read a UTF-8 text file in the workspace. Use startLine and endLine (1-indexed, inclusive) for part of a large file. Long results end with the next startLine to request.",
     inputSchema: schema(
       {
         path: text("File path relative to the workspace root."),
@@ -222,7 +222,20 @@ export interface ToolExecution {
   command?: string;
   path?: string;
   capture?: ShellCapture;
+  startLine?: number;
 }
+
+export interface ToolOutputLimits {
+  readLines: number;
+  readBytes: number;
+  grepMatches: number;
+}
+
+export const DEFAULT_OUTPUT_LIMITS: Readonly<ToolOutputLimits> = Object.freeze({
+  readLines: 2_000,
+  readBytes: 15 * 1024 - 1,
+  grepMatches: 100,
+});
 
 export interface CodingToolsOptions {
   workspaceRoot: string;
@@ -230,6 +243,7 @@ export interface CodingToolsOptions {
   env?: NodeJS.ProcessEnv;
   shellTimeoutMs?: number;
   shellCaptureCapBytes?: number;
+  outputLimits?: Partial<ToolOutputLimits>;
   beginShellCapture?: (command: string) => Promise<ShellCaptureTarget>;
   beforeEdit?: (relPath: string) => Promise<void> | void;
   afterEdit?: (relPath: string) => Promise<void> | void;
@@ -963,17 +977,37 @@ export class CodingTools {
         path: target,
       };
     }
-    let content = bytes.toString("utf8");
-    if (startLine !== undefined || endLine !== undefined) {
-      const lines = content.split("\n");
-      if (lines.at(-1) === "") lines.pop();
-      const first = startLine ?? 1;
-      if (first > lines.length) {
-        throw new ToolInputError(`startLine ${first} is past the end (${lines.length} lines)`);
-      }
-      content = lines.slice(first - 1, endLine).join("\n");
+    const content = bytes.toString("utf8");
+    const lines = content.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    const first = startLine ?? 1;
+    if (startLine !== undefined && first > lines.length) {
+      throw new ToolInputError(`startLine ${first} is past the end (${lines.length} lines)`);
     }
-    return { rawText: content, isError: false, path: target };
+    const requested = lines.slice(first - 1, endLine);
+    const kept = this.countLinesWithinLimits(requested);
+    const isWhole = startLine === undefined && endLine === undefined;
+    const last = first + kept - 1;
+    const rawText =
+      kept < requested.length
+        ? `${requested.slice(0, kept).join("\n")}\n[lines ${first}-${last} of ${lines.length}; continue with startLine=${last + 1}]`
+        : isWhole
+          ? content
+          : requested.join("\n");
+    return { rawText, isError: false, path: target, startLine: first };
+  }
+
+  private countLinesWithinLimits(lines: readonly string[]): number {
+    const { readLines: maxLines = Infinity, readBytes = Infinity } =
+      this.options.outputLimits ?? {};
+    let bytes = 0;
+    let kept = 0;
+    while (kept < lines.length && kept < maxLines) {
+      bytes += Buffer.byteLength(lines[kept]!, "utf8") + 1;
+      if (kept > 0 && bytes > readBytes) break;
+      kept += 1;
+    }
+    return kept;
   }
 
   private resolveWritablePath(target: string): string {
@@ -1045,6 +1079,7 @@ export class CodingTools {
     const isDirectory = (await stat(resolved)).isDirectory();
     const accept = isDirectory && glob ? createPathMatcher(resolved, glob) : () => true;
     const files = isDirectory ? filterFiles(listFiles(resolved, signal), accept) : [resolved];
+    const maxMatches = this.options.outputLimits?.grepMatches ?? MAX_GREP_MATCHES;
     let binaryFiles = 0;
     let unreadableFiles = 0;
     const search = async (file: string): Promise<string[]> => {
@@ -1057,7 +1092,7 @@ export class CodingTools {
           if (column === -1) continue;
           lastMatch = number;
           found.push(`${label}:${number}: ${excerptAround(line, column)}`);
-          if (found.length > MAX_GREP_MATCHES) break;
+          if (found.length > maxMatches) break;
         }
       } catch (error) {
         signal?.throwIfAborted();
@@ -1070,9 +1105,9 @@ export class CodingTools {
     const matches: string[] = [];
     for await (const found of mapInBatches(files, READ_CONCURRENCY, search)) {
       matches.push(...found);
-      if (matches.length <= MAX_GREP_MATCHES) continue;
-      matches.length = MAX_GREP_MATCHES;
-      matches.push(`[stopped after ${MAX_GREP_MATCHES} matches; narrow the search]`);
+      if (matches.length <= maxMatches) continue;
+      matches.length = maxMatches;
+      matches.push(`[stopped after ${maxMatches} matches; narrow the search]`);
       break;
     }
     if (matches.length === 0) matches.push("No matches found.");

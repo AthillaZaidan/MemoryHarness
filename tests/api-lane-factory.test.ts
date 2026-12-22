@@ -109,7 +109,7 @@ describe("git workspace", () => {
 
   test("keeps sibling captures distinct and removes inlined ones", async () => {
     const dump = (letter: string) => `yes ${letter} | head -n 12000`;
-    writeFileSync(path.join(root, "big.txt"), "file line\n".repeat(3_000));
+    writeFileSync(path.join(root, "big.txt"), "file line ".repeat(3_000));
     wire([
       uses(
         ["read_file", { path: "big.txt" }],
@@ -130,6 +130,18 @@ describe("git workspace", () => {
     expect(await wired.artifacts.readViewText("out_1")).toStartWith("file line");
     expect(await wired.artifacts.readViewText("out_2")).toStartWith("b\n");
     expect(await wired.artifacts.readViewText("out_3")).toStartWith("c\n");
+  });
+
+  test("bounds reads and searches by default", async () => {
+    writeFileSync(path.join(root, "big.txt"), "file line\n".repeat(3_000));
+    wire([
+      uses(["read_file", { path: "big.txt" }], ["grep", { pattern: "file line" }]),
+      says("ok"),
+    ]);
+    const [read, grep] = results(await run());
+    expect(read!.artifactRefs).toBeUndefined();
+    expect(read!.content).toEndWith("[lines 1-1535 of 3000; continue with startLine=1536]");
+    expect(grep!.content).toEndWith("[stopped after 100 matches; narrow the search]");
   });
 
   test("stores JSON captures under the view used by the preview", async () => {
