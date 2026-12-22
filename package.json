@@ -1,0 +1,23 @@
+{
+  "name": "memory-harness",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "mh": "./src/cli/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "start": "bun run src/cli/index.ts",
+    "bench": "bun run src/cli/index.ts bench"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
