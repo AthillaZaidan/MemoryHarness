@@ -327,6 +327,64 @@ describe("completion", () => {
   });
 });
 
+describe("interrupting a prompt from the background", () => {
+  test("keeps the draft when a read is cancelled", async () => {
+    const harness = start();
+    const notice = new AbortController();
+    const first = harness.controller.read("> ", { signal: notice.signal, keepDraft: true });
+    harness.type("hello wor");
+    await settle();
+    notice.abort();
+    expect(await first).toBeUndefined();
+    harness.type("ld");
+    await settle();
+    const second = harness.controller.read("> ", { keepDraft: true });
+    await settle();
+    harness.type("!\r");
+    expect(await second).toBe("hello world!");
+  });
+
+  test("answers a key prompt and returns to the draft", async () => {
+    const harness = start();
+    const line = harness.controller.read("> ", {
+      signal: new AbortController().signal,
+      keepDraft: true,
+    });
+    harness.type("first\\\rsec");
+    await settle();
+    const key = harness.controller.interject(async () => {
+      const answer = harness.controller.readKey();
+      harness.type("y");
+      return answer;
+    });
+    expect(await key).toBe("y");
+    await settle();
+    harness.type("ond\r");
+    expect(await line).toBe("first\nsecond");
+  });
+
+  test("a cancel during an interjection still ends the read", async () => {
+    const harness = start();
+    const notice = new AbortController();
+    const line = harness.controller.read("> ", { signal: notice.signal, keepDraft: true });
+    await harness.controller.interject(async () => notice.abort());
+    expect(await line).toBeUndefined();
+  });
+
+  test("queued lines expand pasted text", async () => {
+    const harness = start();
+    const notice = new AbortController();
+    const line = harness.controller.read("> ", { signal: notice.signal, keepDraft: true });
+    harness.type(`${PASTE_START}a\nb${PASTE_END}`);
+    await settle();
+    notice.abort();
+    await line;
+    harness.type(" done\r");
+    await settle();
+    expect(harness.controller.takeQueuedLines()).toEqual(["a\nb done"]);
+  });
+});
+
 describe("permission prompt", () => {
   const request: PermissionRequest = {
     toolName: "run_shell",
