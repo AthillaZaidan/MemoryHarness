@@ -13,26 +13,30 @@ The offline suite makes no network calls and costs nothing. Replies are scripted
 bun run bench
 ```
 
-`bun run bench` starts the `mh bench` command from `src/cli/index.ts`. If your checkout does not have that file yet, call the runner directly:
+This is the same as `mh bench`. With Node 26 or later, run `node src/cli/index.ts bench`; it gives the same numbers but takes longer.
+
+The full suite takes a few seconds under Bun. It needs `git` on your `PATH`, and it works in temporary directories that it deletes afterwards. `bun test` runs the same scenarios as tests.
+
+To run part of the suite, or change the output, add options:
 
 ```sh
-bun -e '
-import { formatEvalReportMarkdown, runEvalSuite } from "./src/eval/runner.ts";
-const report = await runEvalSuite();
-console.log(formatEvalReportMarkdown(report));
-process.exit(report.passed ? 0 : 1);
-'
+bun run bench --scenarios S3,S5 --arms A,B3 --no-conformance --json
 ```
-
-The full suite takes a few seconds. It needs `git` on your `PATH`, and it works in temporary directories that it deletes afterwards. `bun test` runs the same scenarios as tests.
-
-To run part of the suite, pass options to `runEvalSuite`:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `scenarios` | all six | For example `["S3", "S5"]` |
-| `arms` | `A`, `B1`, `B2`, `B3` | For example `["A", "B3"]` |
-| `includeConformance` | `true` | Also run the conformance checks |
+| `--scenarios <list>` | all six | Scenarios to run, separated by commas |
+| `--arms <list>` | `A,B1,B2,B3` | Arms to compare, separated by commas |
+| `--no-conformance` | off | Skip the conformance checks |
+| `--json` | off | Print the full report as JSON instead of Markdown |
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Every offline gate that ran passed |
+| `1` | A gate failed, or the run stopped with an error |
+| `2` | An option was not valid |
+
+Inside an `mh` session, `/bench` runs the full suite and `/bench S1,S2` runs part of it. From code, call `runEvalSuite({ scenarios, arms, includeConformance })` from `src/eval/runner.ts`.
 
 Gates that compare arms need both arms. If you leave out `A`, the 40% context gates are skipped. If you leave out `A` or `B1`, the S1 break-even gates are skipped. `S6` does not use arms.
 
@@ -197,7 +201,7 @@ These run every time and must all pass:
 
 Offline results show that the harness works as designed. They do not show how a real model behaves: when it chooses to branch, how good its summaries are, or whether it searches well. Those questions need live runs.
 
-The live runner is planned and is not part of `runEvalSuite`. It must have an API key and an explicit spending limit, `--max-spend-usd`, before it sends anything. Its gates are:
+The live runner is not implemented yet. `mh bench` runs offline only, and it rejects `--max-spend-usd` as an unknown option. When the live runner exists, it must have an API key and an explicit spending limit, `--max-spend-usd`, before it sends anything. Its planned gates are:
 
 - `B3` task success is at least equal to `A`
 - `B3` peak trunk context is at least 40% below `A` in `S3` and `S5`
@@ -205,4 +209,4 @@ The live runner is planned and is not part of `runEvalSuite`. It must have an AP
 - `S3` recall is at least 90%
 - `S4` recall is reported as measured, with 0 invented answers
 
-Live results vary, so each scenario and arm needs at least 10 runs, reported as a median and interquartile range.
+Live results vary, so each scenario and arm will need at least 10 runs, reported as a median and interquartile range.
