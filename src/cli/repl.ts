@@ -70,6 +70,7 @@ import { defaultHistoryPath, openHistory } from "./history.js";
 import { createInputController, type InputController } from "./input.js";
 import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
 import { promptPermission } from "./permission-prompt.js";
+import { promptQuestions } from "./question-prompt.js";
 import { listSessions, renderSessionList } from "./sessions.js";
 import { detectTermCaps, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
 import { renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
@@ -141,6 +142,7 @@ export interface ReplIo {
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
   input?: InputController;
   caps?: TermCaps;
+  isHeadless?: boolean;
 }
 
 export interface ReplSessionOptions extends LaneSettings {
@@ -592,6 +594,18 @@ export class ReplSession {
       store,
       permissions: this.permissions,
       search: options.search,
+      askUser: options.io.isHeadless
+        ? undefined
+        : (questions, signal) =>
+            this.withPrompt(async (write) => {
+              await this.io.input?.drain();
+              return promptQuestions(questions, {
+                ask: (question, stop) => this.io.ask(question, stop),
+                write,
+                caps,
+                signal: signal ?? this.turn?.signal,
+              });
+            }),
     });
     this.manager = new LaneManager({
       store,
@@ -962,7 +976,6 @@ export class ReplSession {
     { grants }: PromptDetails,
   ): Promise<PermissionDecision> {
     const { io, screen } = this;
-    screen.setStatus(undefined);
     const input = io.input ?? {
       isInteractive: false,
       ask: (question: string, signal?: AbortSignal) => io.ask(question, signal),
@@ -983,7 +996,6 @@ export class ReplSession {
   private async confirm(question: string): Promise<boolean> {
     const pending = new AbortController();
     this.turn = pending;
-    this.screen.setStatus(undefined);
     try {
       const answer = await this.withPrompt(() => this.io.ask(question, pending.signal));
       return /^y(es)?$/i.test(answer?.trim() ?? "");
@@ -1530,6 +1542,7 @@ export async function runHeadless(
       ...configured,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       io: {
+        isHeadless: true,
         write: (text) => void log.write(text),
         ask: async () => {
           report("denied: nobody can approve this. Use --permission allow-session or yolo.");
