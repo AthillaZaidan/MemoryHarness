@@ -770,3 +770,23 @@ test("Ctrl-C aborts a waiting permission prompt without applying the edit", asyn
   await done;
   expect(text.output).toContain("Session saved.");
 });
+
+test("the model's question reaches the user and the answer reaches the model", async () => {
+  const replies: string[] = [];
+  answers = ["2"];
+  await open({
+    createLane: scripted(({ nodes }) => {
+      const result = nodes.at(-1)?.irView.toolResults?.[0];
+      if (result) {
+        replies.push(result.content);
+        return { stopReason: "end_turn", text: "ok" };
+      }
+      const options = [{ label: "Postgres" }, { label: "SQLite" }];
+      return calls("q1", "question", { questions: [{ question: "Which database?", options }] });
+    }),
+  });
+  const shown = await type("set up storage");
+  expect(shown).toContain("Which database?");
+  expect(shown).toContain("2. SQLite");
+  expect(replies).toEqual(["The user answered:\n\nWhich database?\n- SQLite"]);
+});
