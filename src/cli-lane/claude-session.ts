@@ -73,7 +73,9 @@ function buildArgs(params: VendorSessionParams, { url }: McpEndpoint): string[] 
     "",
     "--system-prompt",
     systemPrompt,
-    ...(resume ? ["--resume", resume.sessionId, ...(resume.isFork ? ["--fork-session"] : [])] : []),
+    ...(resume ? ["--resume", resume.sessionId] : []),
+    ...(resume?.isFork ? ["--fork-session"] : []),
+    ...(resume?.atMessageId ? ["--resume-session-at", resume.atMessageId] : []),
   ];
 }
 
@@ -110,6 +112,7 @@ class ClaudeSession implements VendorSession {
   private messageUsage = emptyUsage();
   private cacheCreation: unknown;
   private stopReason: string | undefined;
+  private messageId: string | undefined;
   private hasLostCall = false;
   private isTurnActive = false;
   private expectsReply = false;
@@ -212,6 +215,7 @@ class ClaudeSession implements VendorSession {
         if (isJsonObject(message["event"])) this.acceptEvent(message["event"]);
         return;
       case "assistant":
+        this.messageId = readText(message["uuid"]) ?? this.messageId;
         this.acceptBlocks(message["message"]);
         return;
       case "result":
@@ -302,8 +306,10 @@ class ClaudeSession implements VendorSession {
       toolCalls: this.calls,
       stopReason,
       usage: { ...this.usage, raw: { cache_creation: this.cacheCreation } },
+      messageId: this.messageId,
     };
     this.expectsReply = this.calls.length > 0;
+    this.messageId = undefined;
     this.texts = [];
     this.calls = [];
     this.usage = emptyUsage();
