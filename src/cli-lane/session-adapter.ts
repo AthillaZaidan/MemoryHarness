@@ -31,6 +31,7 @@ interface SessionMarker {
 
 interface LiveSession {
   session: VendorSession;
+  prefixKey: string;
   stepId: string;
   pendingCallIds: readonly string[];
 }
@@ -112,6 +113,10 @@ function describeFreshPrompt(nodes: readonly ContextNode[]): string[] {
     `<earlier_conversation>\nThis session continues the conversation below.\n${renderNodesAsBranchText(history)}</earlier_conversation>`,
     ...describeTail(calls, nodes.slice(lastAssistant + 1)),
   ];
+}
+
+function prefixKeyOf({ systemPrompt, tools }: AdapterRequest): string {
+  return JSON.stringify([systemPrompt, tools]);
 }
 
 function isResumeTargetMissing(error: unknown): boolean {
@@ -207,7 +212,9 @@ export class VendorSessionAdapter implements ProviderAdapter {
 
     const results = collectResults(tail);
     const isReusable =
-      current?.session.isUsable === true && current.pendingCallIds.every((id) => results.has(id));
+      current?.session.isUsable === true &&
+      current.prefixKey === prefixKeyOf(request) &&
+      current.pendingCallIds.every((id) => results.has(id));
     this.retain([trunk, isReusable ? current : undefined]);
     if (!isReusable) {
       return this.runStep(
@@ -287,10 +294,11 @@ export class VendorSessionAdapter implements ProviderAdapter {
   }
 
   private accept(
-    { requestId, modelId }: AdapterRequest,
+    request: AdapterRequest,
     session: VendorSession,
     { text, toolCalls, stopReason, usage }: VendorStep,
   ): AdapterResponse {
+    const { requestId, modelId } = request;
     const { sessionId } = session;
     const marker: SessionMarker = {
       type: MARKER_TYPE,
@@ -301,6 +309,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
     this.live = this.live.filter((entry) => entry.session !== session);
     this.live.push({
       session,
+      prefixKey: prefixKeyOf(request),
       stepId: marker.stepId,
       pendingCallIds: toolCalls.map(({ id }) => id),
     });
