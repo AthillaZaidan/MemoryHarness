@@ -239,6 +239,44 @@ describe("WorkspaceSnapshotService (git robustness)", () => {
     expect(caveat).toContain("nested/");
     expect(caveat).toContain("secret.txt");
   });
+
+  test("lists 12k new files with long names", async () => {
+    const { root, snapshots } = setup();
+    const entry = await snapshots.capture("entry");
+    const dir = join(root, "d".repeat(100));
+    mkdirSync(dir);
+    for (let index = 0; index < 12_000; index += 1) {
+      writeFileSync(join(dir, `${index}-${"n".repeat(40)}`), "");
+    }
+    const exit = await snapshots.capture("exit");
+    const { changedFiles } = await snapshots.diff(entry.snapshotId, exit.snapshotId);
+    expect(changedFiles).toHaveLength(12_000);
+  }, 60_000);
+
+  test("caps a 30 MB patch at a line boundary and discloses it", async () => {
+    const { root, snapshots } = setup();
+    const entry = await snapshots.capture("entry");
+    writeFileSync(join(root, "huge.txt"), `${"é".repeat(49)}\n`.repeat(310_000));
+    const exit = await snapshots.capture("exit");
+    const { changedFiles, unifiedDiff, caveats } = await snapshots.diff(
+      entry.snapshotId,
+      exit.snapshotId,
+    );
+    expect(changedFiles).toEqual(["huge.txt"]);
+    expect(Buffer.byteLength(unifiedDiff)).toBeLessThanOrEqual(5 * 1024 * 1024 + 100);
+    expect(unifiedDiff).toMatch(/é\n\[patch truncated after \d+ bytes\]\n$/);
+    expect(caveats.some((item) => item.includes("truncated"))).toBe(true);
+  }, 60_000);
+
+  test("summarizes binary changes instead of embedding them", async () => {
+    const { root, snapshots } = setup();
+    const entry = await snapshots.capture("entry");
+    writeFileSync(join(root, "blob.bin"), Buffer.alloc(100_000, "a\0b"));
+    const exit = await snapshots.capture("exit");
+    const { unifiedDiff } = await snapshots.diff(entry.snapshotId, exit.snapshotId);
+    expect(unifiedDiff).toContain("Binary files /dev/null and b/blob.bin differ");
+    expect(unifiedDiff.length).toBeLessThan(500);
+  });
 });
 
 describe("WorkspaceSnapshotService (non-git)", () => {

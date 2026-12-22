@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -26,6 +26,9 @@ const GIT_CAVEATS: readonly string[] = [
 
 const NONGIT_CAVEAT = "non-git workspace: shell side effects not snapshotted";
 
+const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_DIFF_BYTES = 5 * 1024 * 1024;
+const NEWLINE_BYTE = 0x0a;
 const MAX_LISTED_PROBLEMS = 5;
 const MAX_PROBLEM_CHARS = 300;
 
@@ -40,6 +43,11 @@ interface GitResult {
   stderr: string;
 }
 
+interface GitPatch {
+  text: string;
+  truncated: boolean;
+}
+
 interface GitCapture {
   treeSha: string;
   caveats: string[];
@@ -48,6 +56,7 @@ interface GitCapture {
 export interface WorkspaceSnapshotServiceOptions {
   store: SessionStore;
   artifactStore?: ArtifactStore;
+  maxDiffBytes?: number;
 }
 
 function sha256Hex(data: Uint8Array | string): string {
@@ -84,6 +93,7 @@ function describeAddFailure(stderr: string): string {
 export class WorkspaceSnapshotService implements SnapshotService {
   private readonly store: SessionStore;
   private readonly artifactStore?: ArtifactStore;
+  private readonly maxDiffBytes: number;
   private readonly isGitRepo: boolean;
   private readonly gitPaths: GitPaths | null;
   private readonly sideIndexPath: string;
@@ -100,6 +110,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
   constructor(options: WorkspaceSnapshotServiceOptions) {
     this.store = options.store;
     this.artifactStore = options.artifactStore;
+    this.maxDiffBytes = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
     this.sideIndexPath = resolve(this.store.sessionDir, "side-index");
     this.sideObjectsDir = resolve(this.store.sessionDir, "git-objects");
     this.nonGitRootDir = resolve(this.store.sessionDir, "nongit-originals");
@@ -127,6 +138,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       const inside = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
         cwd: this.store.projectRoot,
         encoding: "utf8",
+        maxBuffer: GIT_MAX_BUFFER_BYTES,
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
       if (inside !== "true") {
@@ -136,12 +148,14 @@ export class WorkspaceSnapshotService implements SnapshotService {
       const rawIndex = execFileSync("git", ["rev-parse", "--git-path", "index"], {
         cwd: this.store.projectRoot,
         encoding: "utf8",
+        maxBuffer: GIT_MAX_BUFFER_BYTES,
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
 
       const rawObjects = execFileSync("git", ["rev-parse", "--git-path", "objects"], {
         cwd: this.store.projectRoot,
         encoding: "utf8",
+        maxBuffer: GIT_MAX_BUFFER_BYTES,
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
 
@@ -215,6 +229,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       cwd: this.store.projectRoot,
       env: this.buildGitEnv(),
       encoding: "utf8",
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
     });
     if (error) throw error;
     return { status, stdout, stderr };
@@ -246,29 +261,25 @@ export class WorkspaceSnapshotService implements SnapshotService {
     };
   }
 
-  private runGitDiffTree(
-    entryTreeSha: string,
-    exitTreeSha: string,
-  ): { changedFiles: string[]; unifiedDiff: string } {
-    if (entryTreeSha === exitTreeSha) {
-      return { changedFiles: [], unifiedDiff: "" };
-    }
-    const env = this.buildGitEnv();
-    const rawNames = execFileSync(
-      "git",
-      ["diff-tree", "-r", "--relative", "--name-only", "--no-renames", "-z", entryTreeSha, exitTreeSha],
-      {
-        cwd: this.store.projectRoot,
-        env,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    const changedFiles = rawNames
+  private listTreeChanges(entryTreeSha: string, exitTreeSha: string): string[] {
+    if (entryTreeSha === exitTreeSha) return [];
+    return this.requireGit([
+      "diff-tree",
+      "-r",
+      "--relative",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      entryTreeSha,
+      exitTreeSha,
+    ])
       .split("\0")
-      .filter((name) => name.length > 0);
+      .filter(Boolean);
+  }
 
-    const unifiedDiff = execFileSync(
+  private async streamPatch(entryTreeSha: string, exitTreeSha: string): Promise<GitPatch> {
+    if (entryTreeSha === exitTreeSha) return { text: "", truncated: false };
+    const child = spawn(
       "git",
       [
         "diff-tree",
@@ -277,20 +288,42 @@ export class WorkspaceSnapshotService implements SnapshotService {
         "--relative",
         "--no-ext-diff",
         "--no-textconv",
-        "--binary",
         entryTreeSha,
         exitTreeSha,
       ],
       {
         cwd: this.store.projectRoot,
-        env,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        maxBuffer: 20 * 1024 * 1024,
+        env: this.buildGitEnv(),
+        stdio: ["ignore", "pipe", "ignore"],
       },
     );
+    const closed = new Promise<number | null>((resolveClose, rejectClose) => {
+      child.once("error", rejectClose);
+      child.once("close", resolveClose);
+    });
+    closed.catch(() => undefined);
 
-    return { changedFiles, unifiedDiff };
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
+      chunks.push(chunk);
+      size += chunk.length;
+      if (size > this.maxDiffBytes) break;
+    }
+    const output = Buffer.concat(chunks);
+    if (size > this.maxDiffBytes) {
+      child.kill();
+      await closed;
+      const lineEnd = output.lastIndexOf(NEWLINE_BYTE, this.maxDiffBytes - 1);
+      const kept = output.subarray(0, lineEnd === -1 ? this.maxDiffBytes : lineEnd + 1);
+      return {
+        text: `${kept.toString("utf8")}[patch truncated after ${kept.length} bytes]\n`,
+        truncated: true,
+      };
+    }
+    const status = await closed;
+    if (status !== 0) throw new Error(`git diff-tree exited with ${status}`);
+    return { text: output.toString("utf8"), truncated: false };
   }
 
   private normalizeProjectRelPath(relPath: string): string {
@@ -491,7 +524,8 @@ export class WorkspaceSnapshotService implements SnapshotService {
       if (entry.treeSha === undefined || exit.treeSha === undefined) {
         throw new Error("Git snapshot missing treeSha");
       }
-      const { changedFiles, unifiedDiff } = this.runGitDiffTree(entry.treeSha, exit.treeSha);
+      const changedFiles = this.listTreeChanges(entry.treeSha, exit.treeSha);
+      const { text: unifiedDiff, truncated } = await this.streamPatch(entry.treeSha, exit.treeSha);
       let diffArtifactRef: string | undefined;
       if (this.artifactStore !== undefined && unifiedDiff.length > 0) {
         const artifact = await this.artifactStore.writeArtifact({
@@ -511,7 +545,13 @@ export class WorkspaceSnapshotService implements SnapshotService {
         unknownChanges: false,
         unifiedDiff,
         ...(diffArtifactRef !== undefined ? { diffArtifactRef } : {}),
-        caveats: [...GIT_CAVEATS, ...this.captureCaveats(entrySnapshotId, exitSnapshotId)],
+        caveats: [
+          ...GIT_CAVEATS,
+          ...this.captureCaveats(entrySnapshotId, exitSnapshotId),
+          ...(truncated
+            ? [`The patch was truncated at ${this.maxDiffBytes} bytes; the changed file list is complete.`]
+            : []),
+        ],
       };
     }
 
@@ -543,7 +583,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       if (entry.treeSha === undefined) {
         throw new Error("Git snapshot missing treeSha");
       }
-      return this.runGitDiffTree(entry.treeSha, this.captureGitTree().treeSha).changedFiles;
+      return this.listTreeChanges(entry.treeSha, this.captureGitTree().treeSha);
     }
 
     const startIdx = this.snapshotOrder.indexOf(sinceSnapshotId);
