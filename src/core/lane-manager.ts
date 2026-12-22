@@ -202,7 +202,7 @@ export class LaneManager {
     if (this.busy) throw new Error("A lane is still running a turn");
     this.busy = true;
     try {
-      const turn = await this.history.begin(lane.id, input.text);
+      const turn = await this.history.begin(lane.id, input.typed ?? input.text);
       let isCaptured = false;
       try {
         isCaptured = (yield* this.drive(lane, input, signal)).accepted;

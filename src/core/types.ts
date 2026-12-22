@@ -543,6 +543,7 @@ export interface ProviderAdapter {
 
 export interface LaneTurnInput {
   text: string;
+  typed?: string;
   context?: string;
   media?: MediaBlock[];
   capsuleRef?: string;
