@@ -60,6 +60,7 @@ interface DirtyPaths {
 
 interface GitCapture {
   treeSha: string;
+  isIncomplete: boolean;
   caveats: string[];
 }
 
@@ -203,6 +204,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
         treeSha: rec.treeSha,
         changedFiles: rec.changedFiles,
         nonGitBackups: rec.nonGitBackups,
+        unknownChanges: rec.unknownChanges,
       };
       if (rec.unknownChanges) this.unknownSnapshots.add(rec.snapshotId);
       if (!this.snapshots.has(entry.snapshotId)) {
@@ -341,7 +343,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       this.lastCapture && included.length === 0
         ? this.lastCapture
         : this.stageWorkspace(included, oversized);
-    return { treeSha: base.treeSha, caveats: [...base.caveats, ...skipped] };
+    return { ...base, caveats: [...base.caveats, ...skipped] };
   }
 
   private stageWorkspace(included: readonly string[], excluded: readonly string[]): GitCapture {
@@ -358,7 +360,9 @@ export class WorkspaceSnapshotService implements SnapshotService {
       ],
       { input: pathspecs.join("\0") },
     );
+    const skippedOnlySomePaths = added.status === 1 && /^error: /m.test(added.stderr);
     const capture: GitCapture = {
+      isIncomplete: added.status !== 0 && !skippedOnlySomePaths,
       treeSha: this.requireGit(["write-tree"]).trim(),
       caveats: added.status === 0 ? [] : [describeAddFailure(added.stderr)],
     };
@@ -558,17 +562,19 @@ export class WorkspaceSnapshotService implements SnapshotService {
   async capture(_label: string): Promise<SnapshotEntry> {
     if (this.isGitRepo) {
       const snapshotId = this.nextSnapshotId();
-      const { treeSha, caveats } = this.captureGitTree();
+      const { treeSha, caveats, isIncomplete } = this.captureGitTree();
       const rec = this.store.append({
         kind: "snapshot_record",
         snapshotId,
         isGitRepo: true,
         treeSha,
+        ...(isIncomplete ? { unknownChanges: true } : {}),
       });
       const entry: SnapshotEntry = {
         snapshotId: rec.snapshotId,
         isGitRepo: true,
         treeSha: rec.treeSha,
+        unknownChanges: rec.unknownChanges,
       };
       this.snapshots.set(snapshotId, entry);
       this.snapshotOrder.push(snapshotId);
@@ -668,7 +674,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
         exitSnapshotId,
         isGitRepo: true,
         changedFiles,
-        unknownChanges: false,
+        unknownChanges: Boolean(entry.unknownChanges || exit.unknownChanges),
         unifiedDiff,
         ...(diffArtifactRef !== undefined ? { diffArtifactRef } : {}),
         caveats: [
@@ -709,7 +715,9 @@ export class WorkspaceSnapshotService implements SnapshotService {
       if (entry.treeSha === undefined) {
         throw new Error("Git snapshot missing treeSha");
       }
-      return this.listTreeChanges(entry.treeSha, this.captureGitTree().treeSha);
+      const { treeSha, isIncomplete } = this.captureGitTree();
+      if (entry.unknownChanges || isIncomplete) return "unknown";
+      return this.listTreeChanges(entry.treeSha, treeSha);
     }
 
     const startIdx = this.snapshotOrder.indexOf(sinceSnapshotId);

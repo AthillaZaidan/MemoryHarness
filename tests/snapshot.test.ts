@@ -324,6 +324,19 @@ describe("WorkspaceSnapshotService (git robustness)", () => {
     expect((await service.diff(...ids)).diffArtifactRef).toBe("out_1");
   });
 
+  test("reports unknown changes when the parent repo ignores the workspace", async () => {
+    const { repoDir, root, store, snapshots } = setup("ignored");
+    writeFileSync(join(repoDir, ".gitignore"), "ignored/\n");
+    const entry = await snapshots.capture("entry");
+    writeFileSync(join(root, "a.txt"), "x\n");
+    expect(await snapshots.listChangedFiles(entry.snapshotId)).toBe("unknown");
+    const exit = await snapshots.capture("exit");
+    const ids = [entry.snapshotId, exit.snapshotId] as const;
+    expect((await snapshots.diff(...ids)).unknownChanges).toBe(true);
+    const restarted = new WorkspaceSnapshotService({ store });
+    expect((await restarted.diff(...ids)).unknownChanges).toBe(true);
+  });
+
   test("lists 12k new files with long names", async () => {
     const { root, snapshots } = setup();
     const entry = await snapshots.capture("entry");
