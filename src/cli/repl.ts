@@ -57,7 +57,7 @@ import type { AgentManager, AgentView } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import { describeNotice } from "../runtime/notices.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
-import { renderCommand, type CustomCommand } from "../customize/commands.js";
+import { renderCommand, splitArguments, type CustomCommand } from "../customize/commands.js";
 import { renderSkill, type Skill } from "../customize/skills.js";
 import type { McpServerConfig } from "../mcp/config.js";
 import type { McpHub, McpServerView } from "../mcp/hub.js";
@@ -694,7 +694,7 @@ export class ReplSession {
     const { commands, skills } = this.customizations;
     return [
       ...this.commands.flatMap(({ name, aliases = [] }) => [name, ...aliases]),
-      ...[...commands, ...skills].map(({ name }) => name),
+      ...[...commands, ...skills, ...(this.options.mcp?.prompts ?? [])].map(({ name }) => name),
     ];
   }
 
@@ -728,6 +728,7 @@ export class ReplSession {
     onEvent: (event: LaneEvent) => void,
     { suffix = "" } = {},
   ): Promise<PromptResult> {
+    await this.prepare();
     const input = (await this.expandSlash(prompt)) ?? (await this.readInput(prompt));
     const turn = new AbortController();
     this.turn = turn;
@@ -1363,7 +1364,33 @@ export class ReplSession {
     const command = commands.find((candidate) => candidate.name === name);
     if (command) return this.expandCommand(command, rest, typed);
     const skill = skills.find((candidate) => candidate.name === name);
-    return skill && this.expandSkill(skill, rest, typed);
+    if (skill) return this.expandSkill(skill, rest, typed);
+    return this.expandMcpPrompt(name, rest, typed);
+  }
+
+  private async expandMcpPrompt(
+    name: string,
+    argumentText: string,
+    typed: string,
+  ): Promise<LaneTurnInput | undefined> {
+    const { mcp } = this.options;
+    if (!mcp || !name.includes(":")) return undefined;
+    await this.prepare();
+    const command = mcp.prompts.find((candidate) => candidate.name === name);
+    if (!command) return undefined;
+    const text = await mcp.getPrompt(command, splitArguments(argumentText));
+    if (!text) throw new Error(`/${name} returned an empty prompt`);
+    return { text, typed };
+  }
+
+  private async prepare(): Promise<void> {
+    if (!this.runtime.isPreparing) return;
+    this.screen.setStatus("connecting to MCP servers");
+    try {
+      await this.runtime.prepare();
+    } finally {
+      this.screen.setStatus(undefined);
+    }
   }
 
   private async expandCommand(
@@ -1488,6 +1515,7 @@ export class ReplSession {
   }
 
   private async runPrompt(input: LaneTurnInput): Promise<void> {
+    await this.prepare();
     this.isSteerable = true;
     try {
       await this.withTurn(async (signal, view) => {
