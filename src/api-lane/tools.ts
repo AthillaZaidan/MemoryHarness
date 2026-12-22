@@ -144,7 +144,7 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "run_shell",
     description:
-      "Run a shell command in the workspace root with stdin closed. Returns combined stdout and stderr.",
+      "Run a shell command in the workspace root with stdin closed. Returns combined stdout and stderr. Set background to true for servers, watchers, and other commands that keep running.",
     inputSchema: schema(
       {
         command: text("Command passed to /bin/sh -c."),
@@ -152,7 +152,11 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
           type: "integer",
           minimum: 1,
           maximum: MAX_SHELL_TIMEOUT_MS,
-          description: `Timeout in milliseconds. Defaults to ${DEFAULT_SHELL_TIMEOUT_MS}.`,
+          description: `Timeout in milliseconds. Defaults to ${DEFAULT_SHELL_TIMEOUT_MS}. Ignored with background.`,
+        },
+        background: {
+          type: "boolean",
+          description: "Return at once and keep the command running; read it with shell_output.",
         },
       },
       ["command"],
@@ -248,6 +252,7 @@ export interface CodingToolsOptions {
   shellTimeoutMs?: number;
   shellCaptureCapBytes?: number;
   outputLimits?: Partial<ToolOutputLimits>;
+  startBackground?: (command: string) => Promise<ToolExecution>;
   beginShellCapture?: (command: string) => Promise<ShellCaptureTarget>;
   beforeEdit?: (relPath: string) => Promise<void> | void;
   afterEdit?: (relPath: string) => Promise<void> | void;
@@ -1255,6 +1260,13 @@ export class CodingTools {
       grantScope: `run_shell:${command}`,
     });
     signal?.throwIfAborted();
+    if (optionalFlag(args, "background")) {
+      const { startBackground, afterShell } = this.options;
+      if (!startBackground) throw new ToolInputError("background is not available in this session");
+      const started = await startBackground(command);
+      afterShell?.(command, started.exitCode);
+      return started;
+    }
 
     const target = await this.options.beginShellCapture?.(command);
     const captureFd = target ? openSync(target.partialPath, "wx", 0o600) : undefined;
