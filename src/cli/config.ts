@@ -1,0 +1,196 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import type { PermissionMode, PricingEntry } from "../core/types.js";
+import { isLaneKind, type LaneKind } from "./repl.js";
+import type { Theme } from "./ui/caps.js";
+import { sanitizeLine, truncateWidth } from "./ui/width.js";
+
+export const WORKSPACE_CONFIG_NAME = ".memoryharness.json";
+
+export interface WorkspaceConfig {
+  lane?: LaneKind;
+  model?: string;
+  effort?: string;
+  contextBudgetTokens?: number;
+  theme?: Theme;
+}
+
+export interface UserConfig extends WorkspaceConfig {
+  permission?: PermissionMode;
+  pricing?: Record<string, PricingEntry>;
+}
+
+export interface LoadedConfig {
+  config: UserConfig;
+  user: UserConfig;
+  workspace: WorkspaceConfig;
+  warnings: string[];
+  hasErrors: boolean;
+}
+
+export interface LoadConfigOptions {
+  workspace: string;
+  homeDir?: string;
+}
+
+interface Rule {
+  expected: string;
+  accepts(value: unknown): boolean;
+}
+
+const THEMES: readonly Theme[] = ["auto", "dark", "light", "none"];
+const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const MODEL_ID = /^[A-Za-z0-9][\w./:@-]{0,127}$/;
+const SECRET_KEY = /api_?-?key|token$|secret|password|credential/i;
+const PRICE_FIELDS = [
+  "inputPerMTok",
+  "outputPerMTok",
+  "cacheWrite5mPerMTok",
+  "cacheReadPerMTok",
+] as const;
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function oneOf(values: readonly string[]): Rule {
+  return {
+    expected: `one of ${values.join(", ")}`,
+    accepts: (value) => typeof value === "string" && values.includes(value),
+  };
+}
+
+function isPrice(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isPricingEntry(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    typeof value["provider"] === "string" &&
+    typeof value["modelId"] === "string" &&
+    PRICE_FIELDS.every((field) => isPrice(value[field]))
+  );
+}
+
+const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
+  lane: {
+    expected: "a lane name",
+    accepts: (value) => typeof value === "string" && isLaneKind(value),
+  },
+  model: {
+    expected: "a model id",
+    accepts: (value) => typeof value === "string" && MODEL_ID.test(value),
+  },
+  effort: oneOf(EFFORTS),
+  contextBudgetTokens: {
+    expected: "a whole number from 1000 to 10000000",
+    accepts: (value) =>
+      Number.isInteger(value) && (value as number) >= 1_000 && (value as number) <= 10_000_000,
+  },
+  theme: oneOf(THEMES),
+};
+
+const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
+  ...WORKSPACE_RULES,
+  permission: oneOf(PERMISSION_MODES),
+  pricing: {
+    expected: "an object of complete pricing entries keyed by model id",
+    accepts: (value) => isObject(value) && Object.values(value).every(isPricingEntry),
+  },
+};
+
+interface Layer<T> {
+  config: T;
+  warnings: string[];
+  hasErrors: boolean;
+}
+
+function readLayer<T extends object>(
+  filePath: string,
+  label: string,
+  rules: Readonly<Record<string, Rule>>,
+): Layer<T> {
+  let content: string;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const warnings =
+      code === "ENOENT" || code === "ENOTDIR" ? [] : [`${label}: cannot be read (${code})`];
+    return { config: {} as T, warnings, hasErrors: warnings.length > 0 };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content.replace(/^\ufeff/, ""));
+  } catch {
+    parsed = undefined;
+  }
+  if (!isObject(parsed)) {
+    return {
+      config: {} as T,
+      warnings: [`${label}: ignored because it is not a JSON object`],
+      hasErrors: true,
+    };
+  }
+  const accepted: Record<string, unknown> = {};
+  const warnings: string[] = [];
+  let hasErrors = false;
+  for (const [key, value] of Object.entries(parsed)) {
+    const shown = truncateWidth(sanitizeLine(key), 40);
+    if (!Object.hasOwn(rules, key)) {
+      if (SECRET_KEY.test(key)) {
+        warnings.push(`${label}: ignored "${shown}"; keep credentials in environment variables`);
+      } else if (Object.hasOwn(USER_RULES, key)) {
+        warnings.push(`${label}: ignored "${shown}"; only the user config may set it`);
+      } else {
+        warnings.push(`${label}: ignored unknown key "${shown}"`);
+      }
+      continue;
+    }
+    const rule = rules[key]!;
+    if (rule.accepts(value)) {
+      accepted[key] = value;
+    } else {
+      warnings.push(`${label}: ignored "${shown}"; expected ${rule.expected}`);
+      hasErrors = true;
+    }
+  }
+  return { config: accepted as T, warnings, hasErrors };
+}
+
+export function userConfigPath(homeDir: string = homedir()): string {
+  return path.join(homeDir, ".memoryharness", "config.json");
+}
+
+function mergeLayers(user: UserConfig, workspace: WorkspaceConfig): UserConfig {
+  const { lane, model, ...shared } = user;
+  const isTargetOverridden = workspace.lane !== undefined || workspace.model !== undefined;
+  return {
+    ...shared,
+    ...(isTargetOverridden ? {} : { ...(lane && { lane }), ...(model && { model }) }),
+    ...workspace,
+  };
+}
+
+export function loadConfig({ workspace, homeDir }: LoadConfigOptions): LoadedConfig {
+  const user = readLayer<UserConfig>(
+    userConfigPath(homeDir),
+    "~/.memoryharness/config.json",
+    USER_RULES,
+  );
+  const local = readLayer<WorkspaceConfig>(
+    path.join(workspace, WORKSPACE_CONFIG_NAME),
+    WORKSPACE_CONFIG_NAME,
+    WORKSPACE_RULES,
+  );
+  return {
+    config: mergeLayers(user.config, local.config),
+    user: user.config,
+    workspace: local.config,
+    warnings: [...user.warnings, ...local.warnings],
+    hasErrors: user.hasErrors || local.hasErrors,
+  };
+}
