@@ -82,7 +82,7 @@ import { renderFooter } from "./ui/footer.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { InlineScreen, type Screen } from "./ui/screen.js";
 import { buildSessionTree, renderTree } from "./ui/tree.js";
-import { sanitizeLine, sanitizeText, stripAnsi } from "./ui/width.js";
+import { sanitizeLine, sanitizeText, stripAnsi, truncateWidth } from "./ui/width.js";
 import { runUserShell } from "./user-shell.js";
 
 export const LANE_KINDS = [
@@ -906,6 +906,18 @@ export class ReplSession {
         run: (focus) => this.compact(focus),
       },
       {
+        name: "undo",
+        usage: "/undo",
+        summary: "Take back the last message and the file changes it caused",
+        run: () => this.rewind("undo"),
+      },
+      {
+        name: "redo",
+        usage: "/redo",
+        summary: "Bring back what /undo removed",
+        run: () => this.rewind("redo"),
+      },
+      {
         name: "permissions",
         usage: "/permissions [mode <mode> | remove <n>]",
         summary: "Show or change the permission mode and this project's saved approvals",
@@ -1038,6 +1050,35 @@ export class ReplSession {
         );
       })
       .finally(() => this.screen.setStatus(undefined));
+  }
+
+  private async rewind(direction: "undo" | "redo"): Promise<void> {
+    const result = await this.manager[direction]();
+    if (!result) {
+      throw new Error(
+        direction === "undo"
+          ? "There is nothing to undo since this lane became active."
+          : "There is nothing to redo.",
+      );
+    }
+    const { text, restored, skipped, hasUnknownChanges, filesError } = result;
+    const { caps } = this.screen;
+    const verb = direction === "undo" ? "Undid" : "Redid";
+    const title = sanitizeLine(text.split("\n", 1)[0]!);
+    this.print(`${verb}: ${truncateWidth(title, 80, "...")}`);
+    if (restored.length > 0) {
+      this.print(`Restored ${plural(restored.length, "file")}: ${restored.map(sanitizeLine).join(", ")}`);
+    }
+    const warnings = [
+      ...skipped.map(({ path: name, reason }) => `Left ${sanitizeLine(name)} alone because ${reason}.`),
+      ...(filesError ? [`Files were not restored: ${sanitizeLine(filesError)}.`] : []),
+      ...(hasUnknownChanges
+        ? ["Shell commands ran in this turn. Without git, their file changes cannot be restored."]
+        : []),
+    ];
+    for (const warning of warnings) this.print(style(caps, "warning", warning));
+    this.shellOutputs.length = 0;
+    if (direction === "undo" && this.isInteractive) this.io.input!.prefill(text);
   }
 
   private async manageTasks(rest: string): Promise<void> {
