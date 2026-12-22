@@ -565,6 +565,7 @@ export class ReplSession {
   private busy = false;
   private isStarted = false;
   private isSteerable = false;
+  private promptQueue: Promise<unknown> = Promise.resolve();
 
   private constructor(options: ReplSessionOptions, store: FileSessionStore) {
     this.io = options.io;
@@ -940,7 +941,23 @@ export class ReplSession {
     return this.io.input?.isInteractive ?? false;
   }
 
-  private async askPermission(
+  private withPrompt<T>(run: (write: (text: string) => void) => Promise<T>): Promise<T> {
+    const { io, screen } = this;
+    const write = (text: string): void => io.write(screen.caps.plain ? stripAnsi(text) : text);
+    const show = async (): Promise<T> => {
+      const release = screen.hold();
+      try {
+        return await run(write);
+      } finally {
+        release();
+      }
+    };
+    const result = this.promptQueue.then(() => (io.input ? io.input.interject(show) : show()));
+    this.promptQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private askPermission(
     request: PermissionRequest,
     { grants }: PromptDetails,
   ): Promise<PermissionDecision> {
@@ -952,13 +969,15 @@ export class ReplSession {
       readKey: async () => undefined,
       drain: async () => undefined,
     };
-    return promptPermission(request, {
-      input,
-      write: (text) => screen.stream(text),
-      caps: screen.caps,
-      signal: request.signal ?? this.turn?.signal,
-      grants,
-    });
+    return this.withPrompt((write) =>
+      promptPermission(request, {
+        input,
+        write,
+        caps: screen.caps,
+        signal: request.signal ?? this.turn?.signal,
+        grants,
+      }),
+    );
   }
 
   private async confirm(question: string): Promise<boolean> {
@@ -966,7 +985,7 @@ export class ReplSession {
     this.turn = pending;
     this.screen.setStatus(undefined);
     try {
-      const answer = await this.io.ask(question, pending.signal);
+      const answer = await this.withPrompt(() => this.io.ask(question, pending.signal));
       return /^y(es)?$/i.test(answer?.trim() ?? "");
     } finally {
       this.turn = undefined;
