@@ -70,11 +70,13 @@ type ToolTuning = Pick<
   "env" | "shellTimeoutMs" | "shellCaptureCapBytes" | "outputLimits"
 >;
 
+export type WorkspaceHooks = Pick<CodingToolsOptions, "beforeEdit" | "afterEdit" | "afterShell">;
+
 export interface LaneExtensions extends Pick<CodingToolsOptions, "startBackground"> {
   systemPrompt?: string | (() => string);
   extensions?: () => readonly HarnessTool[];
   isToolEnabled?: (name: string) => boolean;
-  onBeforeEdit?: (relPath: string) => Promise<void> | void;
+  workspaceHooks?: readonly WorkspaceHooks[];
 }
 
 export interface WiredApiLaneOptions extends LaneTuning, ToolTuning, LaneExtensions {
@@ -244,10 +246,7 @@ class ShellCaptureSpool {
   }
 }
 
-function trackNonGitChanges({
-  store,
-  snapshots,
-}: SessionServices): Pick<CodingToolsOptions, "beforeEdit" | "afterEdit" | "afterShell"> {
+export function trackNonGitChanges({ store, snapshots }: SessionServices): WorkspaceHooks {
   if (snapshots.getIsGitRepo()) return {};
   const currentWindow = (): string | undefined =>
     store.getRecords().findLast((record) => record.kind === "snapshot_record")?.snapshotId;
@@ -309,7 +308,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
   const services = getSessionServices(store, options);
   const { artifacts, snapshots, telemetry, media } = services;
   const spool = new ShellCaptureSpool(artifacts, store.sessionDir, options.interceptor);
-  const tracking = trackNonGitChanges(services);
+  const hooks = [trackNonGitChanges(services), ...(options.workspaceHooks ?? [])];
   const supportsMedia = (mediaType: string) => adapter.supportsMedia?.(mediaType) ?? false;
   const tools = new CodingTools({
     workspaceRoot: projectRoot,
@@ -321,10 +320,14 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     supportsMedia,
     startBackground: options.startBackground,
     beginShellCapture: async () => spool.begin(),
-    ...tracking,
     beforeEdit: async (relPath) => {
-      await options.onBeforeEdit?.(relPath);
-      await tracking.beforeEdit?.(relPath);
+      for (const { beforeEdit } of hooks) await beforeEdit?.(relPath);
+    },
+    afterEdit: async (relPath) => {
+      for (const { afterEdit } of hooks) await afterEdit?.(relPath);
+    },
+    afterShell: (command, exitCode) => {
+      for (const { afterShell } of hooks) afterShell?.(command, exitCode);
     },
   });
   const toolSet = new ToolSet({
