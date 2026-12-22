@@ -1,8 +1,8 @@
 # MemoryHarness v1 Design Specification
 
 **Date:** 2026-12-22  
-**Status:** Draft for review (decisions locked; implementation pending approval)  
-**Runtime:** TypeScript (ESM), Bun 1.4+ primary runtime, Node 26+ compatible  
+**Status:** Approved for v1 implementation (pending Opus final check)  
+**Runtime:** TypeScript (ESM), Bun 1.4+ primary runtime, Node 26+ compatible (`node:` stdlib APIs across `src/`)  
 **CLI Name:** `mh`
 
 ---
@@ -22,50 +22,50 @@
 | :--- | :--- | :--- |
 | Context structure | Append-only immutable node tree (`ApiLane`), API-valid `tool_use`/`tool_result` divergence, single-level branches | Nested branches (branch inside branch) |
 | Branch exits | `fold`, `inline` (small successful folds only), `discard` (with required `reason`), `auto_folded` (budget/fallback) | RL-trained folding policies (`FoldGRPO`) |
-| Workspace side effects | Git side-index snapshot + exact disclosure + patch artifact; non-git original-file backup + `sha256` | Interactive `/restore <branchId>` rollback; git worktrees |
-| Oversized tool outputs | Single-budget pre-history interceptor, spill-to-disk, signal-aware preview stored verbatim, 32 KB turn cap, 10 MB stream cap | SQLite FTS5 (`unicode61` + `trigram`) search index; command-specific log filters (`rtk`/`tokf` style); Code Mode sandbox |
-| Recall | Unified `unfold` tool backed by session ledger, literal substring search, bounded 8 KB line/char windows | Semantic/embedding search; regex engine (ripgrep binding) |
-| Direct API backends | Anthropic Direct API, Gemini Direct API (`generateContent`), OpenAI-compatible API (Ollama/OpenRouter), Offline `CacheSimAdapter` | Cache keep-alive pings; server-side compaction adapters |
-| Official CLI backends | `ClaudeCliLane` (`claude` v2.1.353) and `AgyCliLane` (`agy` v1.6.1) via `-p --output-format stream-json --resume` | CLI `--fork-session` exposed in shared `Lane` interface |
-| Multi-model handoff | Deterministic `CapsuleCompiler` + optional model-written enrichment; `LaneManager` with TTL-aware return & Switch Cost Guard | Cross-model latent KV transfer (requires GPU tensor access) |
-| Safety & verification | Pairing validator, prefix-diff conformance tests, JSONL crash recovery tests, 4-arm eval suite (`S1–S6`) | Independent read-only MEA auditor; formal verification (`vHarness`); automated Meta-Harness optimization; cross-session stale `AGENTS.md` decay |
+| Workspace side effects | Git side-index snapshot + exact disclosure + patch artifact; non-git per-snapshot original-file backup + `sha256` | Interactive `/restore <branchId>` rollback; git worktrees |
+| Oversized tool outputs | Single-budget pre-history interceptor, spill-to-disk, unified artifact view (`text` \| `json_pretty`), signal-aware preview stored verbatim, 32 KB turn cap with min pointer reservation, 10 MB stream cap | SQLite FTS5 (`unicode61` + `trigram`) search index; command-specific log filters (`rtk`/`tokf` style); Code Mode sandbox |
+| Recall | Unified `unfold` tool backed by session ledger, literal substring search, bounded 8 KB line/UTF-16-char windows | Semantic/embedding search; regex engine (ripgrep binding) |
+| Direct API backends | Anthropic Direct API, Gemini Direct API (`generateContent`), OpenAI-compatible Chat Completions API (Ollama/OpenRouter), Offline `CacheSimAdapter` | Cache keep-alive pings; OpenAI Responses API encrypted reasoning; server-side compaction adapters |
+| Official CLI backends | `ClaudeCliLane` (`claude` via `PATH`) and `AgyCliLane` (`agy` via `PATH`) using `-p --output-format stream-json --resume --model --settings` | CLI `--fork-session` exposed in shared `Lane` interface |
+| Multi-model handoff | Deterministic `CapsuleCompiler` + `compileDelta(sinceSeq)` + optional model-written enrichment; `LaneManager` with `warmth(now)` TTL-aware return & Switch Cost Guard | Cross-model latent KV transfer (requires GPU tensor access) |
+| Permissions & safety | Interactive `PermissionPolicy` (workspace reads allowed; edits & shell require approval with per-session allow); realpath workspace confinement; env key stripping, timeout & process-group kill; pairing validator, prefix-diff conformance tests, JSONL crash recovery tests, 4-arm eval suite (`S1–S6`) | Independent read-only MEA auditor; formal verification (`vHarness`); automated Meta-Harness optimization; cross-session stale `AGENTS.md` decay |
 | Interface | Interactive REPL CLI (`mh`) with slash commands and `mh bench` | Split-pane TUI (Ink/React) |
 
 ---
 
 ## 2. Architecture & Module Layout
 
-The shared core owns persistence, artifacts, snapshots, capsules, lane switching, and telemetry. The **append-only node tree and mid-turn branching live strictly inside `src/api-lane/`**, keeping `src/cli-lane/` free of leaky assumptions about vendor-managed transcripts.
+The shared core owns persistence, artifacts, snapshots, deterministic summarization, capsules, lane switching, and telemetry. The **append-only node tree, output interceptor, and mid-turn branching live strictly inside `src/api-lane/`**, keeping `src/cli-lane/` free of leaky assumptions about vendor-managed transcripts. Production code never imports from `src/eval/`, and all modules in `src/` use `node:` standard library APIs for Bun 1.4+ and Node 26+ compatibility.
 
 ```text
                        ┌──────────────────────────────────────────┐
                        │         src/cli/ (REPL: `mh`)            │
                        │ /switch /borrow /branch /fold /discard   │
-                       │ /tree /stats /bench /help /exit          │
+                       │ /tree /unfold /stats /bench /help /exit  │
                        └────────────────────┬─────────────────────┘
                                             ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                 src/core/ (Shared Backend-Agnostic Core)                     │
-│  Lane interface • LaneManager (TTL-aware return + Switch Cost Guard)         │
-│  CapsuleCompiler • SessionStore (JSONL + lock) • ArtifactStore • unfold()    │
-│  WorkspaceSnapshot (git side-index / non-git backup) • Telemetry + pricing   │
+│  types.ts (Frozen Contracts) • Lane interface • LaneManager (warmth(now))    │
+│  Summarizer • CapsuleCompiler (capsule + delta) • PermissionPolicy           │
+│  SessionStore (JSONL + lock) • ArtifactStore • unfold() • WorkspaceSnapshot  │
+│  Telemetry + pricing.json                                                    │
 └──────────────────┬──────────────────────────────────────┬────────────────────┘
                    │                                      │
                    ▼                                      ▼
 ┌────────────────────────────────────┐   ┌─────────────────────────────────────┐
 │        src/api-lane/               │   │         src/cli-lane/               │
-│ • ApiLane (composes BranchCtrl)    │   │ • ClaudeCliLane (`claude` v2.1.353) │
-│ • NodeTree (verbatim native blks)  │   │ • AgyCliLane (`agy` v1.6.1)         │
+│ • ApiLane (composes BranchCtrl)    │   │ • ClaudeCliLane (`claude` via PATH) │
+│ • NodeTree (verbatim native blks)  │   │ • AgyCliLane (`agy` via PATH)       │
 │ • OutputInterceptor (pre-history)  │   │ • Optional hook/MCP bridge docs     │
 │ • AgentLoop + static 9 tools       │   │ • Subprocess stream-json driver     │
-│ • Adapters: anthropic, gemini,     │   │   (never edits vendor transcripts)  │
-│   openai-compat, cache-sim         │   └─────────────────────────────────────┘
-└──────────────────┬─────────────────┘
+│ • Adapters: anthropic, gemini,     │   │   (emits turn_event; never edits    │
+│   openai-compat, cache-sim (+ eng) │   │    vendor private transcripts)      │
+└──────────────────┬─────────────────┘   └─────────────────────────────────────┘
                    │
                    ▼
 ┌────────────────────────────────────┐
 │        src/eval/ (`mh bench`)      │
-│ • CacheSimAdapter (exact hashing)  │
 │ • 4 Arms: A, B1, B2, B3            │
 │ • Scenarios: S1–S6 + Conformance   │
 └────────────────────────────────────┘
@@ -76,33 +76,35 @@ The shared core owns persistence, artifacts, snapshots, capsules, lane switching
 ```text
 src/
   core/
-    types.ts              # JSONL record unions, Canonical IR views, Lane interface
-    session-store.ts      # Append-only session.jsonl reader/writer, session.lock, crash recovery
-    artifact-store.ts     # Ledger-indexed outputs/out_N.txt and branches/br_N.txt
-    unfold.ts             # Unified literal-search & line/char-window reader
-    snapshot.ts           # Git side-index tree snapshots + non-git original-file fallback
-    capsule.ts            # Deterministic CapsuleCompiler + optional model-written summary
-    lane-manager.ts       # Model-pinned lanes, TTL-aware return policy, Switch Cost Guard
+    types.ts              # Frozen contracts: JSONL record unions, Canonical IR views, shared interfaces
+    session-store.ts      # Append-only session.jsonl reader/writer, session.lock, active-head recovery
+    artifact-store.ts     # Ledger-indexed outputs/out_N.txt, outputs/cap_N.txt, branches/br_N.txt + view formatting
+    unfold.ts             # Unified literal-search & line/UTF-16-char window reader over artifact views
+    snapshot.ts           # Git side-index tree snapshots (rev-parse --git-path) + per-snapshot non-git fallback
+    summarizer.ts         # Shared deterministic summarizer for auto_folded, epoch_compact, and capsules (Phase 1)
+    permissions.ts        # Default PermissionPolicy, realpath workspace check, safe shell env stripping
+    capsule.ts            # Deterministic CapsuleCompiler + compileDelta(sinceSeq) + optional model enrichment
+    lane-manager.ts       # Model-pinned lanes, warmth(now) TTL-aware return policy, Switch Cost Guard
     telemetry.ts          # Per-request usage, effective USD cost, avoidable-miss detector
     pricing.json          # Dated per-provider token pricing & cache multiplier table
   api-lane/
     node-tree.ts          # Append-only Map<nodeId, ContextNode> with verbatim provider blocks
     branch-controller.ts  # Fork/fold/inline/discard/auto_folded state machine & pairing invariants
-    output-interceptor.ts # Single-budget pre-history spill & signal-aware preview generator
+    output-interceptor.ts # Single-budget pre-history spill, unified view, signal-aware preview generator
     tools.ts              # 5 coding tools + 4 static context tools (declared from Turn 1)
-    agent-loop.ts         # Hand-rolled async loop with budgets and runtime call guards
+    agent-loop.ts         # Hand-rolled async loop with transient retries, budgets, epoch trigger & pause hooks
     adapters/
       anthropic.ts        # Anthropic Messages API + 4 cache_control breakpoints + thinking replay
       gemini.ts           # Gemini generateContent API + verbatim thought signatures
-      openai-compat.ts    # OpenAI / OpenRouter / Ollama + developer message + encrypted reasoning
-      cache-sim.ts        # Deterministic KV-Cache Simulator adapter (exact serialized block hashing)
+      openai-compat.ts    # Chat Completions API (OpenAI / OpenRouter / Ollama) + developer message
+      cache-sim-engine.ts # Exact serialized block prefix-hashing engine + provider quirk profiles
+      cache-sim.ts        # ProviderAdapter wrapping cache-sim-engine.ts for offline deterministic runs
   cli-lane/
-    claude-cli-lane.ts    # Official `claude` CLI subprocess wrapper
-    agy-cli-lane.ts       # Official `agy` CLI subprocess wrapper
+    claude-cli-lane.ts    # Official `claude` CLI subprocess wrapper (resolved via PATH)
+    agy-cli-lane.ts       # Official `agy` CLI subprocess wrapper (resolved via PATH)
     hooks-mcp.md          # Integration guide for optional CLI offload hooks & unfold MCP server
   eval/
-    simulator.ts          # Prefix-hash simulator engine + provider quirk profiles
-    conformance.ts        # Prefix-diff, tool-pairing fuzzer, crash recovery, replay hash checks
+    conformance.ts        # Parent-chain prefix-diff, tool-pairing fuzzer, crash recovery, replay hash checks
     scenarios/
       s1-breakeven.ts
       s2-discard-side-effects.ts
@@ -110,10 +112,28 @@ src/
       s4-post-fold-recall.ts
       s5-real-repo.ts
       s6-cache-adversaries.ts
-    runner.ts             # 4-arm A/B runner (offline deterministic + live)
+    runner.ts             # 4-arm A/B runner (offline deterministic + conditional live)
   cli/
     index.ts              # `mh` interactive REPL & `mh bench` entrypoint
 ```
+
+### Frozen Contracts (`src/core/types.ts`)
+
+Before parallel implementation workers start, one scaffolding commit freezes `src/core/types.ts` with these 13 shared types/interfaces so workers integrate cleanly without drift:
+
+1. `SessionRecord`: discriminated union of all `session.jsonl` record kinds (see Section 3).
+2. `ProviderAdapter`: stateless wire adapter (`formatRequest`, `parseResponse`, `estimateTokens`, `profile`) used by `ApiLane`.
+3. `NormalizedUsage`: `{ inputUncached, cacheWrite, cacheRead, outputTokens, ttftMs?, raw? }`.
+4. `LaneEvent`: streamed events emitted by `Lane.runTurn` (`text`, `tool_call`, `tool_result`, `branch_event`, `usage`, `turn_end`, `error`).
+5. `ToolDefinition`: `{ name, description, inputSchema }` serialized in deterministic key order.
+6. `ToolResult`: `{ toolUseId, content, isError, artifactRefs?, exitCode?, bytes?, lines? }`.
+7. `ArtifactStore`: `writeArtifact`, `registerExisting`, `get`, `list`, `readViewText`, `resolveSafePath`.
+8. `UnfoldResult`: `{ ref, view, totalLines, totalChars, matched, outline?, content, nextStartLine?, nextCharOffset? }`.
+9. `SnapshotService`: `capture(label)`, `diff(entrySnapshotId, exitSnapshotId)`, `listChangedFiles(sinceSnapshotId)`.
+10. `BranchState`: `{ branchId, laneId, forkNodeId, forkToolUseId, goal, entrySnapshotId, inputTokensAtFork, lastRequestTokens, stepsUsed, budget, paused }`.
+11. `Capsule`: `{ ref: "cap_N", compiledAtSeq, text, cliRenderedText?, constraints, objective, foldSummaries, negativeMemory, changedFiles, diffRef?, recentCommands, recallRefs, modelSection? }`.
+12. `DeltaPayload`: `{ sinceSeq, toSeq, text, cliRenderedText?, changedFiles, diffRef?, turnEventsCount, branchCloses, recallRefs }`.
+13. `PermissionPolicy`: `{ check(req: PermissionRequest): Promise<"allow" | "allow_session" | "deny"> }`.
 
 ---
 
@@ -129,36 +149,48 @@ All session state lives outside the target repository (so raw command logs and s
   session.lock           # Single-writer advisory lock file holding PID + timestamp
   outputs/
     out_1.txt            # Raw captured tool output or saved branch diff patch, mode 0600
+    cap_1.txt            # Persisted Handoff Capsule artifact, mode 0600
   branches/
     br_1.txt             # Derived deterministic render written once at branch close (rendererVersion: 1)
   git-objects/           # Separate GIT_OBJECT_DIRECTORY for side-index snapshots (0700)
   side-index             # Temporary copied GIT_INDEX_FILE used during snapshot capture
-  nongit-originals/      # Original contents saved prior to first edit_file in non-git workspaces
+  nongit-originals/
+    <snapshotId>/
+      <sha256-path>.orig # Original content captured before first edit_file in that snapshot window
 ```
 
 Directories are created with mode `0700`; files are created with mode `0600`.
 
 ### `session.jsonl` Record Schema (`schemaVersion: 1`)
 
-Every line is a self-contained JSON object carrying `{ schemaVersion: 1, seq: number, ts: string, kind: ... }`. `seq` is strictly monotonic (starting at 1).
+Every line is a self-contained JSON object terminated by `\n`, carrying `{ schemaVersion: 1, seq: number, ts: string, kind: ... }`. `seq` is strictly monotonic (starting at 1).
 
 | `kind` | Purpose | Key Fields |
 | :--- | :--- | :--- |
-| `session_init` | Fixed session configuration | `sessionId`, `projectRoot`, `isGitRepo`, `systemPromptHash`, `toolsHash`, `rendererVersion: 1` |
+| `session_init` | Fixed session configuration | `sessionId`, `projectRoot`, `isGitRepo`, `rendererVersion: 1` |
+| `lane_create` | Restorable lane config (full bytes, never hashes alone) | `laneId`, `kind: "api" \| "cli"`, `provider`, `modelId`, `effort`, `systemPrompt`, `toolsJson`, `ttlMs`, `contextBudgetTokens` |
+| `lane_update` | Persisted lane progress (written only after turn acceptance) | `laneId`, `vendorSessionId?`, `lastSeenSeq`, `lastActiveAt`, `estimatedTokens` |
+| `turn_event` | Backend-agnostic conversation event written by **both** `ApiLane` and `CliLane` | `laneId`, `turnId`, `type: "user" \| "assistant_text" \| "tool_call" \| "tool_result" \| "turn_end"`, `text?`, `toolName?`, `toolCallId?`, `toolArgs?`, `toolResult?`, `isError?`, `artifactRefs?` |
 | `node_append` | Immutable `ApiLane` tree node | `nodeId`, `parentId`, `laneId`, `epoch`, `role`, `irView`, `rawProviderBlocks`, `provider`, `modelId`, `toolCallIds`, `linkedBranchId?`, `artifactRefs?` |
 | `head_move` | Explicit pointer update (never inferred from last line) | `laneId`, `target: "trunk" \| "active"`, `nodeId`, `reason` |
-| `branch_open` | Opens a single-level branch | `branchId`, `laneId`, `forkNodeId`, `forkToolUseId`, `goal`, `entrySnapshotId`, `budget: { maxSteps, maxTokens }` |
-| `branch_close` | Closes a branch with explicit exit outcome | `branchId`, `laneId`, `exit: "fold" \| "inline" \| "discard" \| "auto_folded"`, `exitSnapshotId`, `diffArtifactRef?`, `renderedRef: "br_N"`, `rendererVersion: 1`, `summary`, `reason?`, `trunkResultNodeId` |
+| `branch_open` | Opens a single-level branch | `branchId`, `laneId`, `forkNodeId`, `forkToolUseId`, `goal`, `entrySnapshotId`, `inputTokensAtFork`, `budget: { maxSteps, maxTokens }` |
+| `branch_close` | Closes a branch (strict **commit point**) | `branchId`, `laneId`, `exit: "fold" \| "inline" \| "discard" \| "auto_folded"`, `exitSnapshotId`, `diffArtifactRef?`, `renderedRef: "br_N"`, `rendererVersion: 1`, `summary`, `reason?`, `trunkResultNodeId` |
 | `lane_switch` | Lane creation, switch, or borrow transition | `fromLaneId?`, `toLaneId`, `mode: "switch" \| "borrow" \| "return" \| "fresh_after_switch"`, `returnStrategy?: "resume_delta" \| "fresh_capsule"`, `capsuleRef?`, `lastSeenSeq`, `snapshotId` |
-| `snapshot_record` | Workspace state checkpoint | `snapshotId`, `isGitRepo`, `treeSha?`, `changedFiles?`, `nonGitBackups?` |
-| `artifact_register` | Registers `out_N` or `br_N` in ledger | `ref`, `kind: "output" \| "branch" \| "patch"`, `relPath`, `sha256`, `bytes`, `lines`, `tool?`, `command?`, `exitCode?`, `previewSent?` |
+| `snapshot_record` | Workspace state checkpoint | `snapshotId`, `isGitRepo`, `treeSha?`, `changedFiles?`, `nonGitBackups?: Array<{ relPath, status: "present" \| "absent", backupRelPath?, postSha256? }>` |
+| `artifact_register` | Registers `out_N`, `br_N`, or `cap_N` in ledger | `ref`, `kind: "output" \| "branch" \| "patch" \| "capsule"`, `view: "text" \| "json_pretty"`, `relPath`, `sha256`, `bytes`, `lines`, `tool?`, `command?`, `exitCode?`, `previewSent?` |
 | `usage_record` | Actual API or simulator token telemetry | `laneId`, `requestId`, `provider`, `modelId`, `inputUncached`, `cacheWrite`, `cacheRead`, `outputTokens`, `ttftMs`, `costUsd`, `avoidableMissTokens` |
 | `epoch_compact` | Explicit trunk overflow compaction boundary | `laneId`, `newEpoch`, `previousHeadNodeId`, `newRootNodeId`, `summary` |
 
-### Durability & Ordering Rules
+### Durability, Write Order & Derived Files
 
-- **Write-before-reference:** Raw output files (`outputs/out_N.txt`) and derived branch renders (`branches/br_N.txt`) are written via temp file + atomic `rename()` **before** appending the referencing `artifact_register` or `branch_close` record.
-- **fsync policy:** Call `fsync()` after `head_move`, `branch_close`, `lane_switch`, and `epoch_compact` records.
+- **Write-before-reference:** Raw output files (`outputs/out_N.txt`), capsules (`outputs/cap_N.txt`), and derived branch renders (`branches/br_N.txt`) are written via temp file + atomic `rename()` **before** appending the referencing `artifact_register` or `branch_close` record.
+- **Strict branch close ordering:**
+  1. Write artifacts (`out_N` diff patch if any, `br_N.txt` derived render) and append `artifact_register`
+  2. Append `snapshot_record`
+  3. Append `node_append` (trunk `tool_result` node)
+  4. Append `branch_close` (**commit point**)
+  5. Append `head_move` (move `trunkHeadId` and `activeHeadId`)
+- **fsync policy:** Call `fsync()` after `lane_create`, `lane_update`, `head_move`, `branch_close`, `lane_switch`, and `epoch_compact` records.
 - **Single-writer lock:** Acquire `session.lock` exclusively (`O_CREAT | O_EXCL`) on open; stale locks are detected by checking PID liveness before refusing or clearing with an explicit message.
 - **Derived branch files:** `session.jsonl` is the sole source of truth. `br_N.txt` is written once when a branch closes, stamped with `rendererVersion: 1`, renders spilled outputs as `out_N` references (not duplicated raw blobs), and excludes all thinking blocks and provider signatures. It is never re-rendered with a newer format so line numbers cited by the model stay stable.
 
@@ -176,48 +208,59 @@ Let assistant turn `A` be the turn containing `tool_use(name="branch", id="call_
 - **On trunk after close (`fold`, `discard`, `auto_folded`):** `[..., A(branch, call_15), user(tool_result(call_15, <structured result F1>))]`
 
 Both sequences are byte-identical through assistant turn `A`. When branching executes:
-- The `fold` / `discard` tool call inside the branch receives a synthetic result only in the `inline` outcome (see below); for `fold`, `discard`, and `auto_folded`, the branch stops at that call and its `call_id` never appears in trunk.
+- For `fold`, `discard`, and `auto_folded`, the branch stops at the close call and that inner call ID never appears in trunk.
+- For `inline`, the trunk advances onto the branch head and includes a synthetic `tool_result` answering the `fold` call (never leaving it dangling).
 - Branch thinking blocks and signatures remain on branch nodes only and are never copied into trunk or `br_N.txt`.
 
 ### Solo-Call & Static-Tool Invariants
 
 - **Static tool array from Turn 1:** All 9 tools (`read_file`, `edit_file`, `grep`, `glob`, `run_shell`, `branch`, `fold`, `discard`, `unfold`) are declared in a fixed, deterministic order from Turn 1. Tools are never hidden or swapped per lane, and `tool_choice` is never toggled mid-session (Claude Opus/Sonnet 5.5+ reject forced `tool_choice` and toggling it busts message caching).
-- **Fixed session parameters:** `modelId`, `effort`/thinking configuration, system prompt (zero timestamps, zero dynamic `git status`, zero interpolated volatile paths), and tool schemas are locked for the lifetime of an `ApiLane`.
+- **Fixed session parameters:** `modelId`, `effort`/thinking configuration, `systemPrompt` (stored verbatim in `lane_create`; zero timestamps, zero dynamic `git status`, zero interpolated volatile paths), and `toolsJson` are locked for the lifetime of an `ApiLane`.
 - **Runtime enforcement:**
   - If `branch` arrives with sibling tool calls in the same assistant turn, execute the sibling calls normally and return `is_error: true` for `branch` explaining it must be called alone.
+  - If `fold` or `discard` arrives with sibling tool calls in the same assistant turn, execute the sibling calls normally and return `is_error: true` for the close call explaining it must be called alone.
+  - Invalid arguments to `branch`, `fold`, or `discard` (such as an empty `discard.reason`) return `is_error: true`.
   - Reject nested `branch` calls inside an active branch with `is_error: true`.
   - Reject `fold` or `discard` called on trunk (outside a branch) with `is_error: true`.
 
-### Four Explicit Branch Exit Outcomes
+### Four Explicit Branch Exit Outcomes & Size Calculation
+
+Branch token size is defined explicitly as:
+
+```text
+branchTokens = (lastBranchRequest.inputTokens + lastBranchRequest.outputTokens) - branch.inputTokensAtFork
+```
+
+Before falling back to `auto_folded` on an API failure, transient errors (HTTP `429`, `5xx`, or transient network resets) are retried up to `3` bounded attempts with exponential backoff.
 
 Every closed branch records its outcome explicitly as `exit: "fold" | "inline" | "discard" | "auto_folded"`:
 
 | Outcome | Trigger | `trunkHeadId` Move | Result Placed in Trunk |
 | :--- | :--- | :--- | :--- |
-| `fold` | Model calls `fold({ findings, rejected, evidence, openQuestions })` and branch size ≥ `foldThresholdTokens` (default `5,000`, configurable per model) | Moves to new `tool_result(call_15, F1)` node whose `parentId` is `A` | Structured summary `F1`, `branchRef: "br_N"`, harness-computed `filesChanged` + optional `diffArtifactRef` |
-| `inline` | Model calls `fold(...)` **successfully** and branch size < `foldThresholdTokens` | Moves to the new `tool_result` node **answering the `fold` call** (never leaves `fold` dangling) | `"Branch kept inline (<N> tokens < threshold) — now continuing on trunk."` + harness-computed `filesChanged` |
+| `fold` | Model calls `fold({ findings, rejected, evidence, openQuestions })` and `branchTokens >= foldThresholdTokens` (default `5,000`, configurable per model) | Moves to new `tool_result(call_15, F1)` node whose `parentId` is `A` | Structured summary `F1`, `branchRef: "br_N"`, harness-computed `filesChanged` + optional `diffArtifactRef` |
+| `inline` | Model calls `fold(...)` **successfully** and `branchTokens < foldThresholdTokens` | Moves to the new `tool_result` node **answering the `fold` call** (never leaves `fold` dangling) | `"Branch kept inline (<N> tokens < threshold) — now continuing on trunk."` + harness-computed `filesChanged` |
 | `discard` | Model calls `discard({ reason })` (`reason` must be non-empty) | Moves to new `tool_result(call_15, D1)` node whose `parentId` is `A` | Negative memory (`reason`), explicit `"Context discarded. Files were NOT reverted"` + `filesChanged` + patch ref `out_N` |
-| `auto_folded` | Branch hits step/token budget (default `15` steps or `40,000` tokens), OR ends on plain `end_turn` / `max_tokens` / refusal / API error | Moves to new `tool_result(call_15, F_auto)` node whose `parentId` is `A` | Harness-generated deterministic summary (commands run, exit codes, files changed, last assistant text, `branchRef: "br_N"`) |
+| `auto_folded` | Branch hits step/token budget (default `15` steps or `40,000` tokens), user triggers `/fold` or `/discard` after Ctrl-C pause, OR branch ends on plain `end_turn` / `max_tokens` / refusal / non-retryable API error | Moves to new `tool_result(call_15, F_auto)` node whose `parentId` is `A` | Deterministic summary from `src/core/summarizer.ts` (commands run, exit codes, files changed, last assistant text, `branchRef: "br_N"`) |
 
 `inline` is **never** permitted for `discard` (failed paths must be removed to prevent self-conditioning) or `auto_folded`.
 
 ### Verbatim Native Provider Blocks
 
-- Each `node_append` stores `rawProviderBlocks` verbatim as received from the provider API (preserving Claude thinking block signatures, Gemini `thoughtSignature` parts, and OpenAI `reasoning.encrypted_content` items).
+- Each `node_append` stores `rawProviderBlocks` verbatim as received from the provider API (preserving Claude thinking block signatures and Gemini `thoughtSignature` parts).
 - `irView` (Canonical Event IR) is a **read-only projection** used for `br_N.txt` rendering, `CapsuleCompiler`, telemetry, and cross-provider handoff. Same-provider replay **never** re-serializes native blocks from `irView`.
 - String slicing operates on UTF-16 code-point / UTF-8 boundaries (never splitting surrogate pairs). Object keys in serialized tool schemas use deterministic insertion order.
 
 ### Provider Caching Profiles (`ApiLane` Adapters)
 
-| Provider | Minimum Prefix | Breakpoint / Layout Strategy | Read / Write Multipliers | Known Quirks |
-| :--- | :--- | :--- | :--- | :--- |
-| **Anthropic** (`claude-sonnet-5-6`, etc.) | 512 tokens | Explicit `cache_control` (max 4): (1) end of static `system`+`tools`, (2) fork point `A` when inside a branch, (3) previous turn, (4) current tail. (20-block lookback limit.) | 0.05× read; 1.25× (5m TTL) / 2.0× (1h TTL) write | Parallel tool calls count as 1 lookback position. Empty thinking text may occur on 5.5 (5.6 behavior checked in Phase 1 smoke test). |
-| **Gemini 4** (`generateContent` API) | 4,096 tokens | Implicit caching only (no explicit breakpoints). Store `functionCall` + `thoughtSignature` parts verbatim. | 0.05× read; 1.0× write (1.25× effective 2027-01-12) | Trailing ≥2,050 tokens always billed at full rate. |
-| **OpenAI-compatible** (GPT-5.6+ / OpenRouter / Ollama) | 1,024 tokens | System prompt placed in a `developer` message (never top-level `instructions`, which GPT-6.2+ appends uncached). Replay `reasoning.encrypted_content` when stateless. | 0.1× read (0.05× on select tiers); 1.25× write on GPT-5.6+ | Cached token count rounded down to multiples of 128; 30m default TTL. |
+| Provider | Wire API | Minimum Prefix | Breakpoint / Layout Strategy | Read / Write Multipliers | Known Quirks |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Anthropic** (`claude-sonnet-5-6`, etc.) | Messages API | 512 tokens | Explicit `cache_control` (max 4): (1) end of static `system`+`tools`, (2) fork point `A` when inside a branch, (3) previous turn, (4) current tail. (20-block lookback limit.) | 0.05× read; 1.25× (5m TTL) / 2.0× (1h TTL) write | Parallel tool calls count as 1 lookback position. Empty thinking text may occur on 5.5 (5.6 checked when live key is supplied). |
+| **Gemini 4** | `generateContent` API | 4,096 tokens | Implicit caching only (no explicit breakpoints). Store `functionCall` + `thoughtSignature` parts verbatim. | 0.05× read; 1.0× write (1.25× effective 2027-01-12) | Trailing ≥2,050 tokens always billed at full rate. |
+| **OpenAI-compatible** (OpenAI / OpenRouter / Ollama) | Chat Completions API | 1,024 tokens | System prompt placed in a `developer` message (never top-level `instructions`). | 0.1× read (0.05× on select tiers); 1.25× write on GPT-5.6+ | Cached token count rounded down to multiples of 128; 30m default TTL. Responses-API `encrypted_content` is out of scope for v1. |
 
 ### Trunk Overflow Path (Epoch Compaction)
 
-If the trunk approaches its model context window limit (default trigger: 85% of window), the harness refuses to edit prior nodes. Instead, at a clean between-turn boundary (never mid-`tool_use`), it appends an `epoch_compact` record carrying a deterministic + structured summary (constraints, fold history, negative memory, workspace state, and `br_N`/`out_N` refs) and starts a new root node in `newEpoch = epoch + 1`. All previous epoch nodes remain immutable in `session.jsonl` and retrievable via `unfold`.
+Epoch compaction triggers when the lane's active input tokens exceed **`lane.contextBudgetTokens`** (configurable per lane; e.g., `120,000` tokens — never 85% of a 1M window, which is too late to prevent context rot). It may run at **any point with no pending `tool_use`**: if a branch is currently open, the harness auto-folds that branch first. It appends an `epoch_compact` record carrying a deterministic + structured summary from `src/core/summarizer.ts` and starts a new root node in `newEpoch = epoch + 1`. All previous epoch nodes remain immutable in `session.jsonl` and retrievable via `unfold`.
 
 ---
 
@@ -225,20 +268,26 @@ If the trunk approaches its model context window limit (default trigger: 85% of 
 
 ### Single-Budget Pre-History Interceptor
 
-`output-interceptor.ts` intercepts **every** tool output (both success and failure) **before** creating a `node_append` record. One shared budget function governs both truncation and spill-to-disk, eliminating trigger mismatch bugs (such as truncating by line count while only saving past a byte threshold).
+`output-interceptor.ts` intercepts **every** tool output (both success and failure) **before** creating a `node_append` record. One shared budget function governs both truncation and spill-to-disk, eliminating trigger mismatch bugs.
 
 - **Inline threshold:** `<= 16 KB` (~4,000 tokens) — stored inline verbatim (unless turn cap is exceeded).
 - **Preview cap:** `<= 8 KB` when spilled.
-- **Per-turn combined cap:** `32 KB` across parallel tool calls in a single turn, allocated deterministically in tool-call order.
+- **Per-turn combined cap:** `32 KB` across parallel tool calls in a single turn. Before distributing preview bytes in tool-call order, the allocator reserves a **minimum `256`-byte pointer slot** per spilled call so trailing calls always carry a valid `out_N` recall pointer.
 - **Streaming disk capture:** Shell output streams directly to `outputs/out_N.txt` with a hard `10 MB` cap (excess bytes counted and flagged `[capture capped at 10 MB]`).
 - **Immutability:** The exact preview string sent to the model is saved in `artifact_register.previewSent` and in the `node_append` record. Resuming a session or switching models replays the stored string verbatim and **never** regenerates previews.
 
+### Unified Artifact View (`text` | `json_pretty`)
+
+Every artifact registers `view: "text" | "json_pretty"` in `artifact_register`. **Both** preview generation **and** `unfold` (search, matching, and line numbers) operate on that exact single view so coordinates always agree:
+
+- **`text` view:** Strips ANSI escape sequences and carriage-return (`\r`) progress updates, and splits strictly on `\n`. Raw bytes remain untouched on disk in `out_N.txt`.
+- **`json_pretty` view:** For JSON payloads larger than 16 KB, uses a **token-level JSON pretty-printer** that reformats whitespace and newlines **without parsing numeric values or deduplicating object keys** (preserving arbitrary-precision integers like `12345678901234567890` and duplicate keys). If tokenization fails, falls back to `text`.
+- **Binary outputs:** Payloads containing NUL bytes in the first 8 KB are summarized with byte size and SHA-256 rather than printed.
+
 ### Signal-Aware Preview Layout
 
-ANSI escape codes and carriage-return (`\r`) progress updates are stripped **in the preview only**; raw bytes are preserved in `out_N.txt`. Binary outputs (NUL bytes detected in first 8 KB) are summarized with byte size and SHA-256 rather than printed.
-
 ```text
-[out_12] run_shell `bun test` exit=1 | 5,000 lines, 412,380 bytes | partial view (heuristic)
+[out_12] run_shell `bun test` exit=1 | 5,000 lines, 412,380 bytes | view=text | partial view (heuristic)
 --- head (L1-30) ---
 ...
 --- signals: 14 matches, showing 4 clusters ---
@@ -250,30 +299,29 @@ omitted: L31-3414, L3424-4940
 recall: unfold({ ref: "out_12", pattern: "..." | startLine: N, endLine: M | charOffset: K })
 ```
 
-- **`run_shell`:** Head (`L1–30`) + clustered signal matches (case-insensitive pattern `error|fatal|panic|exception|traceback|assert|fail`, digit-normalized deduplication so repeated noise collapses, keeping first and last distinct clusters with ±3 context lines, bounded within preview cap) + tail (last 60 lines) + explicit omitted ranges. Signals only add lines to the preview; a missed pattern costs one `unfold` call and loses zero data.
+- **`run_shell`:** Head (`L1–30`) + clustered signal matches (case-insensitive pattern `error|fatal|panic|exception|traceback|assert|fail`, digit-normalized deduplication, first and last distinct clusters with ±3 context lines, bounded within preview cap) + tail (last 60 lines) + explicit omitted ranges. Signals only add lines to the preview; a missed pattern costs one `unfold` call and loses zero data.
 - **`read_file`:** Head preview up to cap + continue-from line hint (`startLine`).
 - **`grep`:** First matches + per-file match count summary.
-- **Long lines (`> 2,000` chars):** Switch to UTF-8-safe character windows anchored cleanly on code-point boundaries.
-- **Valid JSON (`> 16 KB`):** Deterministic structural outline (top-level keys, types, array lengths, sample items). Raw bytes are kept in `out_N.txt`, and line-range recall targets a deterministic pretty-printed view derived on read.
+- **Long lines (`> 2,000` UTF-16 code units):** Switch to character windows aligned cleanly on UTF-16 code-point boundaries (never splitting surrogate pairs).
 
 ### Unified `unfold` Tool
 
-Both spilled outputs (`out_N`) and closed branches (`br_N`, rendered as deterministic line-numbered UTF-8 text) share one tool schema and reader:
+Both spilled outputs (`out_N`), capsules (`cap_N`), and closed branches (`br_N`, rendered as deterministic line-numbered UTF-8 text) share one tool schema and reader:
 
 ```ts
 type UnfoldArgs = {
-  ref: string;          // Ledger ID only: "out_12" or "br_1"
+  ref: string;          // Ledger ID only: "out_12", "br_1", or "cap_1"
   pattern?: string;     // Literal substring match (case-insensitive) in v1 (prevents ReDoS)
-  startLine?: number;   // 1-indexed inclusive
-  endLine?: number;     // 1-indexed inclusive
-  charOffset?: number;  // 0-indexed char offset within startLine for single-line / minified blobs
+  startLine?: number;   // 1-indexed inclusive in artifact's recorded view
+  endLine?: number;     // 1-indexed inclusive in artifact's recorded view
+  charOffset?: number;  // 0-indexed UTF-16 code unit offset within startLine
 };
 ```
 
 - **Path safety:** `ref` is resolved strictly via the `artifact_register` ledger map; direct path strings and `../` traversal are rejected.
 - **Fixed output cap:** Returns at most `8 KB` per call with pagination metadata (`nextStartLine` or `nextCharOffset`). `unfold` results are **never** spilled again.
-- **Long-line matching:** When `pattern` matches a line longer than 2,000 chars, returns a bounded window around the match together with its `charOffset`, never the entire line.
-- **Miss handling:** If `pattern` finds zero matches, returns an explicit `"no match for '<pattern>'"` plus a brief outline (line count, size, and first/last headers).
+- **Long-line matching:** When `pattern` matches a line longer than 2,000 UTF-16 code units, returns a bounded window around the match together with its `charOffset`, never the entire line.
+- **Miss handling:** If `pattern` finds zero matches, returns an explicit `"no match for '<pattern>'"` plus a brief outline (line count, size, view, and first/last headers).
 
 ---
 
@@ -283,20 +331,22 @@ type UnfoldArgs = {
 
 ### Git Workspaces (Side-Index Snapshot)
 
-1. Copy `.git/index` to `<session-dir>/side-index`.
-2. Run `git add -A` and `git write-tree` with `GIT_INDEX_FILE=<session-dir>/side-index` and `GIT_OBJECT_DIRECTORY=<session-dir>/git-objects` (with `GIT_ALTERNATE_OBJECT_DIRECTORIES=<repo>/.git/objects`).
-3. Record the resulting `treeSha` in `snapshot_record`.
-4. Comparing entry and exit `treeSha` via `git diff-tree` detects modified, added, and deleted files **even when files were already dirty before the branch opened** (fixing `git status`'s blind spot).
+1. Resolve repository paths via `git rev-parse --git-path index` and `git rev-parse --git-path objects` (so linked worktrees where `.git` is a file resolve correctly).
+2. If the index file exists, copy it to `<session-dir>/side-index`; for a brand-new repository with no index yet, start from an empty temporary `GIT_INDEX_FILE`.
+3. Run `git add -A` and `git write-tree` with `GIT_INDEX_FILE=<session-dir>/side-index`, `GIT_OBJECT_DIRECTORY=<session-dir>/git-objects`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES=<resolved-git-objects>`.
+4. Record the resulting `treeSha` in `snapshot_record`.
+5. Compute diffs using `git diff-tree --no-ext-diff --no-textconv --binary` **with the same `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` env vars set on reads** so newly written objects resolve without `bad object` errors. This detects modified, added, and deleted files even when files were already dirty before the branch opened.
 
 **Disclosure & artifacts:**
 - Wording strictly says **"Files changed during the branch (NOT reverted)"** because concurrent user edits cannot be separated from agent edits.
 - On `fold` and `discard`, the unified diff is saved as artifact `out_N` (via `artifact_register`) and referenced in the returned result so the trunk can inspect or manually revert changes with `edit_file`.
-- Known caveats disclosed in snapshot output: ignored files, databases, package installs, running background processes, and network side effects are not captured; `git add` invokes repository clean filters (and Git LFS may write to `.git/lfs`); submodules record commit pointers only. Note also that future `/restore` must verify borrowed objects still exist (prior `git gc` may prune unreachable objects).
+- Caveats disclosed in snapshot output: ignored files (such as `node_modules`), databases, package installs, running background processes, and network side effects are not captured; `git add` invokes repository clean filters (and Git LFS may write to `.git/lfs`); submodules record commit pointers only. Future `/restore` must verify borrowed objects still exist (prior `git gc` may prune unreachable objects).
 
-### Non-Git Workspaces (Fallback)
+### Non-Git Workspaces (Per-Snapshot Baseline Fallback)
 
-- Before the first `edit_file` mutates a file during a session/branch, save its original content into `<session-dir>/nongit-originals/<sha256-path>.orig` and record the post-edit `sha256`.
-- Disclosure explicitly states: `"non-git workspace: shell side effects not snapshotted"`.
+- Key backups by `snapshotId` under `<session-dir>/nongit-originals/<snapshotId>/<sha256-path>.orig`.
+- Before the first `edit_file` mutates a file during a snapshot window, record its prior content (`status: "present"`) or mark it `status: "absent"` if creating a new file, plus post-edit `sha256`, so subsequent branches get an accurate baseline.
+- Disclosure explicitly states: `"non-git workspace: shell side effects not snapshotted"`. For `CliLane` turns in non-git workspaces, file changes are reported as `"unknown"`.
 
 ---
 
@@ -311,7 +361,8 @@ export type Warmth = "likely_warm" | "likely_cold" | "unknown";
 
 export interface LaneTurnInput {
   text: string;
-  capsuleRef?: string;          // Set on fresh handoff or borrow entry
+  capsuleRef?: string;          // Set on fresh handoff or borrow entry ("cap_N")
+  deltaText?: string;           // Compiled via CapsuleCompiler.compileDelta(sinceSeq)
   changedFiles?: string[];      // Files changed since lane.lastSeenSeq
 }
 
@@ -320,121 +371,136 @@ export interface Lane {
   readonly kind: "api" | "cli";
   readonly provider: string;
   readonly modelId: string;
-  sessionMeta: Record<string, unknown>;
+  readonly ttlMs: number;
+  readonly contextBudgetTokens: number;
+  vendorSessionId?: string;
   lastSeenSeq: number;          // Advanced ONLY after target lane accepts the turn
   lastActiveAt: number;
-  warmth: Warmth;
   estimatedTokens: number;
+  warmth(now?: number): Warmth; // Computed dynamically; never stored stale
   runTurn(input: LaneTurnInput): AsyncIterable<LaneEvent>;
 }
 ```
 
+- **Shared `turn_event` logging:** Both `ApiLane` and `CliLane` emit `turn_event` records into `session.jsonl` on every user prompt, assistant text, tool call, tool result, and turn end, ensuring cross-CLI switches have complete context.
 - **`ApiLane`:** Implements `Lane` and composes `NodeTree`, `OutputInterceptor`, `BranchController`, and one provider adapter (`anthropic`, `gemini`, `openai-compat`, or `cache-sim`).
-- **`CliLane`:** Implements `Lane` using official CLI subprocesses:
-  - **`ClaudeCliLane`:** Invokes `/Users/athilla/.local/bin/claude` (`v2.1.353`) with `-p --output-format stream-json --resume <id> --model <model> --settings <json>`.
-  - **`AgyCliLane`:** Invokes `/opt/homebrew/bin/agy` (`v1.6.1`) with `-p --output-format stream-json --resume <id> --model <model> --settings <json>`. (Google retired AI Pro/Ultra/free tiers from `gemini` CLI on June 18, 2026 in favor of `agy` CLI.)
-  - Neither CLI lane parses or rewrites vendor private transcript files. Optional CLI-side output offloading (`PostToolUse.updatedToolOutput` on Claude Code, `overwriteResult` on Antigravity) and an `unfold` MCP server bridge are documented in `src/cli-lane/hooks-mcp.md`.
+- **`CliLane`:** Implements `Lane` using official CLI subprocesses resolved via `PATH` (with optional config/env binary override):
+  - **`ClaudeCliLane`:** Invokes `claude` with `-p --output-format stream-json --resume <id> --model <model> --settings <json>` and an explicit permission mode (never `--dangerously-skip-permissions` by default).
+  - **`AgyCliLane`:** Invokes `agy` with `-p --output-format stream-json --resume <id> --model <model> --settings <json>` and an explicit permission mode (never `--dangerously-skip-permissions` by default). (Google retired AI Pro/Ultra/free tiers from `gemini` CLI on June 18, 2026 in favor of `agy` CLI.)
+  - **CLI artifact access:** Passes `--add-dir <sessionDir>/outputs --add-dir <sessionDir>/branches` (strictly those two directories, never `session.jsonl` or `git-objects/`). Neither CLI lane parses or rewrites vendor private transcript files. Optional CLI-side offload hooks (`PostToolUse.updatedToolOutput` / `overwriteResult`) and an `unfold` MCP server bridge are documented in `src/cli-lane/hooks-mcp.md`.
 
-### Deterministic `CapsuleCompiler`
+### Deterministic `CapsuleCompiler` & `compileDelta(sinceSeq)`
 
-A switch must succeed even when the outgoing model is unavailable or rate-limited. `CapsuleCompiler` therefore compiles a self-contained ~2k–4k token **Handoff Capsule** deterministically from `session.jsonl`, `artifact_register`, and `snapshot_record`:
+A switch must succeed even when the outgoing model is unavailable or rate-limited. `CapsuleCompiler` compiles strictly from `turn_event`, `branch_close`, `artifact_register`, and `snapshot_record`:
 
-1. Verbatim user constraints & active objective.
-2. Recent fold summaries (`findings`, `rejected`, `evidence`, `openQuestions`).
-3. Negative memory ledger (`discard` reasons).
-4. Workspace state (files changed since target lane's `lastSeenSeq` + diff ref `out_N`).
-5. Recent shell commands with exit codes and `out_N` / `br_N` recall refs.
-6. **Optional enrichment:** When the outgoing lane is available and `likely_warm`, it may supply a concise model-written section (`goal`, `decisions`, `rejected`, `nextStep`). Failure or timeout falls back silently to the deterministic base capsule.
+- **`compileCapsule()`** (~2k–4k tokens, saved as `outputs/cap_N.txt` with `kind: "capsule"`):
+  1. Verbatim user constraints & active objective.
+  2. Recent fold summaries (`findings`, `rejected`, `evidence`, `openQuestions`).
+  3. Negative memory ledger (`discard` reasons).
+  4. Workspace state (files changed since target lane's `lastSeenSeq` + diff ref).
+  5. Recent shell commands with exit codes and recall refs.
+  6. **Ref rendering by target:** For `ApiLane` targets, render ledger IDs (`out_12`, `br_1`); for `CliLane` targets, render **absolute paths** inside `outputs/` and `branches/` so the CLI can read them directly via `--add-dir`.
+  7. **Optional enrichment:** When the outgoing lane is available and `warmth() === "likely_warm"`, it may supply a concise model-written section (`goal`, `decisions`, `rejected`, `nextStep`). Failure or timeout falls back silently to the deterministic base capsule.
+- **`compileDelta(sinceSeq)`:** Summarizes `turn_event`, `branch_close`, `artifact_register`, and `snapshot_record` entries with `seq > sinceSeq` plus changed files (or `"unknown"` in non-git CLI sessions).
 
 ### Switch (`A → B`), Borrow (`A → B → A`), and TTL-Aware Return Policy
 
 - **Between-turn boundary only:** Switching or borrowing is rejected while a `tool_use` is pending.
-- **Switch Cost Guard:** Before switching, `LaneManager` prints a single-line estimate comparing raw transcript tokens vs capsule tokens, current lane warmth, and chosen return strategy, allowing user override.
-- **`lastSeenSeq` safety:** `targetLane.lastSeenSeq` advances **only after** `targetLane` accepts the turn and emits its completion event.
-- **Delta file disclosure:** Every resumed delta automatically includes the list of files changed (via snapshot tree diff) since the target lane was last active.
+- **Switch Cost Guard:** Before switching, `LaneManager` prints a single-line estimate comparing raw transcript tokens vs capsule/delta tokens, `targetLane.warmth()`, and chosen return strategy, allowing user override.
+- **`lastSeenSeq` safety:** `targetLane.lastSeenSeq` updates (via persisted `lane_update`) **only after** `targetLane` accepts the turn and emits `turn_end`.
 - **Return policy** (configurable thresholds, user-overridable):
 
 | Target Lane State | Default Strategy | Reason |
 | :--- | :--- | :--- |
-| `likely_warm` & within context budget | **Resume + Delta** | Preserves working-set fidelity while reusing warm cache |
-| `likely_cold` & `estimatedTokens <= 30,000` | **Resume + Delta** | Absolute re-prefill savings are small; fidelity wins |
-| `likely_cold` & `estimatedTokens > 30,000` | **Fresh Lane + Full Capsule** | Avoids expensive cold re-prefill |
-| Over context budget (any warmth) | **Fresh Lane + Full Capsule** | Resets window headroom cleanly |
+| `warmth() === "likely_warm"` & within `contextBudgetTokens` | **Resume + Delta** (`compileDelta`) | Preserves working-set fidelity while reusing warm cache |
+| `warmth() === "likely_cold"` & `estimatedTokens <= 30,000` | **Resume + Delta** (`compileDelta`) | Absolute re-prefill savings are small; fidelity wins |
+| `warmth() === "likely_cold"` & `estimatedTokens > 30,000` | **Fresh Lane + Full Capsule** (`cap_N`) | Avoids expensive cold re-prefill |
+| Over `contextBudgetTokens` (any warmth) | **Fresh Lane + Full Capsule** (`cap_N`) | Resets window headroom cleanly |
 
 `unknown` warmth is treated as `likely_cold` and corrected empirically from `cache_read` tokens in the next response. Borrowed lane results return to Lane A as a compact message appended at the tail (never mutating Lane A's prefix).
 
 ---
 
-## 8. Error Handling, Crash Recovery & Security
+## 8. Permissions, Error Handling, Crash Recovery & Security
 
-- **Torn JSONL line:** On load, if the final line of `session.jsonl` fails JSON parsing, truncate it back to the last valid newline and log a recovery notice.
-- **Dangling `tool_use`:** If reload reveals a `tool_use` node without a matching `tool_result`, inject a synthetic `is_error: true` `tool_result` stating `"Process interrupted before tool outcome was recorded; state is unknown."` Never re-execute side-effecting tools automatically.
-- **API / CLI failures:** Missing API keys, missing CLI binaries, non-zero subprocess exit codes, and rate limits surface structured error events with actionable remediation text. Rate limits on an outgoing lane still allow switching via the deterministic `CapsuleCompiler`.
-- **Security hygiene:** Session storage lives outside git repos with `0700`/`0600` permissions (command logs and snapshots may contain secrets); `unfold` enforces ledger-only `ref` resolution; `unfold.pattern` is literal-only in v1 (no regex backtracking DoS).
+### Default Permission & Execution Safety (`src/core/permissions.ts`)
+
+- **Interactive default policy:** File reads (`read_file`, `grep`, `glob`, `unfold`) inside workspace root are auto-allowed. `edit_file` and `run_shell` prompt for user approval with a per-session allow option. Eval/test runners inject an explicit non-interactive `PermissionPolicy`.
+- **Path confinement:** Resolve real paths (`fs.realpath`) for all file tools and reject reads/writes outside the workspace root (except ledger-resolved `outputs/` and `branches/` via `unfold`).
+- **Safe `run_shell` execution:** Strip provider API key env vars (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`), close stdin (`stdio: ["ignore", "pipe", "pipe"]`), enforce a default `60s` timeout, spawn detached (`detached: true`), and kill the entire process group (`process.kill(-pid, "SIGKILL")`) on timeout or abort.
+
+### Crash Recovery & Error Handling
+
+- **Torn JSONL line:** On load, if the final line of `session.jsonl` lacks a trailing `\n` — **even if it parses as valid JSON** — truncate it back to the last `\n` and log a recovery notice.
+- **Active-head-only repair:** Inspect **only the active-head path** for dangling `tool_use` nodes. Never repair closed branches, and never repair trunk's `A(branch)` node while a branch is open.
+- **Commit-point replay:**
+  - If `branch_close` exists without a matching `head_move`, replay the `head_move` to `trunkResultNodeId`.
+  - If a trunk result `node_append` exists without a matching `branch_close`, ignore it (the branch remains open).
+- **Dangling `tool_use` on active head:** Inject a synthetic `is_error: true` `tool_result` stating `"Process interrupted before tool outcome was recorded; state is unknown."` Never re-execute side-effecting tools automatically.
+- **API / CLI failures:** Missing API keys, missing CLI binaries on `PATH`, non-zero subprocess exits, and rate limits surface structured error events. Rate limits on an outgoing lane still allow switching via the deterministic `CapsuleCompiler`.
+- **Security hygiene:** Session storage lives outside git repos with `0700`/`0600` permissions; `unfold` enforces ledger-only `ref` resolution; `unfold.pattern` is literal-only in v1.
 
 ---
 
 ## 9. Verification, Offline Simulator & Eval Suite (`mh bench`)
 
-### Offline `CacheSimAdapter` & Provider Profiles
+### Offline `cache-sim-engine.ts` & Provider Profiles
 
-`CacheSimAdapter` hashes exact serialized request blocks from index 0 and models provider quirks using dated rates in `src/core/pricing.json` (currently anchored to Claude Sonnet 5.6: $2.00 input, $10.00 output, $2.50 5m write, $4.00 1h write, $0.10 read per MTok; OpenAI and Gemini base rates recorded in `pricing.json` with their verification date):
+`src/api-lane/adapters/cache-sim-engine.ts` hashes exact serialized request blocks from index 0 and models provider quirks using dated rates in `src/core/pricing.json` (anchored to Claude Sonnet 5.6: $2.00 input, $10.00 output, $2.50 5m write, $4.00 1h write, $0.10 read per MTok; OpenAI and Gemini base rates stored with their verification date):
 
 - **Claude Sonnet 5.6:** 512 min, 4 breakpoints, 20-block lookback, 0.05× read, 1.25×/2.0× write, 5m TTL refreshed on use.
 - **OpenAI GPT-5.6+:** 1,024 min, implicit/4 write slots, cached tokens rounded down to 128, 0.1× read, 1.25× write, 30m TTL.
 - **Gemini 4:** 4,096 min, implicit only, trailing 2,050 tokens uncached, 0.05× read, 1.0× write (1.25× effective 2027-01-12).
-- **Calibration gate:** Simulator cached-token counts must match live provider API counts within **≤10%**.
+- **Calibration gate (conditional on API key):** Simulator cached-token counts must match live provider API counts within **≤10%**.
 
 ### Eval Arms, Metrics & Scenarios
 
 - **4 Arms:** `A` (properly cached linear baseline — never an uncached straw man), `B1` (branch/fold/unfold only), `B2` (output interceptor only), `B3` (both).
-- **2 Layers:** Offline deterministic scripted trajectories ($0, virtual clock, seeded fixtures) + Live runs (≥10 runs per scenario/arm, reporting median & IQR).
+- **2 Layers:** Offline deterministic scripted trajectories ($0, virtual clock, seeded fixtures) + conditional Live runs (≥10 runs per scenario/arm with `--max-spend-usd`, reporting median & IQR).
 - **Metrics:** KV-Cache hit rate %, effective USD cost (all requests including branch/fold), uncached & write tokens, avoidable miss tokens, peak context (trunk & branch), trunk context area (`Σ` tokens over turns), turn/call overhead, planted-fact recall %, task success rate (hidden tests), API validity failures (target: 0).
 
-| ID | Scenario | Measures |
+| ID | Scenario | Notes & Measures |
 | :--- | :--- | :--- |
-| `S1` | Explore-then-fold sweep (`P=50k`, `D ∈ {2k, 10k, 40k}`, later requests `∈ {1, 5, 20, 50}`) | Empirical USD break-even surface vs theoretical formula |
-| `S2` | Failed fix + `discard` (branch edits 2 files + installs dep, then discards) | Disclosure accuracy, stale-belief detection, hidden tests |
-| `S3` | 5,000-line test log with root cause at random middle line + 20 decoy `ERROR` lines (+ huge grep, 200 KB single-line JSON, ANSI/unicode variants) | Signal-aware preview recall, recovery cost, peak context |
-| `S4` | Post-fold detail recall (10 planted facts, 3 in summary, 7 queried half via paraphrase, 2 absent facts) | `unfold` recall, zero fabrication on absent facts |
-| `S5` | Pinned small TypeScript repo, 3 dependent tasks (investigate, try 2 approaches, implement) | End-to-end task success, cost, peak trunk context |
-| `S6` | Cache adversaries (6-minute virtual pause, >20-block branch, <2,050-token turns, changed key order, effort change) | Avoidable miss detection & breakpoint correctness |
+| `S1` | Explore-then-fold sweep (`P=50k`, `D ∈ {2k, 10k, 40k}`, later requests `∈ {1, 5, 20, 50}`) | Overrides `foldThresholdTokens = 0` and `budget.maxTokens = 100_000` so 2k folds and 40k stays open. Measures empirical USD break-even surface vs theoretical formula. |
+| `S2` | Failed fix + `discard` (branch edits 2 files + installs dep, then discards) | Disclosure verifies tracked/untracked edits (gitignored `node_modules` is not expected in snapshot disclosure). Measures stale-belief handling & hidden tests. |
+| `S3` | 5,000-line test log with root cause at random middle line + 20 decoy `ERROR` lines (+ huge grep, 200 KB single-line JSON with big ints & duplicate keys, ANSI/unicode variants) | Unified-view preview recall, recovery cost, peak context. |
+| `S4` | Post-fold detail recall (10 planted facts, 3 in summary, 7 queried half via paraphrase, 2 absent facts) | Reports literal-search paraphrase recall honestly (without tuning the scenario to pass) and zero fabrication on absent facts. |
+| `S5` | Pinned small TypeScript repo, 3 dependent tasks (investigate, try 2 approaches, implement) | End-to-end task success, cost, peak trunk context. |
+| `S6` | Cache adversaries (6-minute virtual pause, >20-block branch, <2,050-token turns, changed key order, effort change) | Avoidable miss detection & breakpoint correctness. |
 
-### CI Conformance Tests
+### CI Conformance Tests (`src/eval/conformance.ts`)
 
-1. Consecutive requests in a lane have byte-identical serialized prefixes up to the prior tail (ignoring moved `cache_control` markers).
+1. Consecutive requests along a **parent chain** have byte-identical serialized prefixes up to the prior tail (ignoring moved `cache_control` markers). Branch→trunk and new epochs are verified as intentional divergences.
 2. Post-fold trunk request matches pre-branch history byte-identically through assistant turn `A`.
-3. `tool_use` / `tool_result` pairing validator fuzzed across sibling calls, nested `branch`, out-of-branch `fold`/`discard`, and abrupt branch termination.
-4. Kill-after-every-JSONL-record (including mid-line truncation) reloads to a valid payload without repeating side effects.
+3. `tool_use` / `tool_result` pairing validator fuzzed across sibling calls on `branch`/`fold`/`discard`, nested `branch`, invalid arguments, out-of-branch `fold`/`discard`, and abrupt branch termination.
+4. Kill-after-every-JSONL-record (including missing trailing `\n` even on valid JSON, plus post-`branch_close` / pre-`head_move` crash) reloads to a valid active-head payload without corrupting trunk or repeating side effects.
 5. Offline replay reproduces identical request hashes across runs.
 
 ### Target Pass Gates
 
-- `0` API validity failures and `0` avoidable miss tokens outside `S6`.
-- `B3` task success rate ≥ `A`.
-- `B3` peak trunk context ≥ `40%` below `A` on `S3` and `S5`.
-- `S3` and `S4` recall ≥ `90%` live, with `0` fabricated answers for absent facts.
-- Cost reported honestly alongside the break-even curve (higher cost on short runs is an expected, valid measurement).
+- **Mandatory offline Phase 1 gate:** `0` validity failures, `0` avoidable miss tokens outside `S6`, all conformance tests pass, `S1` break-even within 10% of formula, `S3` peak trunk context ≥ `40%` below `A`.
+- **Conditional live gates (require user-supplied API key & `--max-spend-usd`):** `B3` task success ≥ `A`, `B3` peak trunk context ≥ `40%` below `A` on `S3` & `S5`, simulator calibration ≤ `10%`, `S3` live recall ≥ `90%`, `S4` live recall reported honestly with `0` fabricated answers for absent facts.
 
 ---
 
-## 10. Phased Build Order & Early Smoke Tests
+## 10. Phased Build Order & Conditional Smoke Tests
+
+### Phase 0 — Scaffold & Frozen Contracts
+Initialize `package.json`, `tsconfig.json`, and `src/core/types.ts` (all 13 frozen contracts) as the base commit before spawning parallel implementation workers in separate git worktrees.
 
 ### Phase 1 — Core Engine, `ApiLane`, Simulator & Eval Bench
-Build `src/core/` (`types`, `session-store`, `artifact-store`, `unfold`, `snapshot`, `telemetry`, `pricing.json`), `src/api-lane/` (`node-tree`, `branch-controller`, `output-interceptor`, `tools`, `agent-loop`, adapters: `anthropic`, `gemini`, `openai-compat`, `cache-sim`), and `src/eval/` (`conformance`, `simulator`, `S1–S6`, `runner`).  
-**Early smoke tests:**
-- Verify live fork → fold → continue with thinking enabled on Claude Sonnet 5.6 (confirms C1–C3 and checks whether thinking text is empty on 5.6).
-- Run `S1`, `S6`, and CI conformance tests before building Phase 2.
+- **Offline gate (required before Phase 2):** Build `src/core/` (`session-store`, `artifact-store`, `unfold`, `snapshot`, `summarizer`, `permissions`, `telemetry`, `pricing.json`), `src/api-lane/` (`node-tree`, `branch-controller`, `output-interceptor`, `tools`, `agent-loop`, adapters including `cache-sim-engine` + `cache-sim`), and `src/eval/` (`conformance`, `S1–S6`, `runner`). Pass all CI conformance tests, `S1`, and `S6`.
+- **Conditional live smoke test (when API key & `--max-spend-usd` are supplied):** Live fork → fold → continue with thinking enabled on Claude Sonnet 5.6 using `prefix_mismatch_behavior: "error"` to confirm C1–C3 and check whether thinking text is empty on 5.6.
 
 ### Phase 2 — Multi-Model Handoff & Official CLI Lanes
 Build `src/core/capsule.ts`, `src/core/lane-manager.ts`, `src/cli-lane/claude-cli-lane.ts`, `src/cli-lane/agy-cli-lane.ts`, and `src/cli-lane/hooks-mcp.md`.  
-**Early smoke tests:**
-- Verify `agy` v1.6.1 works with the user's Google plan in `-p --output-format stream-json` scripted mode and confirm permitted usage terms.
-- Verify `claude -p --resume` cache TTL behavior (5m vs 1h) empirically via `usage_record`.
+- **Smoke tests:** Verify `agy` works with the user's Google plan in `-p --output-format stream-json` scripted mode and confirm permitted usage terms; verify `claude -p --resume` cache TTL behavior (5m vs 1h) empirically via `usage_record`.
 
 ### Phase 3 — Interactive REPL CLI (`mh`)
 Build `src/cli/index.ts` exposing interactive REPL commands:
-- `/branch <goal>`, `/fold`, `/discard <reason>`, `/tree`, `/unfold <ref> [query]`
+- `/branch <goal>` (sends user prompt asking the model to invoke `branch({ goal })`)
+- `/fold`, `/discard <reason>` (closes a branch paused via Ctrl-C at harness level)
+- `/tree`, `/unfold <ref> [query]`
 - `/switch <model|lane>`, `/borrow <model|lane> <task>`
-- `/stats` (live cache hit %, effective cost USD, avoidable misses, lane warmth)
+- `/stats` (live cache hit %, effective cost USD, avoidable misses, `lane.warmth()`)
 - `/bench [suite]`, `/help`, `/exit`
