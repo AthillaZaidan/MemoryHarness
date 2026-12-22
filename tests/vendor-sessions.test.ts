@@ -3,11 +3,17 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ApiLane } from "../src/api-lane/agent-loop.js";
-import { createWiredApiLane, type WiredApiLane } from "../src/api-lane/factory.js";
+import {
+  createWiredApiLane,
+  getSessionServices,
+  type WiredApiLane,
+} from "../src/api-lane/factory.js";
 import { AgySessionDriver } from "../src/cli-lane/agy-session.js";
 import { createClaudeCliAdapter } from "../src/cli-lane/session-lanes.js";
-import { VendorSessionAdapter } from "../src/cli-lane/session-adapter.js";
+import { createLatestStepCheck, VendorSessionAdapter } from "../src/cli-lane/session-adapter.js";
+import { LaneManager } from "../src/core/lane-manager.js";
 import { AllowAllPermissionPolicy } from "../src/core/permissions.js";
+import { FileSessionStore } from "../src/core/session-store.js";
 import type { LaneEvent, PermissionPolicy, ProviderAdapter } from "../src/core/types.js";
 import { FakeAgy, FakeClaude, installFakeBinary, type FakeVendor } from "./support/fake-vendors.js";
 
@@ -24,12 +30,17 @@ const lane = (): ApiLane => wired.lane;
 const lastInput = (): string => vendor.seen.at(-1)!.input;
 const sessionsSeen = (): string[] => vendor.seen.map(({ sessionId }) => sessionId);
 
-function createAdapter(name: Vendor, callHoldMs?: number): ProviderAdapter {
+function createAdapter(
+  name: Vendor,
+  store: FileSessionStore,
+  callHoldMs?: number,
+): ProviderAdapter {
   const binaryPath = installFakeBinary(root, `${name}-bin`);
   const options = { cwd: root, binaryPath, spawnImpl: vendor.spawnImpl };
-  if (name === "claude") return createClaudeCliAdapter({ ...options, modelId: "claude-sonnet-5-6" });
+  if (name === "claude") return createClaudeCliAdapter({ ...options, store, modelId: "claude-sonnet-5-6" });
   return new VendorSessionAdapter({
     driver: new AgySessionDriver({ ...options, callSettleMs: 5, callHoldMs }),
+    isLatestStep: createLatestStepCheck(store),
     profile: { ...createClaudeCliAdapter({ ...options, modelId: "m" }).profile, provider: "gemini" },
   });
 }
@@ -38,11 +49,12 @@ function openLane(
   name: Vendor,
   { permissions = new AllowAllPermissionPolicy() as PermissionPolicy, callHoldMs = 60_000 } = {},
 ): void {
+  const baseDir = path.join(root, ".home");
+  const store = FileSessionStore.open({ projectRoot: root, sessionId: "s", baseDir });
   wired = createWiredApiLane({
     projectRoot: root,
-    baseDir: path.join(root, ".home"),
-    sessionId: "s",
-    adapter: createAdapter(name, callHoldMs),
+    store,
+    adapter: createAdapter(name, store, callHoldMs),
     permissions,
     foldThresholdTokens: 1,
     systemPrompt: "SYSTEM RULES",
@@ -71,6 +83,21 @@ async function turn(
     events.push(event);
     onEvent?.(event);
   }
+  return events;
+}
+
+async function openManager(): Promise<LaneManager> {
+  const { store } = wired;
+  const { artifacts, snapshots } = getSessionServices(store);
+  const manager = new LaneManager({ store, artifacts, snapshots });
+  manager.register("vendor", { lane: lane() });
+  await manager.activate("vendor");
+  return manager;
+}
+
+async function managedTurn(manager: LaneManager, text: string): Promise<LaneEvent[]> {
+  const events: LaneEvent[] = [];
+  for await (const event of manager.runTurn({ text })) events.push(event);
   return events;
 }
 
@@ -200,6 +227,36 @@ describe.each([...VENDORS])("%s session lane", (name) => {
     expect(lastInput()).toEndWith("Which word?");
   });
 
+  test("drops an undone turn from the vendor session", async () => {
+    start(name);
+    vendor.play({ text: "Otter." }, { text: "Zebra." }, { text: "Otter, still." }, { text: "Yes." });
+    const manager = await openManager();
+    await managedTurn(manager, "Remember otter");
+    await managedTurn(manager, "Remember zebra");
+    await manager.undo();
+    expect(answers(await managedTurn(manager, "Which animal?"))).toEqual(["Otter, still."]);
+    await managedTurn(manager, "Sure?");
+    const [first, second, third, fourth] = sessionsSeen();
+    expect(second).toBe(first!);
+    expect(third).not.toBe(first!);
+    expect(fourth).toBe(third!);
+    expect(vendor.seen[2]!.input).toEndWith("Which animal?");
+    expect(vendor.seen[2]!.input).not.toContain("zebra");
+  });
+
+  test("continues the same vendor session after undo and redo", async () => {
+    start(name);
+    vendor.play({ text: "One." }, { text: "Two." }, { text: "Three." });
+    const manager = await openManager();
+    await managedTurn(manager, "First");
+    await managedTurn(manager, "Second");
+    await manager.undo();
+    await manager.redo();
+    await managedTurn(manager, "Third");
+    expect(new Set(sessionsSeen()).size).toBe(1);
+    expect(lastInput()).toBe("Third");
+  });
+
   test("starts a fresh vendor session from the summary after compaction", async () => {
     start(name);
     vendor.play({ text: "Noted." }, { text: "OK." });
@@ -290,6 +347,34 @@ describe("claude session lane", () => {
     expect(args![args!.indexOf("--system-prompt") + 1]).toBe("SYSTEM RULES");
     expect(args!.join(" ")).not.toMatch(/dangerously|bypass/i);
     expect(args!.join(" ")).not.toContain(token);
+  });
+
+  test("rewinds to the last kept message without resending the transcript", async () => {
+    start("claude");
+    vendor.play({ text: "One." }, { text: "Two." }, { text: "Three." });
+    const manager = await openManager();
+    await managedTurn(manager, "First");
+    await managedTurn(manager, "Second");
+    await manager.undo();
+    await managedTurn(manager, "Third");
+    const args = vendor.spawns.at(-1)!;
+    const [firstReply] = vendor.messageIds;
+    expect(args[args.indexOf("--resume-session-at") + 1]).toBe(firstReply!);
+    expect(args).toContain("--fork-session");
+    expect(lastInput()).toBe("Third");
+  });
+
+  test("replays the kept transcript when the rewind point is gone", async () => {
+    start("claude");
+    vendor.play({ text: "One." }, { text: "Two." }, { text: "Three." });
+    const manager = await openManager();
+    await managedTurn(manager, "First");
+    await managedTurn(manager, "Second");
+    await manager.undo();
+    vendor.messageIds.clear();
+    expect(answers(await managedTurn(manager, "Third"))).toEqual(["Three."]);
+    expect(lastInput()).toContain("One.");
+    expect(lastInput()).not.toContain("Two.");
   });
 
   test("reports the context size and cache use of each request", async () => {
