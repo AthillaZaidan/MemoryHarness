@@ -309,6 +309,21 @@ describe("WorkspaceSnapshotService (git robustness)", () => {
     expect(stored).toBeLessThan(1024 * 1024);
   });
 
+  test("namesOnly lists changed files without a patch or artifact", async () => {
+    const { root, store } = setup();
+    const artifactStore = new FileArtifactStore(store);
+    const service = new WorkspaceSnapshotService({ store, artifactStore });
+    const entry = await service.capture("entry");
+    writeFileSync(join(root, "new.txt"), "x\n");
+    const exit = await service.capture("exit");
+    const ids = [entry.snapshotId, exit.snapshotId] as const;
+    const names = await service.diff(...ids, { namesOnly: true });
+    expect(names).toMatchObject({ changedFiles: ["new.txt"], unifiedDiff: "" });
+    expect(names.diffArtifactRef).toBeUndefined();
+    expect(artifactStore.list()).toEqual([]);
+    expect((await service.diff(...ids)).diffArtifactRef).toBe("out_1");
+  });
+
   test("lists 12k new files with long names", async () => {
     const { root, snapshots } = setup();
     const entry = await snapshots.capture("entry");

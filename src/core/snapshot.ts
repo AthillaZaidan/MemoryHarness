@@ -33,6 +33,7 @@ const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_DIFF_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_UNTRACKED_BYTES = 50 * 1024 * 1024;
 const NEWLINE_BYTE = 0x0a;
+const MAX_CACHED_TREE_CHANGES = 8;
 const MAX_LISTED_PROBLEMS = 5;
 const MAX_PROBLEM_CHARS = 300;
 
@@ -126,6 +127,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
   private readonly caveatsBySnapshot = new Map<string, string[]>();
   private readonly unknownSnapshots = new Set<string>();
   private lastCapture: GitCapture | undefined;
+  private readonly treeChanges = new Map<string, readonly string[]>();
   private counter = 0;
 
   constructor(options: WorkspaceSnapshotServiceOptions) {
@@ -366,18 +368,25 @@ export class WorkspaceSnapshotService implements SnapshotService {
 
   private listTreeChanges(entryTreeSha: string, exitTreeSha: string): string[] {
     if (entryTreeSha === exitTreeSha) return [];
-    return this.requireGit([
-      "diff-tree",
-      "-r",
-      "--relative",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      entryTreeSha,
-      exitTreeSha,
-    ])
-      .split("\0")
-      .filter(Boolean);
+    const key = `${entryTreeSha}:${exitTreeSha}`;
+    let changes = this.treeChanges.get(key);
+    if (changes === undefined) {
+      changes = this.requireGit([
+        "diff-tree",
+        "-r",
+        "--relative",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        entryTreeSha,
+        exitTreeSha,
+      ])
+        .split("\0")
+        .filter(Boolean);
+      if (this.treeChanges.size >= MAX_CACHED_TREE_CHANGES) this.treeChanges.clear();
+      this.treeChanges.set(key, changes);
+    }
+    return [...changes];
   }
 
   private async streamPatch(entryTreeSha: string, exitTreeSha: string): Promise<GitPatch> {
@@ -613,7 +622,11 @@ export class WorkspaceSnapshotService implements SnapshotService {
     return new Set(snapshotIds.flatMap((id) => this.caveatsBySnapshot.get(id) ?? []));
   }
 
-  async diff(entrySnapshotId: string, exitSnapshotId: string): Promise<SnapshotDiffResult> {
+  async diff(
+    entrySnapshotId: string,
+    exitSnapshotId: string,
+    { namesOnly = false }: { namesOnly?: boolean } = {},
+  ): Promise<SnapshotDiffResult> {
     const entry = this.snapshots.get(entrySnapshotId);
     const exit = this.snapshots.get(exitSnapshotId);
     if (entry === undefined) {
@@ -628,7 +641,9 @@ export class WorkspaceSnapshotService implements SnapshotService {
         throw new Error("Git snapshot missing treeSha");
       }
       const changedFiles = this.listTreeChanges(entry.treeSha, exit.treeSha);
-      const { text: unifiedDiff, truncated } = await this.streamPatch(entry.treeSha, exit.treeSha);
+      const { text: unifiedDiff, truncated } = namesOnly
+        ? { text: "", truncated: false }
+        : await this.streamPatch(entry.treeSha, exit.treeSha);
       let diffArtifactRef: string | undefined;
       if (this.artifactStore !== undefined && unifiedDiff.length > 0) {
         const artifact = await this.artifactStore.writeArtifact({
@@ -668,7 +683,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       isGitRepo: false,
       changedFiles,
       unknownChanges,
-      unifiedDiff,
+      unifiedDiff: namesOnly ? "" : unifiedDiff,
       caveats: [
         "Files changed during the branch (NOT reverted).",
         NONGIT_CAVEAT,
