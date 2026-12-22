@@ -50,6 +50,7 @@ export interface ToolResult {
   exitCode?: number;
   bytes?: number;
   lines?: number;
+  startLine?: number;
 }
 
 export type MessageRole = "system" | "developer" | "user" | "assistant" | "tool";
@@ -120,6 +121,8 @@ export interface WriteArtifactOptions {
   kind: ArtifactKind;
   view: ArtifactView;
   content: string | Uint8Array;
+  viewText?: string;
+  lines?: number;
   refPrefix?: "out" | "br" | "cap" | "ep";
   tool?: string;
   command?: string;
@@ -184,6 +187,7 @@ export interface SnapshotEntry {
   treeSha?: string;
   changedFiles?: string[];
   nonGitBackups?: SnapshotNonGitEntry[];
+  unknownChanges?: boolean;
 }
 
 export interface SnapshotDiffResult {
@@ -199,7 +203,11 @@ export interface SnapshotDiffResult {
 
 export interface SnapshotService {
   capture(label: string): Promise<SnapshotEntry>;
-  diff(entrySnapshotId: string, exitSnapshotId: string): Promise<SnapshotDiffResult>;
+  diff(
+    entrySnapshotId: string,
+    exitSnapshotId: string,
+    options?: { namesOnly?: boolean },
+  ): Promise<SnapshotDiffResult>;
   listChangedFiles(sinceSnapshotId: string): Promise<string[] | "unknown">;
 }
 
@@ -228,6 +236,7 @@ export interface LaneCreateRecord extends SessionRecordBase {
   toolsJson: string;
   ttlMs: number;
   contextBudgetTokens: number;
+  endpoint?: string;
 }
 
 export interface LaneUpdateRecord extends SessionRecordBase {
@@ -328,6 +337,7 @@ export interface SnapshotRecord extends SessionRecordBase {
   treeSha?: string;
   changedFiles?: string[];
   nonGitBackups?: SnapshotNonGitEntry[];
+  unknownChanges?: boolean;
 }
 
 export interface ArtifactRegisterRecord extends SessionRecordBase {
@@ -358,6 +368,7 @@ export interface UsageRecord extends SessionRecordBase {
   ttftMs: number;
   costUsd: number;
   avoidableMissTokens: number;
+  isTrunk?: boolean;
 }
 
 export interface EpochCompactRecord extends SessionRecordBase {
@@ -444,6 +455,8 @@ export interface AdapterResponse {
   usage: NormalizedUsage;
 }
 
+export type AdapterDelta = { type: "text" | "thinking"; text: string };
+
 export interface ProviderAdapter {
   readonly provider: string;
   readonly profile: ProviderProfile;
@@ -457,7 +470,11 @@ export interface ProviderAdapter {
     nodes: readonly ContextNode[];
     forkNodeId?: string;
   }): AdapterRequest;
-  send(request: AdapterRequest, signal?: AbortSignal): Promise<AdapterResponse>;
+  send(
+    request: AdapterRequest,
+    signal?: AbortSignal,
+    onDelta?: (delta: AdapterDelta) => void,
+  ): Promise<AdapterResponse>;
   parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse;
   estimateTokens(text: string): number;
 }
@@ -470,7 +487,24 @@ export interface LaneTurnInput {
 }
 
 export type LaneEvent =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; messageId?: string }
+  | {
+      type: "status";
+      phase: "waiting" | "thinking" | "responding" | "compacting" | "retrying";
+      retryInMs?: number;
+    }
+  | { type: "text_delta"; messageId: string; text: string }
+  | { type: "thinking_delta"; messageId: string; text: string }
+  | { type: "message_reset"; messageId: string }
+  | { type: "tool_start"; toolCallId: string; toolName: string }
+  | {
+      type: "tool_end";
+      toolCallId: string;
+      durationMs: number;
+      isError: boolean;
+      exitCode?: number;
+    }
+  | { type: "branch_progress"; branchId: string; step: number; maxSteps: number }
   | { type: "tool_call"; toolCall: ToolCall }
   | { type: "tool_result"; toolResult: ToolResult }
   | {
@@ -497,6 +531,7 @@ export interface Lane {
   estimatedTokens: number;
   warmth(now?: number): Warmth;
   runTurn(input: LaneTurnInput, signal?: AbortSignal): AsyncIterable<LaneEvent>;
+  compactNow?(focus?: string): Promise<{ epochArtifactRef: string; summary: string } | null>;
 }
 
 export interface Capsule {
@@ -532,11 +567,15 @@ export interface DeltaPayload {
   recallRefs: string[];
 }
 
+export type PermissionMode = "ask" | "auto-read" | "allow-session" | "yolo";
+
 export interface PermissionRequest {
   toolName: string;
   target: string;
   reason: string;
   args: Record<string, unknown>;
+  grantScope?: string;
+  preview?: { diff: string; added: number; removed: number };
 }
 
 export type PermissionDecision = "allow" | "allow_session" | "deny";
