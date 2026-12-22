@@ -155,6 +155,21 @@ describe("line input", () => {
     expect(await controller.read("> ")).toBe("next");
   });
 
+  test("hands over lines finished during a turn and keeps the rest", async () => {
+    const { controller, type } = start();
+    type(`fix the texs\x7ft\rand ${PASTE_START}a\r\nb${PASTE_END}\\\rthen c\r\r`);
+    type("/stats\rlater\rdraft");
+    await settle();
+    expect(controller.takeQueuedLines()).toEqual(["fix the text", "and a\nb\nthen c"]);
+    expect(controller.takeQueuedLines()).toEqual([]);
+    expect(await controller.read("> ")).toBe("/stats");
+    expect(await controller.read("> ")).toBe("later");
+    const piped = start({ isTTY: false });
+    piped.type("next prompt\n");
+    await settle();
+    expect(piped.controller.takeQueuedLines()).toEqual([]);
+  });
+
   test("Ctrl-C clears a draft before it interrupts", async () => {
     const { controller, type, interrupts } = start();
     const line = controller.read("> ");

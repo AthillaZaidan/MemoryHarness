@@ -16,6 +16,8 @@ const MAX_DRAIN_MS = 1_500;
 const MAX_TYPE_AHEAD = 1 << 20;
 const INTERRUPT = "\x03";
 const LINE_BREAK = /\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\r\n|\r|\n/g;
+const TYPED_AHEAD =
+  /\x1b\[200~([\s\S]*?)\x1b\[201~|(\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\n)|(\r\n?)|([\x7f\b])|([^\x1b\r\n\x7f\b]+|\x1b)/g;
 const PLACEHOLDER = /\[(?:paste|history) #\d+ \+\d+ lines?\]/g;
 const UNSAFE_PASTED = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 
@@ -45,6 +47,7 @@ export interface InputController {
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
   readKey(signal?: AbortSignal): Promise<string | undefined>;
   drain(): Promise<void>;
+  takeQueuedLines(): string[];
   redraw(): void;
   close(): void;
 }
@@ -94,6 +97,32 @@ class TerminalInputFilter extends Transform {
     const { typeAhead } = this;
     this.typeAhead = "";
     this.accept(typeAhead);
+  }
+
+  takeLines(cleanPaste: (text: string) => string): string[] {
+    const lines: string[] = [];
+    let draft = "";
+    let consumed = 0;
+    for (const match of this.typeAhead.matchAll(TYPED_AHEAD)) {
+      const [token, paste, continuation, submit, erase, typed] = match;
+      if (paste !== undefined) draft += cleanPaste(paste);
+      else if (continuation) draft += "\n";
+      else if (erase) draft = [...draft].slice(0, -1).join("");
+      else if (typed) draft += typed;
+      else if (submit) {
+        if (endsWithContinuation(draft)) {
+          draft = `${draft.slice(0, -1)}\n`;
+          continue;
+        }
+        const line = stripAnsi(draft).replace(UNSAFE_PASTED, "");
+        if (line.trimStart().startsWith("/")) break;
+        if (line.trim()) lines.push(line);
+        draft = "";
+        consumed = match.index + token.length;
+      }
+    }
+    this.typeAhead = this.typeAhead.slice(consumed);
+    return lines;
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
@@ -197,6 +226,11 @@ function endsWithContinuation(text: string): boolean {
   return /\\*$/.exec(text)![0].length % 2 === 1;
 }
 
+function cleanPaste(raw: string): string {
+  const text = stripAnsi(raw).replace(/\r\n?/g, "\n").replace(UNSAFE_PASTED, "");
+  return text.replace(/\n$/, "");
+}
+
 class ReadlineInputController implements InputController {
   readonly isInteractive: boolean;
 
@@ -282,6 +316,12 @@ class ReadlineInputController implements InputController {
       if (remaining <= 0) return;
       await new Promise((resolve) => setTimeout(resolve, remaining));
     }
+  }
+
+  takeQueuedLines(): string[] {
+    const lines = this.filter?.takeLines(cleanPaste) ?? [];
+    for (const line of lines) this.remember(line, line);
+    return lines;
   }
 
   redraw(): void {
@@ -381,12 +421,15 @@ class ReadlineInputController implements InputController {
   private submit(waiter: Waiter): void {
     const typed = waiter.parts.join("\n");
     const text = typed.replace(PLACEHOLDER, (token) => this.placeholders.get(token) ?? token);
-    if (this.isInteractive && this.history.add(text)) {
-      this.recall.unshift(typed.includes("\n") ? this.toRecallLine(text) : typed);
-      this.recall.length = Math.min(this.recall.length, MAX_HISTORY_ENTRIES);
-      this.liveHistory.splice(0, this.liveHistory.length, ...this.recall);
-    }
+    this.remember(text, typed);
     waiter.settle(text);
+  }
+
+  private remember(text: string, typed: string): void {
+    if (!this.isInteractive || !this.history.add(text)) return;
+    this.recall.unshift(typed.includes("\n") ? this.toRecallLine(text) : typed);
+    this.recall.length = Math.min(this.recall.length, MAX_HISTORY_ENTRIES);
+    this.liveHistory.splice(0, this.liveHistory.length, ...this.recall);
   }
 
   private toRecallLine(text: string): string {
@@ -403,8 +446,7 @@ class ReadlineInputController implements InputController {
   }
 
   private collapsePaste(raw: string): string {
-    const text = stripAnsi(raw).replace(/\r\n?/g, "\n").replace(UNSAFE_PASTED, "");
-    const content = text.replace(/\n$/, "");
+    const content = cleanPaste(raw);
     if (!/[\n\t]/.test(content)) return content;
     this.pasteCount += 1;
     return this.registerPlaceholder("paste", this.pasteCount, content);
