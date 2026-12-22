@@ -90,6 +90,11 @@ export { PROVIDER_PROFILES } from "./api-lane/adapters/cache-sim-engine.js";
 export { MissingApiKeyError, ProviderHttpError } from "./api-lane/adapters/shared.js";
 export { ClaudeCliLane, type ClaudeCliLaneOptions } from "./cli-lane/claude-cli-lane.js";
 export { AgyCliLane, type AgyCliLaneOptions } from "./cli-lane/agy-cli-lane.js";
+export {
+  createAgyCliAdapter,
+  createClaudeCliAdapter,
+  type CliAdapterOptions,
+} from "./cli-lane/session-lanes.js";
 export { CliBinaryNotFoundError, type CliLaneOptions } from "./cli-lane/cli-runner.js";
 export { loadConfig, type LoadConfigOptions, type LoadedConfig } from "./cli/config.js";
 export { runDoctor, type DoctorOptions, type DoctorReport } from "./cli/doctor.js";
