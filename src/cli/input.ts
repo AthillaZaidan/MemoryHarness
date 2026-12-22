@@ -121,7 +121,7 @@ class TerminalInputFilter extends Transform {
           continue;
         }
         const line = stripAnsi(draft).replace(UNSAFE_PASTED, "");
-        if (line.trimStart().startsWith("/")) break;
+        if (/^\s*[/!]/.test(line)) break;
         if (line.trim()) lines.push(line);
         draft = "";
         consumed = match.index + token.length;
