@@ -1033,6 +1033,7 @@ export class ApiLane implements Lane {
         cacheWrite: usage.cacheWrite,
         cacheRead: usage.cacheRead,
         outputTokens: usage.outputTokens,
+        contextTokens: usage.contextTokens,
         ttftMs: usage.ttftMs ?? 0,
         costUsd: price.costUsd,
         avoidableMissTokens: price.avoidableMissTokens,
