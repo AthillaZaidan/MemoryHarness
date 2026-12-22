@@ -49,6 +49,7 @@ export interface InputController {
   readKey(signal?: AbortSignal): Promise<string | undefined>;
   drain(): Promise<void>;
   takeQueuedLines(): string[];
+  prefill(text: string): void;
   interject<T>(run: () => Promise<T>): Promise<T>;
   redraw(): void;
   close(): void;
@@ -361,6 +362,10 @@ class ReadlineInputController implements InputController {
       this.remember(text, line);
       return text;
     });
+  }
+
+  prefill(text: string): void {
+    this.filter?.prepend(stripAnsi(text).replace(/\r\n?/g, "\n").replace(UNSAFE_PASTED, ""));
   }
 
   redraw(): void {
