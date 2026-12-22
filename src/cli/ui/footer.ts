@@ -16,6 +16,7 @@ export interface FooterState {
   warmRemainingMs?: number;
   costUsd?: number;
   pausedBranchId?: string;
+  runningAgents?: number;
 }
 
 export function formatCost(costUsd: number | undefined, laneKind: "api" | "cli" = "api"): string {
@@ -46,7 +47,7 @@ function formatWarmth({ warmth, warmRemainingMs }: FooterState): string | undefi
 }
 
 export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): string {
-  const { cacheHitRate, pausedBranchId } = state;
+  const { cacheHitRate, pausedBranchId, runningAgents = 0 } = state;
   const warmth = formatWarmth(state);
   const segments: { name: string; text: string | undefined }[] = [
     { name: "lane", text: style(caps, "accent", sanitizeLine(state.lane)) },
@@ -67,6 +68,13 @@ export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): 
     {
       name: "branch",
       text: pausedBranchId && style(caps, "warning", `${sanitizeLine(pausedBranchId)} paused`),
+    },
+    {
+      name: "agents",
+      text:
+        runningAgents > 0
+          ? style(caps, "accent", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} running`)
+          : undefined,
     },
   ];
   const width = layoutWidth(caps);
