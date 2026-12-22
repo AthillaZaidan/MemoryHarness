@@ -17,7 +17,7 @@ export interface MentionOptions {
   projectRoot: string;
   supportsMedia: SupportsMedia;
   homeDir?: string;
-  isConfined?: boolean;
+  isConfined?: (label: string) => boolean;
 }
 
 export interface ExpandedMentions {
@@ -89,7 +89,7 @@ export async function expandMentions(
   text: string,
   options: MentionOptions,
 ): Promise<ExpandedMentions> {
-  const { projectRoot, supportsMedia, isConfined = false } = options;
+  const { projectRoot, supportsMedia, isConfined = () => false } = options;
   const blocks: string[] = [];
   const media: RawMedia[] = [];
   const attached = new Set<string>();
@@ -99,7 +99,7 @@ export async function expandMentions(
     if (!mention) continue;
     const { label, filePath } = mention;
     try {
-      if (isConfined && !isPathInside(realpathSync(projectRoot), realpathSync(filePath))) {
+      if (isConfined(label) && !isPathInside(realpathSync(projectRoot), realpathSync(filePath))) {
         throw new Error("it is outside the workspace");
       }
       const info = statSync(filePath);

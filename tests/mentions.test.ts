@@ -73,7 +73,7 @@ describe("expandMentions", () => {
     writeFileSync(path.join(outside, "x"), "secret");
     const mention = `@${path.join(outside, "x")}`;
     expect((await expand(mention)).context).toContain("secret");
-    await expect(expand(mention, { isConfined: true })).rejects.toThrow("outside the workspace");
+    await expect(expand(mention, { isConfined: () => true })).rejects.toThrow("outside the workspace");
     rmSync(outside, { recursive: true });
   });
 });
