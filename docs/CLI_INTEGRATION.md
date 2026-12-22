@@ -6,11 +6,11 @@ MemoryHarness can run a lane on an official vendor CLI, so you can use an existi
 | :--- | :--- | :--- |
 | Class | `ClaudeCliLane` | `AgyCliLane` |
 | Binary | `claude` | `agy` |
-| Default permission mode | `--permission-mode acceptEdits` | `--mode accept-edits` |
-| Prompt delivery | stdin | `-p=<prompt>` |
+| Default permission mode | `ask`: `--permission-mode manual --permission-prompts none` | `ask`: `--mode plan` |
+| Prompt delivery | plain text on stdin | one `stream-json` user message on stdin |
 | Vendor session id | `session_id` | `conversation_id` |
 
-Checked against Claude Code 2.1.353 and Antigravity CLI 1.6.1 (help output and argument parsing; no model calls).
+Checked against Claude Code 2.1.353 and Antigravity CLI 1.6.1 (help output, argument parsing, and missing-session errors; no model calls).
 
 ## Setup
 
@@ -28,25 +28,56 @@ On June 18, 2026, Gemini CLI stopped serving Google AI Pro, Ultra, and free-tier
 ## What gets run
 
 ```text
-claude -p --verbose --output-format stream-json --model <model> --permission-mode acceptEdits \
-  --add-dir <session>/outputs --add-dir <session>/branches [--resume <id>] [--settings <json>]
+claude -p --verbose --include-partial-messages --output-format stream-json --model <model> \
+  <permission flags> --add-dir <session>/outputs --add-dir <session>/branches \
+  [--resume <id>] [--settings <json>]
 
-agy -p=<prompt> --output-format stream-json --model <model> --mode accept-edits \
-  --add-dir <session>/outputs --add-dir <session>/branches [--resume <id>] [--settings <json>]
+agy --input-format stream-json --output-format stream-json --model <model> \
+  <permission flags> --add-dir <session>/outputs --add-dir <session>/branches \
+  [--resume <id>] [--settings <json>]
 ```
 
-- `agy` treats the argument after `-p` as the prompt, so the prompt must be attached with `=`. This makes it visible to other local users through `ps`, and the operating system limits its length. Claude prompts use stdin and have neither problem.
-- `--resume` appears from the second accepted turn onward.
-- A turn counts as accepted only when the CLI exits with code 0 and reports success. Otherwise the turn is logged, but no `lane_update` is written and the next turn resumes from the last accepted session.
+Prompts never appear in the arguments, so they are not visible through `ps` and are not limited by the operating system's argument length. `agy` receives one line, after which stdin is closed:
+
+```json
+{"event":"user","message":{"content":"<prompt>"}}
+```
+
+### Sessions and failures
+
+- A turn counts as accepted only when the CLI exits with code 0 and reports success. A failed or aborted turn is logged but never advances `lastSeenSeq`.
+- The vendor session id is saved even when a turn fails, so the next turn can resume it with `--resume`.
+- If the CLI reports that the saved session no longer exists, the lane clears the id and retries once without `--resume`. The retry includes a fresh handoff capsule, because the vendor's history is gone.
+- Error messages include the vendor's own cause (`errors[]`, `startup_failure_reason`) and the end of stderr.
+- `cli_auth_required` is reported when the CLI prints "Authentication required" and then either exits with a non-zero code or stays silent, with no JSON output, for 20 seconds (`authSilenceMs`). The same text from an MCP server does not stop a working turn. If the CLI reports a different cause itself, that cause is reported as `cli_error`.
 - `warmth()` compares the last accepted turn with `ttlMs` (default one hour). It is an estimate; the vendor controls the real cache.
+
+### Events
+
+Lanes emit `status`, `text_delta`, `thinking_delta`, `tool_start`, and `tool_end` while the CLI works. The final `text` event is authoritative and is the only text written to `session.jsonl`. Deltas carry the same `messageId` as their final `text`. A `message_reset` means the deltas for that id should be discarded.
+
+Images in tool results are replaced with a placeholder such as `[image omitted: image/png 30000 bytes]`. Text results over 16 KB are stored as an `out_N` artifact, and the log keeps a short preview with the reference. This affects only the MemoryHarness log; the vendor's context still holds the full output.
+
+### Cost
+
+Claude's `total_cost_usd` is cumulative for the whole vendor session. Each `usage_record` stores only the increase since the previous turn in `costUsd`, and keeps the cumulative total in `raw` so the calculation continues after a restart. A total lower than the previous one is treated as a new session.
+
+`agy` reports tokens but no cost, so its cost comes from the pricing table. Pass `pricingTable` in the lane options to use your own prices. A model with no entry is recorded as 0.
 
 ## Permission modes
 
-Both lanes default to auto-approving file edits only. In print mode nobody is there to answer a prompt, so other actions, such as many shell commands, may be denied.
+Set `permissionMode` in the lane options. The default is `ask`.
 
-- Allow specific commands through the CLI's own permission rules, using `settings`.
-- Override the mode with `permissionMode` (`claude`) or `mode` (`agy`).
-- Neither lane passes `--dangerously-skip-permissions`.
+| Mode | `claude` | `agy` |
+| :--- | :--- | :--- |
+| `ask` | `--permission-mode manual --permission-prompts none` | `--mode plan` |
+| `auto-read` | `--permission-mode plan` | `--mode plan` |
+| `allow-session` | `--permission-mode acceptEdits` | `--mode accept-edits` |
+| `yolo` | rejected | rejected |
+
+Nobody can answer a prompt while a CLI lane runs, so in `ask` mode Claude denies every action that would need approval. Use `allow-session` when the lane should edit files. To allow specific commands, use the CLI's own permission rules through `settings`.
+
+**No bypass.** CLI lanes never pass `--dangerously-skip-permissions` or `bypassPermissions`. Creating a lane with `yolo` throws an error. `settings` is passed to the CLI unchanged, so permission rules you put there still apply.
 
 ## Access to saved artifacts
 
@@ -59,7 +90,7 @@ Both lanes default to auto-approving file edits only. In print mode nobody is th
 
 `session.jsonl`, `git-objects/`, and the session root are never passed.
 
-`--add-dir` is not read-only. In an edit-accepting mode the CLI can change these files, so MemoryHarness checks every registered artifact against its recorded `sha256` after each turn. A mismatch or missing file produces an `error` event with code `artifact_integrity`, and `unfold` refuses to read an altered artifact. The check detects changes; it does not restore the original.
+`--add-dir` is not read-only. In an edit-accepting mode the CLI can change these files, so MemoryHarness checks every registered artifact against its recorded `sha256` after each turn. Files whose size, timestamps, and inode have not changed are not hashed again. A mismatch or missing file produces an `error` event with code `artifact_integrity`, once per change, and `unfold` refuses to read an altered artifact. The check detects changes; it does not restore the original.
 
 ## Optional: offload large outputs with a hook
 
