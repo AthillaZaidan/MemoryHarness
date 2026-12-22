@@ -8,7 +8,7 @@ import {
 } from "../core/artifact-store.js";
 import { FileSessionStore } from "../core/session-store.js";
 import { WorkspaceSnapshotService } from "../core/snapshot.js";
-import { TelemetryTracker } from "../core/telemetry.js";
+import { loadPricingTable, TelemetryTracker } from "../core/telemetry.js";
 import {
   systemClock,
   type AdapterRequest,
@@ -95,14 +95,26 @@ export interface WiredApiLane extends SessionServices {
   tools: CodingTools;
 }
 
-const servicesByStore = new WeakMap<SessionStore, SessionServices>();
+const servicesByStore = new WeakMap<
+  SessionStore,
+  { services: SessionServices; pricing: PricingTable }
+>();
 
 export function getSessionServices(
   store: SessionStore,
   options: { clock?: Clock; pricingTable?: PricingTable } = {},
 ): SessionServices {
   const existing = servicesByStore.get(store);
-  if (existing) return existing;
+  if (existing) {
+    const { pricingTable } = options;
+    if (pricingTable) {
+      Object.assign(existing.pricing.models, pricingTable.models);
+      existing.pricing.updatedAt = pricingTable.updatedAt;
+    }
+    return existing.services;
+  }
+  const source = options.pricingTable ?? loadPricingTable();
+  const pricing: PricingTable = { ...source, models: { ...source.models } };
   const services: SessionServices = {
     store,
     artifacts: new FileArtifactStore(store),
@@ -110,10 +122,10 @@ export function getSessionServices(
     telemetry: new TelemetryTracker({
       store,
       clock: options.clock ?? systemClock,
-      pricingTable: options.pricingTable,
+      pricingTable: pricing,
     }),
   };
-  servicesByStore.set(store, services);
+  servicesByStore.set(store, { services, pricing });
   return services;
 }
 

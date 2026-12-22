@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CacheSimAdapter, type ScriptedResponderResult } from "../src/api-lane/adapters/cache-sim.js";
-import { createWiredApiLane, type WiredApiLane, type WiredApiLaneOptions } from "../src/api-lane/factory.js";
+import { createWiredApiLane, getSessionServices, type WiredApiLane, type WiredApiLaneOptions } from "../src/api-lane/factory.js";
 import { AllowAllPermissionPolicy } from "../src/core/permissions.js";
+import { loadPricingTable } from "../src/core/telemetry.js";
 import type { AdapterRequest, LaneEvent, SessionRecord, ToolCall } from "../src/core/types.js";
 import { findPairingErrors } from "./support/fakes.js";
 
@@ -273,6 +274,20 @@ describe("non-git workspace", () => {
     expect(requests[0]!.systemPrompt).toBe("base\n\nUse tabs.");
     wire([], { store: wired.store, laneId: "plain", systemPrompt: "base", instructions: "  " });
     expect(records("lane_create").at(-1)!.systemPrompt).toBe("base");
+  });
+
+  test("honors a pricing table given after the services already exist", () => {
+    const { store, telemetry } = wire([]);
+    const known = Object.values(loadPricingTable().models)[0]!;
+    const custom = { ...known, modelId: "house-model", inputPerMTok: 123 };
+    expect(telemetry.getPricingEntry("house-model")).toBeUndefined();
+    const services = getSessionServices(store, {
+      pricingTable: { updatedAt: "2026-12-22", currency: "USD", models: { "house-model": custom } },
+    });
+    expect(services.telemetry).toBe(telemetry);
+    expect(telemetry.getPricingEntry("house-model")).toEqual(custom);
+    expect(telemetry.getPricingEntry(known.modelId)).toEqual(known);
+    expect(loadPricingTable().models["house-model"]).toBeUndefined();
   });
 
   test("releases the session lock when wiring fails", async () => {
