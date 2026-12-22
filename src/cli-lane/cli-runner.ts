@@ -5,6 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import { sha256Hex } from "../core/artifact-store.js";
 import { CapsuleCompiler } from "../core/capsule.js";
 import { WorkspaceSnapshotService } from "../core/snapshot.js";
+import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { truncateText } from "../core/summarizer.js";
 import { TelemetryTracker } from "../core/telemetry.js";
 import {
@@ -226,6 +227,7 @@ export async function* streamCliProcess(
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
   });
+  registerChildProcess(child.pid);
   const scanner = new LineScanner();
   const lines: string[] = [];
   let pendingChars = 0;
@@ -247,6 +249,7 @@ export async function* streamCliProcess(
     clearTimeout(authTimer);
     if (ended) return;
     ended = outcome;
+    unregisterChildProcess(child.pid);
     const unterminated = scanner.flush();
     if (unterminated) lines.push(unterminated);
     wake();

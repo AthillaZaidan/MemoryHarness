@@ -26,6 +26,7 @@ import {
   type SpawnImpl,
 } from "../src/cli-lane/cli-runner.js";
 import { FileArtifactStore, sha256Hex } from "../src/core/artifact-store.js";
+import { listTrackedPids } from "../src/core/process-registry.js";
 import { FileSessionStore } from "../src/core/session-store.js";
 import type { LaneEvent, LaneTurnInput, SessionRecord } from "../src/core/types.js";
 
@@ -779,6 +780,33 @@ describe("stdout scanning", () => {
     for await (const message of stream) last = message;
     expect(last).toEqual({ n: "last" });
   });
+});
+
+test("spawned processes are tracked until they end, even when the reader leaves early", async () => {
+  const run = (script: string) =>
+    streamCliProcess({
+      binary: "/bin/sh",
+      args: ["-c", script],
+      cwd: root,
+      env: { PATH: "/usr/bin:/bin" },
+      stdinText: "",
+    });
+  const before = listTrackedPids().length;
+  const finished = run("echo '{}'");
+  await finished.next();
+  expect(listTrackedPids()).toHaveLength(before + 1);
+  await finished.next();
+  expect(listTrackedPids()).toHaveLength(before);
+
+  const abandoned = run("echo '{}'; exec sleep 30");
+  await abandoned.next();
+  const pid = listTrackedPids().at(-1)!;
+  await abandoned.return({ exitCode: null, signal: null, stderrTail: "", ignoredLines: 0 });
+  for (let wait = 0; wait < 100 && listTrackedPids().includes(pid); wait += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(listTrackedPids()).not.toContain(pid);
+  expect(() => process.kill(pid, 0)).toThrow();
 });
 
 test("verifyArtifactIntegrity names each kind of damage", async () => {
