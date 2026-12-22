@@ -344,7 +344,7 @@ export class ApiLane implements Lane {
   readonly ttlMs: number;
   readonly contextBudgetTokens: number;
   readonly endpoint: string | undefined;
-  readonly tree: ContextNodeTree;
+  tree: ContextNodeTree;
   lastSeenSeq = 0;
   lastActiveAt = 0;
   estimatedTokens = 0;
@@ -353,7 +353,7 @@ export class ApiLane implements Lane {
   private readonly store: SessionStore;
   private readonly adapter: ProviderAdapter;
   private readonly clock: Clock;
-  private readonly branches: BranchController;
+  private branches: BranchController;
   private readonly effort: string;
   private systemPrompt = "";
   private tools: readonly ToolDefinition[] = [];
@@ -379,16 +379,17 @@ export class ApiLane implements Lane {
         config,
     );
     this.tree = ContextNodeTree.reconstructFromStore(this.store, this.id);
-    this.branches = new BranchController({
-      tree: this.tree,
-      store: this.store,
-      artifacts: options.artifacts,
-      snapshots: options.snapshots,
-      provider: this.provider,
-      modelId: this.modelId,
-      foldThresholdTokens: options.foldThresholdTokens,
-      budget: options.branchBudget,
-    });
+    this.branches = this.createBranchController();
+    this.restoreProgress();
+  }
+
+  reload(): void {
+    if (this.running) throw new Error("Cannot reload a lane while a turn is running");
+    this.tree = ContextNodeTree.reconstructFromStore(this.store, this.id);
+    this.branches = this.createBranchController();
+    this.lastSeenSeq = 0;
+    this.estimatedTokens = 0;
+    this.contextTokensAt.clear();
     this.restoreProgress();
   }
 
@@ -474,6 +475,20 @@ export class ApiLane implements Lane {
         this.finishTurn(turnId, "aborted");
       }
     }
+  }
+
+  private createBranchController(): BranchController {
+    const { artifacts, snapshots, foldThresholdTokens, branchBudget } = this.options;
+    return new BranchController({
+      tree: this.tree,
+      store: this.store,
+      artifacts,
+      snapshots,
+      provider: this.provider,
+      modelId: this.modelId,
+      foldThresholdTokens,
+      budget: branchBudget,
+    });
   }
 
   private loadOrCreateConfig(): LaneCreateRecord {
