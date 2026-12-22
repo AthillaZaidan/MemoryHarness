@@ -203,4 +203,26 @@ describe("interceptToolOutputs", () => {
     }
     expect(totalBytes).toBeLessThanOrEqual(32 * 1024);
   });
+
+  test("trims preview tail from start so final summary lines stay visible", async () => {
+    const { store } = createHarness();
+    const lines = Array.from({ length: 400 }, (_, i) =>
+      i === 399
+        ? "FINAL_SUMMARY_SENTINEL: ALL 400 CHECKS PASSED"
+        : `verbose step ${i + 1}: ${"x".repeat(120)}`,
+    );
+    const [res] = await interceptToolOutputs(store, [
+      {
+        toolUseId: "call_tail",
+        toolName: "run_shell",
+        command: "bun test",
+        content: lines.join("\n"),
+        isError: false,
+        exitCode: 0,
+      },
+    ]);
+    expect(res?.artifactRefs).toEqual(["out_1"]);
+    expect(res?.content).toContain("L400: FINAL_SUMMARY_SENTINEL: ALL 400 CHECKS PASSED");
+    expect(res?.content).toContain("omitted:");
+  });
 });

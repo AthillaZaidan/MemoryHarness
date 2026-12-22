@@ -461,27 +461,33 @@ function buildPreview(params: {
     }
   }
 
-  const tailFormatted: string[] = [];
+  const tailCandidates: Array<{ lineNum: number; text: string }> = [];
   if (tailStart <= lines.length) {
     for (let lineNum = tailStart; lineNum <= lines.length; lineNum += 1) {
-      included.add(lineNum);
-      tailFormatted.push(formatLineForPreview(lineNum, lines[lineNum - 1]!, longLineThreshold));
+      tailCandidates.push({
+        lineNum,
+        text: formatLineForPreview(lineNum, lines[lineNum - 1]!, longLineThreshold),
+      });
     }
   }
-  const tailSection =
-    tailFormatted.length > 0
-      ? `--- tail (L${tailStart}-${lines.length}) ---\n${tailFormatted.join("\n")}`
-      : "";
 
-  const omitted = computeOmittedRanges(lines.length, included);
-  const omittedLine = `omitted: ${omitted}`;
-
-  // Prioritize header + signals + head + tail + omitted within budget so signals are never dropped.
-  const fixedWithOmitted = `${omittedLine}\n${footer}`;
-  const reservedTailBytes = Math.min(Math.floor(budgetBytes * 0.3), utf8Bytes(tailSection));
+  // Reserve space for header, footer, omitted ranges, signals, and tail (trimmed from start).
+  const initialOmittedLine = `omitted: ${computeOmittedRanges(lines.length, included)}`;
+  const reservedTailBytes =
+    tailCandidates.length > 0
+      ? Math.min(
+          Math.floor(budgetBytes * 0.3),
+          utf8Bytes(`--- tail (L${tailStart}-${lines.length}) ---\n`) +
+            utf8Bytes(tailCandidates.map((t) => t.text).join("\n")),
+        )
+      : 0;
   const reservedSignalBytes = utf8Bytes(signalSectionLines.join("\n"));
   const fixedBytes =
-    utf8Bytes(header) + utf8Bytes(fixedWithOmitted) + 3 + (signalSectionLines.length > 0 ? 1 : 0);
+    utf8Bytes(header) +
+    utf8Bytes(initialOmittedLine) +
+    utf8Bytes(footer) +
+    4 +
+    (signalSectionLines.length > 0 ? 1 : 0);
 
   let remaining = Math.max(0, budgetBytes - fixedBytes);
   let signalText = "";
@@ -494,9 +500,55 @@ function buildPreview(params: {
   const tailBudget = Math.min(reservedTailBytes, remaining);
   const headBudget = Math.max(0, remaining - tailBudget);
 
+  // Build tail from the end backwards so the final lines are always preserved.
+  let tailText = "";
+  if (tailCandidates.length > 0 && tailBudget > 0) {
+    const keptTail: Array<{ lineNum: number; text: string }> = [];
+    let usedBytes = 0;
+    for (let i = tailCandidates.length - 1; i >= 0; i -= 1) {
+      const candidate = tailCandidates[i]!;
+      const labelStart = candidate.lineNum;
+      const tailHeader = `--- tail (L${labelStart}-${lines.length}) ---\n`;
+      const addedLineBytes = utf8Bytes(candidate.text) + (keptTail.length > 0 ? 1 : 0);
+      if (utf8Bytes(tailHeader) + usedBytes + addedLineBytes <= tailBudget) {
+        keptTail.push(candidate);
+        usedBytes += addedLineBytes;
+      } else {
+        break;
+      }
+    }
+    keptTail.reverse();
+    if (keptTail.length > 0) {
+      const actualTailStart = keptTail[0]!.lineNum;
+      for (const item of keptTail) {
+        included.add(item.lineNum);
+      }
+      tailText =
+        `--- tail (L${actualTailStart}-${lines.length}) ---\n` +
+        keptTail.map((item) => item.text).join("\n");
+    } else {
+      const lastCandidate = tailCandidates[tailCandidates.length - 1]!;
+      const tailHeader = `--- tail (L${lastCandidate.lineNum}-${lines.length}) ---\n`;
+      const avail = Math.max(0, tailBudget - utf8Bytes(tailHeader));
+      if (avail > 0) {
+        let suffix = lastCandidate.text;
+        while (suffix.length > 0 && utf8Bytes(suffix) > avail) {
+          suffix = suffix.slice(1);
+          const code = suffix.charCodeAt(0);
+          if (code >= 0xdc00 && code <= 0xdfff) {
+            suffix = suffix.slice(1);
+          }
+        }
+        included.add(lastCandidate.lineNum);
+        tailText = `${tailHeader}${suffix}`;
+      }
+    }
+  }
+
+  const omitted = computeOmittedRanges(lines.length, included);
+  const omittedLine = `omitted: ${omitted}`;
+
   const headText = truncateUtf8Safe(sections[0]!, headBudget);
-  const tailText =
-    tailSection.length > 0 && tailBudget > 0 ? truncateUtf8Safe(tailSection, tailBudget) : "";
 
   const assembledBody = [headText, signalText, tailText, omittedLine]
     .filter((s) => s.length > 0)
