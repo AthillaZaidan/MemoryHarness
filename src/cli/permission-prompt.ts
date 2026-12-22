@@ -1,3 +1,4 @@
+import type { PermissionRule } from "../core/permission-rules.js";
 import type { PermissionDecision, PermissionRequest } from "../core/types.js";
 import type { InputController } from "./input.js";
 import { style, type TermCaps } from "./ui/caps.js";
@@ -9,6 +10,7 @@ export interface PermissionPromptOptions {
   write: (text: string) => void;
   caps: TermCaps;
   signal?: AbortSignal;
+  grants?: readonly PermissionRule[];
 }
 
 const CANCEL_KEYS: ReadonlySet<string> = new Set(["\x03", "\x04", "\x1b"]);
@@ -30,6 +32,9 @@ export function parsePermissionAnswer(answer: string): PermissionDecision | unde
     case "a":
     case "always":
       return "allow_session";
+    case "p":
+    case "project":
+      return "allow_project";
     case "n":
     case "no":
       return "deny";
@@ -59,10 +64,11 @@ function renderChange({ preview, toolName, args, target }: PermissionRequest, ca
 }
 
 export function renderPermissionRequest(request: PermissionRequest, caps: TermCaps): string {
-  const { toolName, target, reason } = request;
+  const { toolName, target, reason, agent } = request;
   return [
     `${style(caps, ["bold", "warning"], "Permission needed")} ${style(caps, "bold", escapeControls(toolName).replaceAll("\n", " "))}`,
     indent(target),
+    ...(agent ? [style(caps, "muted", indent(`agent: ${agent}`))] : []),
     ...(reason ? [style(caps, "muted", indent(`reason: ${reason}`))] : []),
     ...renderChange(request, caps),
   ].join("\n");
@@ -70,33 +76,47 @@ export function renderPermissionRequest(request: PermissionRequest, caps: TermCa
 
 async function readDecision(
   question: string,
-  { input, write, signal }: PermissionPromptOptions,
+  { input, write, signal, grants = [] }: PermissionPromptOptions,
 ): Promise<PermissionDecision> {
-  if (!input.isInteractive) {
-    const answer = await input.ask(question, signal);
-    return parsePermissionAnswer(answer ?? "") ?? "deny";
-  }
+  const parse = (answer: string): PermissionDecision | undefined => {
+    const decision = parsePermissionAnswer(answer);
+    return decision === "allow_project" && grants.length === 0 ? undefined : decision;
+  };
+  if (!input.isInteractive) return parse((await input.ask(question, signal)) ?? "") ?? "deny";
   write(question);
   for (;;) {
     const key = await input.readKey(signal);
     if (key === undefined || CANCEL_KEYS.has(key)) return "deny";
-    const decision = parsePermissionAnswer(key);
+    const decision = parse(key);
     if (decision) return decision;
   }
+}
+
+const oneLine = (text: string): string => escapeControls(text).replaceAll("\n", " ");
+
+function describeChoices(request: PermissionRequest, grants: readonly PermissionRule[]): string {
+  const scope = oneLine(request.grantScope ?? request.toolName);
+  const patterns = grants.map(({ tool, pattern }) =>
+    pattern === "*" ? oneLine(tool) : oneLine(pattern),
+  );
+  return [
+    "Allow? [y] once",
+    `[s] session (${scope})`,
+    ...(patterns.length > 0 ? [`[p] always in this project (${patterns.join(", ")})`] : []),
+    "[n] deny: ",
+  ].join("  ");
 }
 
 export async function promptPermission(
   request: PermissionRequest,
   options: PermissionPromptOptions,
 ): Promise<PermissionDecision> {
-  const { input, write, caps, signal } = options;
+  const { input, write, caps, signal, grants = [] } = options;
   if (signal?.aborted) return "deny";
   write(`${renderPermissionRequest(request, caps)}\n`);
   await input.drain();
   if (signal?.aborted) return "deny";
-  const scope = escapeControls(request.grantScope ?? request.toolName).replaceAll("\n", " ");
-  const question = `Allow? [y] once  [s] session (${scope})  [n] deny: `;
-  const answer = await readDecision(question, options);
+  const answer = await readDecision(describeChoices(request, grants), options);
   const decision = signal?.aborted ? "deny" : answer;
   if (input.isInteractive) {
     write(`${style(caps, decision === "deny" ? "warning" : "success", OUTCOMES[decision])}\n`);
