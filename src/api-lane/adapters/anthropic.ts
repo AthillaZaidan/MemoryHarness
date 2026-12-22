@@ -1,8 +1,10 @@
+import { isImageType, loadAll, type LoadMedia } from "../../core/media-store.js";
 import type {
   AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
+  MediaBlock,
   ProviderAdapter,
   ProviderProfile,
 } from "../../core/types.js";
@@ -60,15 +62,29 @@ interface AnthropicMessage {
   content: unknown[];
 }
 
-function buildContent(node: ContextNode): unknown[] {
-  if (node.rawProviderBlocks.length > 0) return [...node.rawProviderBlocks];
-  const { text, toolCalls = [], toolResults = [] } = node.irView;
-  const content: unknown[] = toolResults.map((result) => ({
-    type: "tool_result",
-    tool_use_id: result.toolUseId,
-    content: result.content,
-    ...(result.isError ? { is_error: true } : {}),
+function buildMedia(media: readonly MediaBlock[] | undefined, load: LoadMedia | undefined) {
+  return loadAll(media, load).map(({ mediaType, data }) => ({
+    type: isImageType(mediaType) ? "image" : "document",
+    source: { type: "base64", media_type: mediaType, data },
   }));
+}
+
+function buildContent(node: ContextNode, load: LoadMedia | undefined): unknown[] {
+  if (node.rawProviderBlocks.length > 0) return [...node.rawProviderBlocks];
+  const { text, toolCalls = [], toolResults = [], media } = node.irView;
+  const content: unknown[] = toolResults.map((result) => {
+    const attached = buildMedia(result.media, load);
+    return {
+      type: "tool_result",
+      tool_use_id: result.toolUseId,
+      content:
+        attached.length > 0
+          ? [{ type: "text", text: result.content }, ...attached]
+          : result.content,
+      ...(result.isError ? { is_error: true } : {}),
+    };
+  });
+  content.push(...buildMedia(media, load));
   if (text.trim()) content.push({ type: "text", text });
   for (const call of toolCalls) {
     content.push({ type: "tool_use", id: call.id, name: call.name, input: call.args });
@@ -221,6 +237,10 @@ export class AnthropicAdapter implements ProviderAdapter {
     return estimateTokensByLength(text);
   }
 
+  supportsMedia(): boolean {
+    return true;
+  }
+
   formatRequest(params: Parameters<ProviderAdapter["formatRequest"]>[0]): AdapterRequest {
     const { nodes, forkNodeId } = params;
     const { prefixMismatchBehavior } = this.options;
@@ -235,7 +255,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     const messages = nodes.map(
       (node): AnthropicMessage => ({
         role: node.role === "assistant" ? "assistant" : "user",
-        content: buildContent(node),
+        content: buildContent(node, params.loadMedia),
       }),
     );
 
