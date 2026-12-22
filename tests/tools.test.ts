@@ -20,7 +20,11 @@ import {
   CodingTools,
   type CodingToolsOptions,
 } from "../src/api-lane/tools.js";
-import { AllowAllPermissionPolicy, DenyAllPermissionPolicy } from "../src/core/permissions.js";
+import {
+  AllowAllPermissionPolicy,
+  DenyAllPermissionPolicy,
+  InteractivePermissionPolicy,
+} from "../src/core/permissions.js";
 import type { PermissionPolicy, PermissionRequest } from "../src/core/types.js";
 
 let base: string;
@@ -356,6 +360,18 @@ describe("run_shell", () => {
       { permissions: new DenyAllPermissionPolicy() },
     );
     expect(existsSync(path.join(root, "ran"))).toBe(false);
+  });
+
+  test("a session grant covers only the exact command", async () => {
+    const asked: string[] = [];
+    const permissions = new InteractivePermissionPolicy(async ({ target }) => {
+      asked.push(target);
+      return "allow_session";
+    });
+    for (const command of ["echo a", "echo a", "echo a; echo b"]) {
+      expect((await run("run_shell", { command }, { permissions })).isError).toBe(false);
+    }
+    expect(asked).toEqual(["echo a", "echo a; echo b"]);
   });
 
   test("kills the whole process group on timeout", async () => {

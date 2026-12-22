@@ -891,7 +891,9 @@ export class CodingTools {
       MAX_SHELL_TIMEOUT_MS,
     );
     const cwd = this.resolvePath(".");
-    await this.authorize("run_shell", command, "Run a shell command", args);
+    await this.authorize("run_shell", command, "Run a shell command", args, {
+      grantScope: `run_shell:${command}`,
+    });
     signal?.throwIfAborted();
 
     const target = await this.options.beginShellCapture?.(command);
