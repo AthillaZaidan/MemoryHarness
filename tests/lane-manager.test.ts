@@ -304,10 +304,11 @@ describe("switchTo", () => {
 
   test("an already aborted switch creates no lane", async () => {
     const { manager } = await makeManager();
+    const snapshots = records("snapshot_record").length;
     const result = await manager.switchTo("b", { signal: AbortSignal.abort() });
     expect(result).toMatchObject({ accepted: false, stopReason: "aborted" });
     expect(created).toHaveLength(0);
-    expect(records("snapshot_record")).toHaveLength(2);
+    expect(records("snapshot_record")).toHaveLength(snapshots);
   });
 
   test("pending tool_use blocks switching and borrowing", async () => {
