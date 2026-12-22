@@ -584,7 +584,7 @@ describe("ReplSession", () => {
     expect(await session.handleLine("/resume s")).toMatchObject({ sessionId: "s" });
   });
 
-  test("gives instructions to API lanes only", async () => {
+  test("gives instructions to every lane", async () => {
     const instructions = {
       text: "Use tabs.",
       sources: ["AGENTS.md"],
@@ -600,7 +600,7 @@ describe("ReplSession", () => {
     expect(session.banner).toContain("Instructions from AGENTS.md.");
     expect(session.banner).toContain("Instructions: MEMORY.md: odd");
     await type("/switch claude-cli");
-    expect(seen).toEqual(["Use tabs.", undefined]);
+    expect(seen).toEqual(["Use tabs.", "Use tabs."]);
   });
 
   test("/bench passes the chosen scenarios to the runner", async () => {

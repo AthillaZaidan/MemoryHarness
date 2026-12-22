@@ -724,7 +724,7 @@ export class ReplSession {
       if (target.kind === "ollama" && modelId === undefined) target = await findOllamaModel(target);
       assertPermissionMode(target.kind, permissionMode);
       await this.manager.activate(this.ensureRegistered(target));
-      if (sources.length > 0 && !isCliLaneKind(target.kind)) {
+      if (sources.length > 0) {
         this.notices.push(`Instructions from ${sources.join(", ")}.`);
       }
       return;
@@ -754,15 +754,10 @@ export class ReplSession {
 
   private buildLane({ kind, modelId, endpoint }: LaneTarget, laneId: string): Lane {
     const { store, permissions, clock, settings } = this;
-    const apiOptions = isCliLaneKind(kind)
-      ? {}
-      : {
-          instructions: this.options.instructions?.text,
-          getSteering: () => this.takeSteering(),
-        };
     return this.createLane({
       ...settings,
-      ...apiOptions,
+      instructions: this.options.instructions?.text,
+      getSteering: () => this.takeSteering(),
       kind,
       modelId,
       endpoint,
