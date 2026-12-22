@@ -28,6 +28,8 @@ const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
 const STDERR_TAIL_CHARS = 2_000;
 const EXIT_DRAIN_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
+const MAX_PENDING_LINES = 1_024;
+const MAX_PENDING_CHARS = 8 * 1024 * 1024;
 const DEFAULT_AUTH_SILENCE_MS = 20_000;
 const AUTH_REQUIRED_RE = /Authentication required/i;
 const DEAD_RESUME_RE =
@@ -147,6 +149,28 @@ export function verifyArtifactIntegrity(
   return issues;
 }
 
+class LineScanner {
+  private partial: string[] = [];
+
+  push(chunk: string): string[] {
+    const lines: string[] = [];
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+      this.partial.push(chunk.slice(start, end));
+      lines.push(this.flush());
+      start = end + 1;
+    }
+    if (start < chunk.length) this.partial.push(chunk.slice(start));
+    return lines;
+  }
+
+  flush(): string {
+    const line = this.partial.join("");
+    this.partial = [];
+    return line;
+  }
+}
+
 export interface CliProcessOptions {
   binary: string;
   args: string[];
@@ -176,8 +200,11 @@ export async function* streamCliProcess(
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
   });
+  const scanner = new LineScanner();
   const lines: string[] = [];
-  let pending = "";
+  let pendingChars = 0;
+  let paused = false;
+  let abandoned = false;
   let stderrTail = "";
   let ignoredLines = 0;
   let jsonLines = 0;
@@ -185,6 +212,7 @@ export async function* streamCliProcess(
   let authStalled = false;
   let authTimer: NodeJS.Timeout | undefined;
   let ended: Pick<CliProcessOutcome, "exitCode" | "signal" | "spawnError"> | undefined;
+  let exited: typeof ended;
   let wake = (): void => {};
   let drainTimer: NodeJS.Timeout | undefined;
 
@@ -193,8 +221,22 @@ export async function* streamCliProcess(
     clearTimeout(authTimer);
     if (ended) return;
     ended = outcome;
-    if (pending) lines.push(pending);
+    const unterminated = scanner.flush();
+    if (unterminated) lines.push(unterminated);
     wake();
+  };
+  const awaitDrain = (outcome: NonNullable<typeof ended>): void => {
+    exited = outcome;
+    clearTimeout(drainTimer);
+    drainTimer = setTimeout(() => {
+      if (!paused) end(outcome);
+    }, EXIT_DRAIN_MS);
+  };
+  const resumeOutput = (): void => {
+    if (!paused) return;
+    paused = false;
+    child.stdout.resume();
+    if (exited && !ended) awaitDrain(exited);
   };
   const signalGroup = (signal: NodeJS.Signals): void => {
     try {
@@ -228,11 +270,16 @@ export async function* streamCliProcess(
 
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
-    if (ended) return;
-    const parts = (pending + chunk).split("\n");
-    pending = parts.pop()!;
-    lines.push(...parts);
-    wake();
+    if (ended || abandoned) return;
+    for (const line of scanner.push(chunk)) {
+      lines.push(line);
+      pendingChars += line.length;
+    }
+    if (lines.length >= MAX_PENDING_LINES || pendingChars >= MAX_PENDING_CHARS) {
+      paused = true;
+      child.stdout.pause();
+    }
+    if (lines.length > 0) wake();
   });
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
@@ -240,9 +287,7 @@ export async function* streamCliProcess(
     noteAuthMention(stderrTail);
   });
   child.on("error", (spawnError) => end({ exitCode: null, signal: null, spawnError }));
-  child.on("exit", (exitCode, signal) => {
-    drainTimer = setTimeout(() => end({ exitCode, signal }), EXIT_DRAIN_MS);
-  });
+  child.on("exit", (exitCode, signal) => awaitDrain({ exitCode, signal }));
   child.on("close", (exitCode, signal) => end({ exitCode, signal }));
   child.stdin.on("error", () => {});
   child.stdin.end(options.stdinText);
@@ -252,6 +297,7 @@ export async function* streamCliProcess(
   try {
     for (;;) {
       for (let line = lines.shift(); line !== undefined; line = lines.shift()) {
+        pendingChars -= line.length;
         if (!line.trim()) continue;
         const message = parseNdjsonLine(line);
         if (message) {
@@ -262,6 +308,7 @@ export async function* streamCliProcess(
           noteAuthMention(line);
         }
       }
+      resumeOutput();
       if (ended) {
         const authRequired = authStalled || (authMentioned && ended.exitCode !== 0);
         return {
@@ -278,6 +325,8 @@ export async function* streamCliProcess(
   } finally {
     clearTimeout(authTimer);
     options.signal?.removeEventListener("abort", terminate);
+    abandoned = true;
+    resumeOutput();
     terminate();
   }
 }

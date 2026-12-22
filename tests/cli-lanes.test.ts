@@ -57,9 +57,9 @@ class FakeChild extends EventEmitter implements CliChildProcess {
   }
 
   exit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.stdout.once("end", () => setTimeout(() => this.emit("close", code, signal), 0));
     this.stdout.end();
     this.stderr.end();
-    setTimeout(() => this.emit("close", code, signal), 0);
   }
 }
 
@@ -704,6 +704,72 @@ test("the default runner drives a real local subprocess", async () => {
     stdinText: "",
   });
   expect((await missing.next()).value).toMatchObject({ exitCode: null });
+});
+
+describe("stdout scanning", () => {
+  test("a huge line split across many chunks is scanned in linear time", async () => {
+    const chunk = Buffer.from("x".repeat(4_096));
+    const chunks = [
+      Buffer.from('{"text":"'),
+      ...Array.from({ length: 5_000 }, () => chunk),
+      Buffer.from('"}\n'),
+    ];
+    const { spawnImpl } = scriptSpawn([{ chunks }]);
+    const stream = streamCliProcess({
+      binary: "x",
+      args: [],
+      cwd: root,
+      env: {},
+      stdinText: "",
+      spawnImpl,
+    });
+    const started = performance.now();
+    const first = await stream.next();
+    expect((first.value as JsonObject)["text"]).toHaveLength(4_096 * 5_000);
+    expect(performance.now() - started).toBeLessThan(3_000);
+    expect((await stream.next()).done).toBe(true);
+  });
+
+  test("a slow reader pauses stdout and still receives every line in order", async () => {
+    const total = 5_000;
+    const { spawnImpl } = scriptSpawn([
+      {
+        chunks: Array.from({ length: total }, (_, n) => Buffer.from(`${JSON.stringify({ n })}\n`)),
+      },
+    ]);
+    let child: FakeChild | undefined;
+    const stream = streamCliProcess({
+      binary: "x",
+      args: [],
+      cwd: root,
+      env: {},
+      stdinText: "",
+      spawnImpl: (...spawnArgs) => (child = spawnImpl(...spawnArgs) as FakeChild),
+    });
+    const seen: unknown[] = [(await stream.next()).value];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(child!.stdout.isPaused()).toBe(true);
+    for await (const message of stream) seen.push(message);
+    expect(seen).toEqual(Array.from({ length: total }, (_, n) => ({ n })));
+  });
+
+  test("output left in the pipe survives a process that exits while stdout is paused", async () => {
+    const stream = streamCliProcess({
+      binary: "/bin/sh",
+      args: [
+        "-c",
+        `awk 'BEGIN { for (n = 0; n < 2000; n++) print "{\\"n\\":" n "}" }'; sleep 0.1; echo '{"n":"last"}'`,
+      ],
+      cwd: root,
+      env: { PATH: "/usr/bin:/bin" },
+      stdinText: "",
+    });
+    expect((await stream.next()).value).toEqual({ n: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    let last: JsonObject | undefined;
+    for await (const message of stream) last = message;
+    expect(last).toEqual({ n: "last" });
+  });
 });
 
 test("verifyArtifactIntegrity names each kind of damage", async () => {
