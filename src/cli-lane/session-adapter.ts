@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokensByLength, withTtft } from "../api-lane/adapters/shared.js";
+import { isImageType, loadAll, type LoadMedia } from "../core/media-store.js";
 import { renderNodesAsBranchText } from "../core/summarizer.js";
 import type {
   AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   ContextNode,
+  MediaBlock,
   ProviderAdapter,
   ProviderProfile,
   ToolCall,
@@ -15,6 +17,7 @@ import type { McpCallResult } from "./mcp-tool-server.js";
 import {
   VendorCliError,
   type VendorDriver,
+  type VendorPart,
   type VendorSession,
   type VendorStep,
 } from "./vendor-session.js";
@@ -74,44 +77,73 @@ function joinTexts(nodes: readonly ContextNode[]): string {
     .join("\n\n");
 }
 
-function collectResults(nodes: readonly ContextNode[]): Map<string, McpCallResult> {
+function loadImages(media: readonly MediaBlock[] | undefined, load: LoadMedia | undefined) {
+  return loadAll(media, load)
+    .filter(({ mediaType }) => isImageType(mediaType))
+    .map(({ mediaType, data }) => ({ mediaType, data }));
+}
+
+function collectResults(
+  nodes: readonly ContextNode[],
+  load: LoadMedia | undefined,
+): Map<string, McpCallResult> {
   return new Map(
     nodes.flatMap(({ irView }) =>
-      (irView.toolResults ?? []).map(({ toolUseId, content, isError }): [string, McpCallResult] => [
-        toolUseId,
-        { content, isError },
-      ]),
+      (irView.toolResults ?? []).map(
+        ({ toolUseId, content, isError, media }): [string, McpCallResult] => [
+          toolUseId,
+          { content, isError, images: loadImages(media, load) },
+        ],
+      ),
     ),
   );
 }
 
-function describeTail(calls: readonly ToolCall[], tail: readonly ContextNode[]): string[] {
-  const byId = collectResults(tail);
+function describeUserParts(
+  nodes: readonly ContextNode[],
+  load: LoadMedia | undefined,
+): VendorPart[] {
+  const text = joinTexts(nodes);
+  const images = nodes.flatMap(({ irView }) => loadImages(irView.media, load));
+  return [...images, ...(text ? [text] : [])];
+}
+
+function describeTail(
+  calls: readonly ToolCall[],
+  tail: readonly ContextNode[],
+  load: LoadMedia | undefined,
+): VendorPart[] {
+  const byId = collectResults(tail, load);
   const answered = calls.flatMap((call) => {
     const result = byId.get(call.id);
     if (!result) return [];
     const status = result.isError ? "error" : "ok";
     return [`${call.name} ${JSON.stringify(call.args)} (${status}):\n${result.content}`];
   });
-  const text = joinTexts(tail);
-  if (answered.length === 0) return [text];
+  const userParts = describeUserParts(tail, load);
+  if (answered.length === 0) return userParts;
   const results = [
     "<harness_tool_results>",
     "Your last tool calls finished. These are their results, so do not repeat the calls.",
     ...answered,
     "</harness_tool_results>",
   ].join("\n\n");
-  return [results, text || "Continue from these results."];
+  const images = [...byId.values()].flatMap((result) => result.images ?? []);
+  return [
+    results,
+    ...images,
+    ...(userParts.length > 0 ? userParts : ["Continue from these results."]),
+  ];
 }
 
-function describeFreshPrompt(nodes: readonly ContextNode[]): string[] {
+function describeFreshPrompt({ nodes, loadMedia }: AdapterRequest): VendorPart[] {
   const lastAssistant = nodes.findLastIndex((node) => node.role === "assistant");
-  if (lastAssistant === -1) return [joinTexts(nodes)];
+  if (lastAssistant === -1) return describeUserParts(nodes, loadMedia);
   const history = nodes.slice(0, lastAssistant + 1);
   const calls = nodes[lastAssistant]!.irView.toolCalls ?? [];
   return [
     `<earlier_conversation>\nThis session continues the conversation below.\n${renderNodesAsBranchText(history)}</earlier_conversation>`,
-    ...describeTail(calls, nodes.slice(lastAssistant + 1)),
+    ...describeTail(calls, nodes.slice(lastAssistant + 1), loadMedia),
   ];
 }
 
@@ -167,6 +199,10 @@ export class VendorSessionAdapter implements ProviderAdapter {
     return estimateTokensByLength(text);
   }
 
+  supportsMedia(mediaType: string): boolean {
+    return isImageType(mediaType);
+  }
+
   dispose(): void {
     clearTimeout(this.idleTimer);
     this.retain([]);
@@ -182,7 +218,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
     return this.runStep(
       request,
       () => this.open(request),
-      (session) => session.prompt(describeFreshPrompt(request.nodes)),
+      (session) => session.prompt(describeFreshPrompt(request)),
       signal,
       onDelta,
     );
@@ -195,7 +231,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
     onDelta?: DeltaListener,
   ): Promise<AdapterResponse> {
     const calls = node.irView.toolCalls ?? [];
-    const prompt = describeTail(calls, tail);
+    const prompt = describeTail(calls, tail, request.loadMedia);
     const current = this.live.find(({ stepId }) => stepId === marker.stepId);
     const trunk = this.findTrunk(request);
 
@@ -210,7 +246,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
       );
     }
 
-    const results = collectResults(tail);
+    const results = collectResults(tail, request.loadMedia);
     const isReusable =
       current?.session.isUsable === true &&
       current.prefixKey === prefixKeyOf(request) &&
@@ -231,7 +267,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
       async () => current.session,
       (session) =>
         isBlocked
-          ? session.reply({ results, userText: joinTexts(tail), prompt })
+          ? session.reply({ results, userParts: describeUserParts(tail, request.loadMedia), prompt })
           : session.prompt(prompt),
       signal,
       onDelta,

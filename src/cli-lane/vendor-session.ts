@@ -60,16 +60,23 @@ export interface VendorStep {
   usage: NormalizedUsage;
 }
 
+export interface VendorImage {
+  mediaType: string;
+  data: string;
+}
+
+export type VendorPart = string | VendorImage;
+
 export interface VendorReply {
   results: ReadonlyMap<string, McpCallResult>;
-  userText: string;
-  prompt: readonly string[];
+  userParts: readonly VendorPart[];
+  prompt: readonly VendorPart[];
 }
 
 export interface VendorSession {
   readonly sessionId: string;
   readonly isUsable: boolean;
-  prompt(parts: readonly string[]): Promise<void>;
+  prompt(parts: readonly VendorPart[]): Promise<void>;
   reply(reply: VendorReply): Promise<void>;
   readStep(onDelta?: (delta: AdapterDelta) => void): Promise<VendorStep>;
   close(): void;

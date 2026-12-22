@@ -15,6 +15,7 @@ export const MCP_SERVER_NAME = "mh";
 export interface McpCallResult {
   content: string;
   isError: boolean;
+  images?: readonly { mediaType: string; data: string }[];
 }
 
 export interface McpToolCall {
@@ -189,11 +190,15 @@ export class McpToolServer {
       get isOpen() {
         return isOpen;
       },
-      respond: ({ content, isError }) => {
+      respond: ({ content, isError, images = [] }) => {
         if (!isOpen) return;
         isOpen = false;
         clearInterval(keepalive);
-        reply({ result: { content: [{ type: "text", text: content }], isError } });
+        const blocks = [
+          { type: "text", text: content },
+          ...images.map(({ mediaType, data }) => ({ type: "image", data, mimeType: mediaType })),
+        ];
+        reply({ result: { content: blocks, isError } });
       },
       onClosed: (listener) => void listeners.push(listener),
     });

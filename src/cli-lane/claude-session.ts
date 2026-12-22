@@ -23,6 +23,7 @@ import {
   StepQueue,
   VendorCliError,
   type VendorDriver,
+  type VendorPart,
   type VendorReply,
   type VendorSession,
   type VendorSessionParams,
@@ -146,13 +147,13 @@ class ClaudeSession implements VendorSession {
     });
   }
 
-  async prompt(parts: readonly string[]): Promise<void> {
+  async prompt(parts: readonly VendorPart[]): Promise<void> {
     this.say(parts);
   }
 
-  async reply({ results, userText }: VendorReply): Promise<void> {
-    if (userText) {
-      this.say([userText]);
+  async reply({ results, userParts }: VendorReply): Promise<void> {
+    if (userParts.length > 0) {
+      this.say(userParts);
       await delay(STEERING_LEAD_MS);
     }
     this.expectsReply = false;
@@ -173,8 +174,12 @@ class ClaudeSession implements VendorSession {
     this.server.close();
   }
 
-  private say(parts: readonly string[]): void {
-    const content = parts.map((text) => ({ type: "text", text }));
+  private say(parts: readonly VendorPart[]): void {
+    const content = parts.map((part) =>
+      typeof part === "string"
+        ? { type: "text", text: part }
+        : { type: "image", source: { type: "base64", media_type: part.mediaType, data: part.data } },
+    );
     this.process?.write({ type: "user", message: { role: "user", content } });
   }
 

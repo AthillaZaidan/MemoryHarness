@@ -14,6 +14,7 @@ import {
   StepQueue,
   VendorCliError,
   type VendorDriver,
+  type VendorPart,
   type VendorReply,
   type VendorSession,
   type VendorSessionParams,
@@ -67,8 +68,10 @@ function describeTools(tools: readonly ToolDefinition[]): string {
   ].join("\n");
 }
 
-function textBlock(text: string): JsonObject {
-  return { type: "text", text };
+function promptBlock(part: VendorPart): JsonObject {
+  return typeof part === "string"
+    ? { type: "text", text: part }
+    : { type: "image", mimeType: part.mediaType, data: part.data };
 }
 
 class AgySession implements VendorSession {
@@ -99,7 +102,7 @@ class AgySession implements VendorSession {
     return this.client.isRunning && !this.isClosed && this.queue.isEmpty;
   }
 
-  async prompt(parts: readonly string[]): Promise<void> {
+  async prompt(parts: readonly VendorPart[]): Promise<void> {
     await this.activePrompt;
     if (this.isClosed) throw new VendorCliError("cli_error", "The agy session is closed");
     this.isDetached = false;
@@ -109,7 +112,7 @@ class AgySession implements VendorSession {
     this.promptNumber += 1;
     const number = this.promptNumber;
     this.activePrompt = this.client
-      .request("session/prompt", { sessionId: this.sessionId, prompt: parts.map(textBlock) })
+      .request("session/prompt", { sessionId: this.sessionId, prompt: parts.map(promptBlock) })
       .then(
         (result) => this.finishPrompt(number, result),
         (error: Error) => {
@@ -118,10 +121,12 @@ class AgySession implements VendorSession {
       );
   }
 
-  async reply({ results, userText, prompt }: VendorReply): Promise<void> {
+  async reply({ results, userParts, prompt }: VendorReply): Promise<void> {
     clearTimeout(this.holdTimer);
     const isAnswerable =
-      !this.isDetached && !userText && [...this.held.values()].every((call) => call.isOpen);
+      !this.isDetached &&
+      userParts.length === 0 &&
+      [...this.held.values()].every((call) => call.isOpen);
     if (!isAnswerable) {
       this.detach();
       await this.prompt(prompt);
