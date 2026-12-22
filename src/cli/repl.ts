@@ -1002,7 +1002,7 @@ export class ReplSession {
       {
         lane: this.manager.activeKey!,
         modelId: lane.modelId,
-        laneKind: lane.kind,
+        laneKind: isCliLaneKind(this.targets.get(this.manager.activeKey!)!.kind) ? "cli" : "api",
         contextTokens: lane.estimatedTokens,
         contextBudgetTokens: lane.contextBudgetTokens,
         cacheHitRate: requestCount > 0 ? cacheHitRate : undefined,
