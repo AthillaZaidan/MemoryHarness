@@ -5,7 +5,9 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  unlinkSync,
+  rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { delimiter, isAbsolute, relative, resolve } from "node:path";
@@ -105,6 +107,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
   private readonly nonGitBackupsBySnapshot = new Map<string, Map<string, SnapshotNonGitEntry>>();
   private readonly caveatsBySnapshot = new Map<string, string[]>();
   private readonly unknownSnapshots = new Set<string>();
+  private lastCapture: GitCapture | undefined;
   private counter = 0;
 
   constructor(options: WorkspaceSnapshotServiceOptions) {
@@ -242,23 +245,60 @@ export class WorkspaceSnapshotService implements SnapshotService {
   }
 
   private captureGitTree(): GitCapture {
-    if (this.gitPaths === null) {
-      throw new Error("Not a git repository");
-    }
     mkdirSync(this.sideObjectsDir, { recursive: true, mode: 0o700 });
-
-    // Start from user's index copy if it exists; otherwise start from empty temp index.
-    if (existsSync(this.gitPaths.indexPath)) {
-      copyFileSync(this.gitPaths.indexPath, this.sideIndexPath);
-    } else if (existsSync(this.sideIndexPath)) {
-      unlinkSync(this.sideIndexPath);
+    rmSync(`${this.sideIndexPath}.lock`, { force: true });
+    if (existsSync(this.sideIndexPath)) {
+      try {
+        return this.indexWorkspace();
+      } catch {
+        this.lastCapture = undefined;
+      }
     }
+    this.initializeSideIndex();
+    return this.indexWorkspace();
+  }
 
-    const added = this.runGit(["add", "-A", "--ignore-errors", "--", "."]);
-    return {
+  private initializeSideIndex(): void {
+    rmSync(this.sideIndexPath, { force: true });
+    const indexPath = this.gitPaths?.indexPath;
+    if (indexPath === undefined || !existsSync(indexPath)) return;
+    copyFileSync(indexPath, this.sideIndexPath);
+    const { atime, mtimeMs } = statSync(indexPath);
+    utimesSync(this.sideIndexPath, atime, Math.floor(mtimeMs / 1000));
+  }
+
+  private listDirtyPaths(): string[] {
+    return this.requireGit([
+      "ls-files",
+      "-z",
+      "--others",
+      "--modified",
+      "--exclude-standard",
+    ])
+      .split("\0")
+      .filter(Boolean);
+  }
+
+  private indexWorkspace(): GitCapture {
+    const dirtyPaths = this.listDirtyPaths();
+    if (this.lastCapture && dirtyPaths.length === 0) return this.lastCapture;
+
+    const added = this.runGit([
+      "-c",
+      "core.splitIndex=false",
+      "add",
+      "-A",
+      "--ignore-errors",
+      "--",
+      ".",
+    ]);
+    const capture: GitCapture = {
       treeSha: this.requireGit(["write-tree"]).trim(),
       caveats: added.status === 0 ? [] : [describeAddFailure(added.stderr)],
     };
+    const isSettled = added.status === 0 || dirtyPaths.length === 0;
+    this.lastCapture = isSettled ? capture : undefined;
+    return capture;
   }
 
   private listTreeChanges(entryTreeSha: string, exitTreeSha: string): string[] {

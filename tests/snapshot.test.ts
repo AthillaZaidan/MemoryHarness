@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -238,6 +239,38 @@ describe("WorkspaceSnapshotService (git robustness)", () => {
     const caveat = caveats.find((item) => item.startsWith("Some paths could not be captured"))!;
     expect(caveat).toContain("nested/");
     expect(caveat).toContain("secret.txt");
+  });
+
+  test("reuses the side index and skips git add while nothing changed", async () => {
+    const { repoDir, root, sessionDir, snapshots } = setup();
+    writeFileSync(join(root, "untracked.txt"), "one\n");
+    const first = await snapshots.capture("first");
+    const sideIndex = join(sessionDir, "side-index");
+    const inode = statSync(sideIndex).ino;
+    const written = readFileSync(sideIndex);
+    const mainIndex = join(repoDir, ".git", "index");
+    const hiddenIndex = `${mainIndex}.hidden`;
+    renameSync(mainIndex, hiddenIndex);
+    try {
+      expect((await snapshots.capture("same")).treeSha).toBe(first.treeSha!);
+      expect(statSync(sideIndex).ino).toBe(inode);
+      expect(readFileSync(sideIndex).equals(written)).toBe(true);
+      writeFileSync(join(root, "untracked.txt"), "two\n");
+      expect(await snapshots.listChangedFiles(first.snapshotId)).toEqual(["untracked.txt"]);
+      unlinkSync(join(root, "untracked.txt"));
+      expect(await snapshots.listChangedFiles(first.snapshotId)).toEqual(["untracked.txt"]);
+    } finally {
+      renameSync(hiddenIndex, mainIndex);
+    }
+  });
+
+  test("rebuilds a corrupt side index and clears a stale lock", async () => {
+    const { root, sessionDir, snapshots } = setup();
+    const entry = await snapshots.capture("entry");
+    writeFileSync(join(sessionDir, "side-index"), "garbage");
+    writeFileSync(join(sessionDir, "side-index.lock"), "");
+    writeFileSync(join(root, "new.txt"), "x\n");
+    expect(await snapshots.listChangedFiles(entry.snapshotId)).toEqual(["new.txt"]);
   });
 
   test("lists 12k new files with long names", async () => {
