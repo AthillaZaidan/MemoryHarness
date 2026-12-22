@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -271,6 +272,41 @@ describe("WorkspaceSnapshotService (git robustness)", () => {
     writeFileSync(join(sessionDir, "side-index.lock"), "");
     writeFileSync(join(root, "new.txt"), "x\n");
     expect(await snapshots.listChangedFiles(entry.snapshotId)).toEqual(["new.txt"]);
+  });
+
+  test("skips oversized untracked files but keeps files the user tracks", async () => {
+    const { repoDir, root, sessionDir, snapshots } = setup(".", { maxUntrackedBytes: 100 });
+    writeFileSync(join(root, "tracked.txt"), "small\n");
+    git(repoDir, ["add", "tracked.txt"]);
+    writeFileSync(join(root, "growing.log"), "small\n");
+    const entry = await snapshots.capture("entry");
+    const big = "x".repeat(200);
+    for (const name of ["tracked.txt", "growing.log", "bi[g] file.bin"]) {
+      writeFileSync(join(root, name), big);
+    }
+    writeFileSync(join(root, "small.txt"), "x\n");
+    const exit = await snapshots.capture("exit");
+    const { changedFiles, caveats } = await snapshots.diff(entry.snapshotId, exit.snapshotId);
+    expect(changedFiles).toEqual(["small.txt", "tracked.txt"]);
+    expect(caveats.find((item) => item.startsWith("Untracked files over 100 bytes"))).toContain(
+      "bi[g] file.bin; growing.log",
+    );
+    const { mtimeMs } = statSync(join(sessionDir, "side-index"));
+    expect((await snapshots.capture("again")).treeSha).toBe(exit.treeSha!);
+    expect(statSync(join(sessionDir, "side-index")).mtimeMs).toBe(mtimeMs);
+  });
+
+  test("does not copy a sparse 300 MB untracked file into the session", async () => {
+    const { root, sessionDir, snapshots } = setup();
+    writeFileSync(join(root, "dump.bin"), "");
+    truncateSync(join(root, "dump.bin"), 300 * 1024 * 1024);
+    const entry = await snapshots.capture("entry");
+    expect(await snapshots.listChangedFiles(entry.snapshotId)).toEqual([]);
+    const stored = listFilesRecursive(sessionDir).reduce(
+      (total, file) => total + statSync(file).size,
+      0,
+    );
+    expect(stored).toBeLessThan(1024 * 1024);
   });
 
   test("lists 12k new files with long names", async () => {

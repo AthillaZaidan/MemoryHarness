@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -30,6 +31,7 @@ const NONGIT_CAVEAT = "non-git workspace: shell side effects not snapshotted";
 
 const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_DIFF_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_UNTRACKED_BYTES = 50 * 1024 * 1024;
 const NEWLINE_BYTE = 0x0a;
 const MAX_LISTED_PROBLEMS = 5;
 const MAX_PROBLEM_CHARS = 300;
@@ -50,6 +52,11 @@ interface GitPatch {
   truncated: boolean;
 }
 
+interface DirtyPaths {
+  included: string[];
+  oversized: string[];
+}
+
 interface GitCapture {
   treeSha: string;
   caveats: string[];
@@ -59,6 +66,7 @@ export interface WorkspaceSnapshotServiceOptions {
   store: SessionStore;
   artifactStore?: ArtifactStore;
   maxDiffBytes?: number;
+  maxUntrackedBytes?: number;
 }
 
 function sha256Hex(data: Uint8Array | string): string {
@@ -84,6 +92,15 @@ function listWithOverflow(items: readonly string[]): string {
   return hidden > 0 ? `${shown} (+${hidden} more)` : shown;
 }
 
+function regularFileSize(path: string): number {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() ? stat.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function describeAddFailure(stderr: string): string {
   const lines = stderr.split("\n").filter((line) => line && !/^(?:hint|warning): /.test(line));
   const reasons = lines
@@ -96,6 +113,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
   private readonly store: SessionStore;
   private readonly artifactStore?: ArtifactStore;
   private readonly maxDiffBytes: number;
+  private readonly maxUntrackedBytes: number;
   private readonly isGitRepo: boolean;
   private readonly gitPaths: GitPaths | null;
   private readonly sideIndexPath: string;
@@ -114,6 +132,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
     this.store = options.store;
     this.artifactStore = options.artifactStore;
     this.maxDiffBytes = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
+    this.maxUntrackedBytes = options.maxUntrackedBytes ?? DEFAULT_MAX_UNTRACKED_BYTES;
     this.sideIndexPath = resolve(this.store.sessionDir, "side-index");
     this.sideObjectsDir = resolve(this.store.sessionDir, "git-objects");
     this.nonGitRootDir = resolve(this.store.sessionDir, "nongit-originals");
@@ -227,10 +246,14 @@ export class WorkspaceSnapshotService implements SnapshotService {
     };
   }
 
-  private runGit(args: readonly string[]): GitResult {
+  private runGit(
+    args: readonly string[],
+    { input, env = this.buildGitEnv() }: { input?: string; env?: NodeJS.ProcessEnv } = {},
+  ): GitResult {
     const { status, stdout, stderr, error } = spawnSync("git", args, {
       cwd: this.store.projectRoot,
-      env: this.buildGitEnv(),
+      env,
+      input,
       encoding: "utf8",
       maxBuffer: GIT_MAX_BUFFER_BYTES,
     });
@@ -267,36 +290,76 @@ export class WorkspaceSnapshotService implements SnapshotService {
     utimesSync(this.sideIndexPath, atime, Math.floor(mtimeMs / 1000));
   }
 
-  private listDirtyPaths(): string[] {
-    return this.requireGit([
+  private listDirtyPaths(): DirtyPaths {
+    const entries = this.requireGit([
       "ls-files",
+      "-t",
       "-z",
       "--others",
       "--modified",
       "--exclude-standard",
     ])
       .split("\0")
-      .filter(Boolean);
+      .filter(Boolean)
+      .map((line) => ({ isUntracked: line.startsWith("? "), path: line.slice(2) }));
+    const large = entries.filter(
+      ({ path }) =>
+        regularFileSize(resolve(this.store.projectRoot, path)) > this.maxUntrackedBytes,
+    );
+    const userTracked = this.listUserTracked(
+      large.filter(({ isUntracked }) => !isUntracked).map(({ path }) => path),
+    );
+    const oversized = new Set(
+      large.map(({ path }) => path).filter((path) => !userTracked.has(path)),
+    );
+    return {
+      included: entries.map(({ path }) => path).filter((path) => !oversized.has(path)),
+      oversized: [...oversized],
+    };
+  }
+
+  private listUserTracked(paths: readonly string[]): Set<string> {
+    if (paths.length === 0) return new Set();
+    const { stdout } = this.runGit(["--literal-pathspecs", "ls-files", "-z", "--", ...paths], {
+      env: process.env,
+    });
+    return new Set(stdout.split("\0"));
   }
 
   private indexWorkspace(): GitCapture {
-    const dirtyPaths = this.listDirtyPaths();
-    if (this.lastCapture && dirtyPaths.length === 0) return this.lastCapture;
+    const { included, oversized } = this.listDirtyPaths();
+    const skipped =
+      oversized.length > 0
+        ? [
+            `Untracked files over ${this.maxUntrackedBytes} bytes were not captured: ${listWithOverflow(oversized)}`,
+          ]
+        : [];
+    const base =
+      this.lastCapture && included.length === 0
+        ? this.lastCapture
+        : this.stageWorkspace(included, oversized);
+    return { treeSha: base.treeSha, caveats: [...base.caveats, ...skipped] };
+  }
 
-    const added = this.runGit([
-      "-c",
-      "core.splitIndex=false",
-      "add",
-      "-A",
-      "--ignore-errors",
-      "--",
-      ".",
-    ]);
+  private stageWorkspace(included: readonly string[], excluded: readonly string[]): GitCapture {
+    const pathspecs = [".", ...excluded.map((path) => `:(exclude,literal)${path}`)];
+    const added = this.runGit(
+      [
+        "-c",
+        "core.splitIndex=false",
+        "add",
+        "-A",
+        "--ignore-errors",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+      ],
+      { input: pathspecs.join("\0") },
+    );
     const capture: GitCapture = {
       treeSha: this.requireGit(["write-tree"]).trim(),
       caveats: added.status === 0 ? [] : [describeAddFailure(added.stderr)],
     };
-    const isSettled = added.status === 0 || dirtyPaths.length === 0;
+    const isSettled = added.status === 0 || included.length === 0;
     this.lastCapture = isSettled ? capture : undefined;
     return capture;
   }
