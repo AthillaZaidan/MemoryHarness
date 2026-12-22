@@ -25,6 +25,7 @@ const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
 const STDERR_TAIL_CHARS = 2_000;
 const EXIT_DRAIN_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
+const AUTH_REQUIRED_RE = /Authentication required/i;
 
 export type JsonObject = Record<string, unknown>;
 
@@ -155,6 +156,7 @@ export interface CliProcessOutcome {
   stderrTail: string;
   ignoredLines: number;
   spawnError?: Error;
+  authRequired?: boolean;
 }
 
 export async function* streamCliProcess(
@@ -170,6 +172,7 @@ export async function* streamCliProcess(
   let pending = "";
   let stderrTail = "";
   let ignoredLines = 0;
+  let authRequired = false;
   let ended: Pick<CliProcessOutcome, "exitCode" | "signal" | "spawnError"> | undefined;
   let wake = (): void => {};
   let drainTimer: NodeJS.Timeout | undefined;
@@ -208,6 +211,10 @@ export async function* streamCliProcess(
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
     stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+    if (!authRequired && AUTH_REQUIRED_RE.test(stderrTail)) {
+      authRequired = true;
+      terminate();
+    }
   });
   child.on("error", (spawnError) => end({ exitCode: null, signal: null, spawnError }));
   child.on("exit", (exitCode, signal) => {
@@ -225,9 +232,22 @@ export async function* streamCliProcess(
         if (!line.trim()) continue;
         const message = parseNdjsonLine(line);
         if (message) yield message;
-        else ignoredLines += 1;
+        else {
+          ignoredLines += 1;
+          if (!authRequired && AUTH_REQUIRED_RE.test(line)) {
+            authRequired = true;
+            terminate();
+          }
+        }
       }
-      if (ended) return { ...ended, stderrTail: stderrTail.trim(), ignoredLines };
+      if (ended) {
+        return {
+          ...ended,
+          stderrTail: stderrTail.trim(),
+          ignoredLines,
+          ...(authRequired ? { authRequired: true } : {}),
+        };
+      }
       await new Promise<void>((resolve) => {
         wake = resolve;
       });
@@ -476,6 +496,12 @@ export abstract class CliLane implements Lane {
   ): TurnFailure | undefined {
     const { binaryName } = this;
     const detail = outcome.stderrTail ? `: ${outcome.stderrTail}` : "";
+    if (outcome.authRequired) {
+      return {
+        message: `${binaryName} requires authentication. Run "${binaryName}" once interactively to sign in.`,
+        code: "cli_auth_required",
+      };
+    }
     if (signal?.aborted) return { message: `${binaryName} was interrupted`, code: "aborted" };
     if (outcome.spawnError) {
       return {

@@ -86,7 +86,11 @@ export class ClaudeStreamParser implements CliStreamParser {
   }
 
   private acceptResult(message: JsonObject): void {
-    this.summary.usage = readUsage(message["usage"]);
+    const usage = readUsage(message["usage"]);
+    if (usage && typeof message["ttft_ms"] === "number") {
+      usage.ttftMs = message["ttft_ms"];
+    }
+    this.summary.usage = usage;
     if (typeof message["total_cost_usd"] === "number") {
       this.summary.costUsd = message["total_cost_usd"];
     }
@@ -141,7 +145,11 @@ export class ClaudeCliLane extends CliLane {
 
   protected buildInvocation(prompt: string): CliInvocation {
     return {
-      args: ["-p", ...this.commonArgs(this.modelId, ["--permission-mode", this.permissionMode])],
+      args: [
+        "-p",
+        "--verbose",
+        ...this.commonArgs(this.modelId, ["--permission-mode", this.permissionMode]),
+      ],
       stdinText: prompt,
     };
   }

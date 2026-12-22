@@ -270,6 +270,7 @@ describe("arguments", () => {
     await collect(lane, { text: "fix it" });
     expect(calls[0]!.args).toEqual([
       "-p",
+      "--verbose",
       "--output-format",
       "stream-json",
       "--model",
@@ -591,4 +592,43 @@ test("verifyArtifactIntegrity names each kind of damage", async () => {
   expect(verifyArtifactIntegrity(artifacts, [good.ref, "out_99"])).toEqual([
     { ref: "out_99", reason: "unknown_ref" },
   ]);
+});
+
+test("claude captures ttft_ms from result events", async () => {
+  const { lane } = makeLane("claude", [
+    {
+      messages: [
+        { type: "system", subtype: "init", session_id: "sess-ttft" },
+        {
+          type: "result",
+          subtype: "success",
+          session_id: "sess-ttft",
+          ttft_ms: 1162,
+          usage: {
+            input_tokens: 2,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 500,
+            output_tokens: 4,
+          },
+          result: "OK",
+        },
+      ],
+    },
+  ]);
+  const events = await collect(lane, { text: "ping" });
+  const usageEvent = events.find((event) => event.type === "usage");
+  expect(usageEvent?.type === "usage" ? usageEvent.usage.ttftMs : undefined).toBe(1162);
+});
+
+test("unauthenticated cli output terminates immediately with cli_auth_required", async () => {
+  const { lane, calls } = makeLane("agy", [
+    {
+      messages: ["Authentication required. Please visit the URL to log in:"],
+      hang: true,
+    },
+  ]);
+  const events = await collect(lane, { text: "halo" });
+  expect(errorCodes(events)).toContain("cli_auth_required");
+  expect(calls[0]!.killed.length).toBeGreaterThan(0);
+  expect(records("lane_update")).toHaveLength(0);
 });

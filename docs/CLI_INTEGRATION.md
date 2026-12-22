@@ -28,7 +28,7 @@ On June 18, 2026, Gemini CLI stopped serving Google AI Pro, Ultra, and free-tier
 ## What gets run
 
 ```text
-claude -p --output-format stream-json --model <model> --permission-mode acceptEdits \
+claude -p --verbose --output-format stream-json --model <model> --permission-mode acceptEdits \
   --add-dir <session>/outputs --add-dir <session>/branches [--resume <id>] [--settings <json>]
 
 agy -p=<prompt> --output-format stream-json --model <model> --mode accept-edits \
