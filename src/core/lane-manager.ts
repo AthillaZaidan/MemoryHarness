@@ -1,6 +1,7 @@
 import { CapsuleCompiler, HARNESS_TEXT_PREFIX, type ModelSection } from "./capsule.js";
-import { ensureSnapshotRecorded } from "./session-store.js";
+import { ensureSnapshotRecorded, visibleRecords } from "./session-store.js";
 import { truncateText } from "./summarizer.js";
+import { TurnHistory, type RewindResult } from "./turn-history.js";
 import {
   systemClock,
   type ArtifactStore,
@@ -133,6 +134,7 @@ export class LaneManager {
   private readonly store: SessionStore;
   private readonly compiler: CapsuleCompiler;
   private readonly clock: Clock;
+  private readonly history: TurnHistory;
   private readonly slots = new Map<string, LaneSlot>();
   private readonly startSeq: number;
   private activeKeyValue: string | undefined;
@@ -144,6 +146,12 @@ export class LaneManager {
     this.compiler = options.compiler ?? new CapsuleCompiler();
     this.clock = options.clock ?? systemClock;
     this.startSeq = options.store.getLastSeq();
+    this.history = new TurnHistory({
+      store: options.store,
+      snapshots: options.snapshots,
+      capture: async (label) =>
+        (await this.captureSnapshot(label)) ? this.latestSnapshotId() : undefined,
+    });
   }
 
   get activeKey(): string | undefined {
@@ -194,10 +202,37 @@ export class LaneManager {
     if (this.busy) throw new Error("A lane is still running a turn");
     this.busy = true;
     try {
-      yield* this.drive(lane, input, signal);
+      const turn = await this.history.begin(lane.id, input.text);
+      let isCaptured = false;
+      try {
+        isCaptured = (yield* this.drive(lane, input, signal)).accepted;
+      } finally {
+        await this.history.finish(lane.id, turn, isCaptured ? this.latestSnapshotId() : undefined);
+      }
     } finally {
       this.busy = false;
     }
+  }
+
+  undo(): Promise<RewindResult | undefined> {
+    return this.rewind("undo");
+  }
+
+  redo(): Promise<RewindResult | undefined> {
+    return this.rewind("redo");
+  }
+
+  private rewind(direction: "undo" | "redo"): Promise<RewindResult | undefined> {
+    const { lane } = this.requireActive();
+    if (this.busy) throw new Error("A lane is still running a turn");
+    if (!lane.reload) {
+      throw new Error(`Lane ${lane.id} cannot ${direction}: its vendor CLI holds the transcript`);
+    }
+    return this.exclusively(async () => {
+      const result = await this.history[direction](lane.id);
+      if (result) lane.reload!();
+      return result;
+    });
   }
 
   async estimateSwitchCost(params: {
@@ -519,7 +554,7 @@ export class LaneManager {
       });
     }
     if (!isUnused(lane)) return;
-    const progress = records.findLast(
+    const progress = visibleRecords(this.store).findLast(
       (record) => record.kind === "lane_update" && record.laneId === lane.id,
     );
     if (progress?.kind !== "lane_update") return;
