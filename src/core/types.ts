@@ -241,6 +241,30 @@ export interface SessionInitRecord extends SessionRecordBase {
   projectRoot: string;
   isGitRepo: boolean;
   rendererVersion: typeof RENDERER_VERSION;
+  parentSessionId?: string;
+}
+
+export type AgentStatus = "running" | "done" | "failed" | "stopped";
+
+export interface AgentStartRecord extends SessionRecordBase {
+  kind: "agent_start";
+  agentId: string;
+  ownerId: string;
+  depth: number;
+  sessionId: string;
+  description: string;
+  definition: string;
+  lane: string;
+  modelId: string;
+}
+
+export interface AgentFinishRecord extends SessionRecordBase {
+  kind: "agent_finish";
+  agentId: string;
+  status: Exclude<AgentStatus, "running">;
+  report: string;
+  requests: number;
+  costUsd: number;
 }
 
 export interface LaneCreateRecord extends SessionRecordBase {
@@ -432,6 +456,8 @@ export interface RewindRecord extends SessionRecordBase {
 }
 
 export type SessionRecord =
+  | AgentStartRecord
+  | AgentFinishRecord
   | SessionInitRecord
   | LaneCreateRecord
   | LaneConfigRecord
