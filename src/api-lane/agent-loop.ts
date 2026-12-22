@@ -350,9 +350,9 @@ export class ApiLane implements Lane {
   private readonly clock: Clock;
   private readonly branches: BranchController;
   private readonly effort: string;
-  private readonly systemPrompt: string;
-  private readonly tools: readonly ToolDefinition[];
-  private readonly staticTokens: number;
+  private systemPrompt = "";
+  private tools: readonly ToolDefinition[] = [];
+  private staticTokens = 0;
   private readonly contextTokensAt = new Map<string, number>();
   private running = false;
 
@@ -367,11 +367,12 @@ export class ApiLane implements Lane {
     this.modelId = config.modelId;
     this.effort = config.effort;
     this.endpoint = config.endpoint ?? options.endpoint;
-    this.systemPrompt = config.systemPrompt;
-    this.tools = JSON.parse(config.toolsJson) as ToolDefinition[];
     this.ttlMs = config.ttlMs;
     this.contextBudgetTokens = config.contextBudgetTokens;
-    this.staticTokens = this.adapter.estimateTokens(config.systemPrompt + config.toolsJson);
+    this.applyPrefix(
+      recordsOfKind(this.store, "lane_config").findLast(({ laneId }) => laneId === this.id) ??
+        config,
+    );
     this.tree = ContextNodeTree.reconstructFromStore(this.store, this.id);
     this.branches = new BranchController({
       tree: this.tree,
@@ -437,6 +438,7 @@ export class ApiLane implements Lane {
       let stopReason: string;
       try {
         const text = await this.composeUserText(input);
+        this.refreshPrefix();
         this.branches.resumeActiveBranch();
         yield* this.compactIfNeeded(turnId, "recent_turns", this.adapter.estimateTokens(text));
         this.appendNode({ role: "user", text });
@@ -478,7 +480,7 @@ export class ApiLane implements Lane {
         modelId: options.modelId,
         effort: options.effort,
         systemPrompt: options.systemPrompt,
-        toolsJson: JSON.stringify(CORE_TOOL_DEFINITIONS),
+        toolsJson: JSON.stringify(options.tools.definitions ?? CORE_TOOL_DEFINITIONS),
         ttlMs: options.ttlMs ?? adapter.profile.defaultTtlMs,
         contextBudgetTokens: options.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
         endpoint: options.endpoint,
@@ -492,6 +494,34 @@ export class ApiLane implements Lane {
       throw new Error(`Lane ${this.id} was created with a different provider or model`);
     }
     return existing;
+  }
+
+  private applyPrefix({
+    systemPrompt,
+    toolsJson,
+  }: Pick<LaneCreateRecord, "systemPrompt" | "toolsJson">): void {
+    this.systemPrompt = systemPrompt;
+    this.tools = JSON.parse(toolsJson) as ToolDefinition[];
+    this.staticTokens = this.adapter.estimateTokens(systemPrompt + toolsJson);
+  }
+
+  private refreshPrefix(): void {
+    const { definitions } = this.options.tools;
+    if (!definitions) return;
+    const systemPrompt = this.options.systemPrompt;
+    const toolsJson = JSON.stringify(definitions);
+    if (systemPrompt === this.systemPrompt && toolsJson === JSON.stringify(this.tools)) return;
+    const listNames = (tools: readonly ToolDefinition[]): string =>
+      tools.map(({ name }) => name).join();
+    const hasSameTools = listNames(definitions) === listNames(this.tools);
+    if (hasSameTools && this.warmth() === "likely_warm") return;
+    const record = this.store.append({
+      kind: "lane_config",
+      laneId: this.id,
+      systemPrompt,
+      toolsJson,
+    });
+    this.applyPrefix(record);
   }
 
   private restoreProgress(): void {
@@ -794,11 +824,7 @@ export class ApiLane implements Lane {
         if (call.name === "unfold") {
           const result = unfoldBudget.fit(await this.runUnfold(call), call.args["ref"]);
           results.set(call.id, result);
-          outcome = result;
-        } else {
-          const { rawText, ...details } = await this.executeTool(call, signal);
-          outputs.push({ ...details, toolUseId: call.id, toolName: call.name, content: rawText });
-          outcome = details;
+          return result;
         }
         const { rawText, ...details } = await this.executeTool(call, signal);
         const output = { ...details, toolUseId: call.id, toolName: call.name, content: rawText };
