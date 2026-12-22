@@ -1,0 +1,202 @@
+import type {
+  AdapterRequest,
+  AdapterResponse,
+  ContextNode,
+  ProviderAdapter,
+  ProviderProfile,
+} from "../../core/types.js";
+import { PROVIDER_PROFILES } from "./cache-sim-engine.js";
+import {
+  asCount,
+  asList,
+  asObject,
+  asText,
+  describeErrorPayload,
+  errorResponse,
+  estimateTokensByLength,
+  mapToolNames,
+  MissingApiKeyError,
+  postJson,
+  readEnvKey,
+  trimTrailingSlashes,
+  type FetchLike,
+} from "./shared.js";
+
+const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com";
+const API_KEY_VARIABLES = ["GEMINI_API_KEY", "GOOGLE_API_KEY"] as const;
+
+const THINKING_LEVELS: Readonly<Record<string, string>> = {
+  minimal: "MINIMAL",
+  low: "LOW",
+  medium: "MEDIUM",
+  high: "HIGH",
+  xhigh: "XHIGH",
+  max: "XHIGH",
+};
+
+const FINISH_REASONS: Readonly<Record<string, AdapterResponse["stopReason"]>> = {
+  STOP: "end_turn",
+  MAX_TOKENS: "max_tokens",
+  CONTINUATION: "max_tokens",
+  SAFETY: "refusal",
+  RECITATION: "refusal",
+  LANGUAGE: "refusal",
+  BLOCKLIST: "refusal",
+  PROHIBITED_CONTENT: "refusal",
+  SPII: "refusal",
+  ESCALATION: "refusal",
+};
+
+export interface GeminiAdapterOptions {
+  apiKey?: string;
+  baseUrl?: string;
+  fetchImpl?: FetchLike;
+  maxOutputTokens?: number;
+  profile?: ProviderProfile;
+}
+
+interface ToolContext {
+  names: ReadonlyMap<string, string>;
+  wireIds: ReadonlySet<string>;
+}
+
+function collectToolContext(nodes: readonly ContextNode[]): ToolContext {
+  const wireIds = nodes.flatMap((node) =>
+    node.rawProviderBlocks.length > 0
+      ? node.rawProviderBlocks.map((part) => asText(asObject(asObject(part)["functionCall"])["id"]))
+      : (node.irView.toolCalls ?? []).map((call) => call.id),
+  );
+  return { names: mapToolNames(nodes), wireIds: new Set(wireIds.filter(Boolean)) };
+}
+
+function buildParts(node: ContextNode, { names, wireIds }: ToolContext): unknown[] {
+  if (node.rawProviderBlocks.length > 0) return node.rawProviderBlocks;
+  const { text, toolCalls = [], toolResults = [] } = node.irView;
+  const parts: unknown[] = toolResults.map((result) => ({
+    functionResponse: {
+      ...(wireIds.has(result.toolUseId) ? { id: result.toolUseId } : {}),
+      name: names.get(result.toolUseId) ?? "unknown_tool",
+      response: result.isError ? { error: result.content } : { output: result.content },
+    },
+  }));
+  if (text || (toolCalls.length === 0 && toolResults.length === 0)) parts.push({ text });
+  for (const call of toolCalls) {
+    parts.push({ functionCall: { id: call.id, name: call.name, args: call.args } });
+  }
+  return parts;
+}
+
+export class GeminiAdapter implements ProviderAdapter {
+  readonly provider = "gemini";
+  readonly profile: ProviderProfile;
+  private readonly options: GeminiAdapterOptions;
+
+  constructor(options: GeminiAdapterOptions = {}) {
+    this.options = options;
+    this.profile = options.profile ?? { ...PROVIDER_PROFILES["gemini-4"]! };
+  }
+
+  estimateTokens(text: string): number {
+    return estimateTokensByLength(text);
+  }
+
+  formatRequest(params: Parameters<ProviderAdapter["formatRequest"]>[0]): AdapterRequest {
+    const { maxOutputTokens } = this.options;
+    const thinkingLevel = THINKING_LEVELS[params.effort];
+    const toolContext = collectToolContext(params.nodes);
+    const body = {
+      ...(params.systemPrompt
+        ? { systemInstruction: { parts: [{ text: params.systemPrompt }] } }
+        : {}),
+      ...(params.tools.length > 0
+        ? {
+            tools: [
+              {
+                functionDeclarations: params.tools.map((tool) => ({
+                  name: tool.name,
+                  description: tool.description,
+                  parametersJsonSchema: tool.inputSchema,
+                })),
+              },
+            ],
+          }
+        : {}),
+      generationConfig: {
+        ...(maxOutputTokens ? { maxOutputTokens } : {}),
+        ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+      },
+      contents: params.nodes.map((node) => ({
+        role: node.role === "assistant" ? "model" : "user",
+        parts: buildParts(node, toolContext),
+      })),
+    };
+    return { ...params, serializedPayload: JSON.stringify(body) };
+  }
+
+  async send(request: AdapterRequest, signal?: AbortSignal): Promise<AdapterResponse> {
+    const apiKey = this.options.apiKey ?? readEnvKey(API_KEY_VARIABLES);
+    if (!apiKey) throw new MissingApiKeyError(this.provider, API_KEY_VARIABLES);
+    const baseUrl = trimTrailingSlashes(this.options.baseUrl ?? DEFAULT_BASE_URL);
+    const model = encodeURIComponent(request.modelId.replace(/^models\//, ""));
+    const raw = await postJson({
+      provider: this.provider,
+      url: `${baseUrl}/v1beta/models/${model}:generateContent`,
+      headers: { ...request.headers, "x-goog-api-key": apiKey },
+      body: request.serializedPayload,
+      fetchImpl: this.options.fetchImpl ?? fetch,
+      signal,
+    });
+    return this.parseResponse(raw, request.requestId, request.modelId);
+  }
+
+  parseResponse(raw: unknown, requestId: string, modelId: string): AdapterResponse {
+    const payload = asObject(raw);
+    const candidate = asObject(asList(payload["candidates"])[0]);
+    const blockReason = asText(asObject(payload["promptFeedback"])["blockReason"]);
+    const finishReason = asText(candidate["finishReason"]);
+    const nativeParts = asList(asObject(candidate["content"])["parts"]);
+    const failure = describeErrorPayload(raw);
+    if (failure !== undefined || (!blockReason && !finishReason && nativeParts.length === 0)) {
+      const message = failure ?? "Gemini returned no candidates";
+      return errorResponse(this.provider, modelId, requestId, message, raw);
+    }
+
+    const parts = nativeParts.map(asObject);
+    const toolCalls = parts
+      .filter((part) => part["functionCall"] !== undefined)
+      .map((part, index) => {
+        const call = asObject(part["functionCall"]);
+        return {
+          id: asText(call["id"]) || `${requestId}_call_${index + 1}`,
+          name: asText(call["name"]),
+          args: asObject(call["args"]),
+        };
+      });
+    const finished = blockReason ? "refusal" : (FINISH_REASONS[finishReason || "STOP"] ?? "error");
+    const text = parts
+      .filter((part) => part["thought"] !== true)
+      .map((part) => asText(part["text"]))
+      .join("");
+    const usage = asObject(payload["usageMetadata"]);
+    const cacheRead = asCount(usage["cachedContentTokenCount"]);
+    return {
+      requestId,
+      provider: this.provider,
+      modelId,
+      stopReason: finished === "end_turn" && toolCalls.length > 0 ? "tool_use" : finished,
+      text:
+        finished === "error"
+          ? asText(candidate["finishMessage"]) || `Gemini stopped with ${finishReason}`
+          : text,
+      toolCalls,
+      rawProviderBlocks: nativeParts,
+      usage: {
+        inputUncached: Math.max(0, asCount(usage["promptTokenCount"]) - cacheRead),
+        cacheWrite: 0,
+        cacheRead,
+        outputTokens: asCount(usage["candidatesTokenCount"]),
+        raw: payload["usageMetadata"],
+      },
+    };
+  }
+}
