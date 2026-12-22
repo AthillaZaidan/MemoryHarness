@@ -6,29 +6,34 @@ import { WebSearch, type SearchSettings } from "../web/search.js";
 import { createWebTools } from "../web/web-tools.js";
 import { BackgroundShells } from "./background-shells.js";
 import { NoticeBoard } from "./notices.js";
+import { createQuestionTool, type AskUser } from "./question.js";
 
 export interface HarnessRuntimeOptions {
   store: SessionStore;
   permissions: PermissionPolicy;
   search?: SearchSettings;
+  askUser?: AskUser;
 }
 
 export class HarnessRuntime {
   readonly notices = new NoticeBoard();
   readonly shells: BackgroundShells;
-  private readonly webTools: readonly HarnessTool[];
+  private readonly sharedTools: readonly HarnessTool[];
 
-  constructor({ store, permissions, search }: HarnessRuntimeOptions) {
+  constructor({ store, permissions, search, askUser }: HarnessRuntimeOptions) {
     this.shells = new BackgroundShells({
       cwd: store.projectRoot,
       logDir: path.join(store.sessionDir, "background"),
       notices: this.notices,
     });
-    this.webTools = createWebTools({ permissions, search: new WebSearch({ settings: search }) });
+    this.sharedTools = [
+      ...createWebTools({ permissions, search: new WebSearch({ settings: search }) }),
+      createQuestionTool(askUser),
+    ];
   }
 
   get tools(): readonly HarnessTool[] {
-    return [...this.shells.tools(), ...this.webTools];
+    return [...this.shells.tools(), ...this.sharedTools];
   }
 
   get laneExtensions(): LaneExtensions {
