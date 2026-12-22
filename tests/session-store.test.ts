@@ -19,7 +19,10 @@ import {
   INTERRUPTED_TOOL_MESSAGE,
   SessionCorruptError,
   SessionLockedError,
+  recordsOfKind,
+  recordsOfLane,
   recoverActivePath,
+  repairCorruptLog,
 } from "../src/core/session-store.js";
 import type {
   CanonicalMessageView,
@@ -235,6 +238,129 @@ describe("session lock", () => {
     const old = new Date(Date.now() - 60_000);
     utimesSync(lock, old, old);
     await open().close();
+  });
+});
+
+describe("record indexes", () => {
+  test("match a full scan before and after a reload", async () => {
+    const store = await reopenWith(openBranchRecords);
+    const artifact = {
+      kind: "artifact_register",
+      ref: "out_1",
+      artifactKind: "output",
+      view: "text",
+      relPath: "outputs/out_1.txt",
+      sha256: "x",
+      bytes: 1,
+      lines: 1,
+    } as const;
+    const registered = store.append(artifact);
+    for (const kind of ["node_append", "head_move", "branch_open"] as const) {
+      expect(recordsOfKind(store, kind)).toEqual(
+        store.getRecords().filter((r) => r.kind === kind) as never,
+      );
+    }
+    expect(recordsOfLane(store, LANE)).toEqual(
+      store.getRecords().filter((r) => "laneId" in r && r.laneId === LANE),
+    );
+    expect(recordsOfLane(store, "missing")).toEqual([]);
+    expect(store.getArtifactRecord("out_1")).toEqual(registered);
+    expect(store.getArtifactRecord("out_2")).toBeUndefined();
+    await store.close();
+  });
+
+  test("getRecordsSince handles every boundary and gaps in seq", async () => {
+    const store = open();
+    store.append({ ...head("trunk", "u"), seq: 5 } as unknown as SessionRecordInput);
+    store.append(head("active", "u"));
+    const since = (seq: number) => store.getRecordsSince(seq).map((r) => r.seq);
+    expect([0, 1, 3, 5, 6, 99].map(since)).toEqual([[1, 5, 6], [5, 6], [5, 6], [6], [], []]);
+    await store.close();
+  });
+
+  test("callers cannot corrupt an index through a returned array", async () => {
+    const store = open();
+    store.getRecordsByKind("session_init").length = 0;
+    expect(store.getRecordsByKind("session_init")).toHaveLength(1);
+    await store.close();
+  });
+
+  test("persists without fsync when it is disabled", async () => {
+    const options = { projectRoot: PROJECT, sessionId: "fast", baseDir, fsync: false };
+    const store = FileSessionStore.open(options);
+    store.append(head("trunk", "u"));
+    await store.close();
+    const reopened = FileSessionStore.open(options);
+    expect(reopened.getRecords()).toHaveLength(2);
+    await reopened.close();
+  });
+});
+
+describe("pid reuse", () => {
+  const writeLock = async (owner: object) => {
+    const store = open();
+    await store.close();
+    const lock = path.join(store.sessionDir, "session.lock");
+    writeFileSync(lock, JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", ...owner }));
+  };
+
+  test("clears a lock whose live pid belongs to a different process", async () => {
+    await writeLock({ pid: process.pid, startedAt: "Thu Jan 1 00:00:00 1970" });
+    const store = open();
+    expect(store.recoveryNotices[0]).toContain("now belongs to another process");
+    await store.close();
+  });
+
+  test("respects a live pid when the lock has no start time", async () => {
+    await writeLock({ pid: process.pid });
+    expect(open).toThrow(SessionLockedError);
+  });
+});
+
+describe("repairCorruptLog", () => {
+  const corruptLog = async (edit: (lines: string[]) => string[]) => {
+    const store = open();
+    for (const record of openBranchRecords.slice(0, 4)) store.append(record);
+    await store.close();
+    const log = path.join(store.sessionDir, "session.jsonl");
+    const lines = readFileSync(log, "utf8").trimEnd().split("\n");
+    writeFileSync(log, `${edit(lines).join("\n")}\n`);
+    return { log, original: readFileSync(log, "utf8") };
+  };
+
+  test("backs the log up, then keeps every valid line", async () => {
+    const { log, original } = await corruptLog((lines) => [
+      ...lines.slice(0, 2),
+      "{broken}",
+      "null",
+      ...lines.slice(2),
+      lines[1]!,
+    ]);
+    expect(open).toThrow(SessionCorruptError);
+    const repaired = repairCorruptLog(log);
+    expect(repaired).toMatchObject({ keptRecords: 5, droppedLines: 3 });
+    expect(readFileSync(repaired.backupPath!, "utf8")).toBe(original);
+    expect(statSync(repaired.backupPath!).mode & 0o777).toBe(0o600);
+    const store = open();
+    expect(findNode(store, heads(store).trunk)!.parentId).toBe("A");
+    await store.close();
+  });
+
+  test("drops records that depend on a lost line so the session reopens", async () => {
+    const { log } = await corruptLog((lines) => [...lines.slice(0, 2), "x", ...lines.slice(3)]);
+    expect(repairCorruptLog(log)).toMatchObject({ keptRecords: 2, droppedLines: 3 });
+    const store = open();
+    expect(store.getRecords()).toHaveLength(2);
+    await store.close();
+  });
+
+  test("leaves a healthy log alone and refuses a session in use", async () => {
+    const { log, original } = await corruptLog((lines) => lines);
+    expect(repairCorruptLog(log)).toEqual({ keptRecords: 5, droppedLines: 0 });
+    expect(readFileSync(log, "utf8")).toBe(original);
+    const store = open();
+    expect(() => repairCorruptLog(log)).toThrow(SessionLockedError);
+    await store.close();
   });
 });
 

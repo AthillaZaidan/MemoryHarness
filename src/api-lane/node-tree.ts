@@ -1,4 +1,4 @@
-import { findUnansweredToolCallIds, nextNodeId } from "../core/session-store.js";
+import { findUnansweredToolCallIds, nextNodeId, recordsOfLane } from "../core/session-store.js";
 import type {
   CanonicalMessageView,
   ContextNode,
@@ -44,10 +44,10 @@ export class ContextNodeTree {
 
   static reconstructFromStore(store: SessionStore, laneId: string): ContextNodeTree {
     const tree = new ContextNodeTree(store, laneId);
-    for (const record of store.getRecords()) {
-      if (record.kind === "node_append" && record.laneId === laneId) {
+    for (const record of recordsOfLane(store, laneId)) {
+      if (record.kind === "node_append") {
         tree.nodes.set(record.nodeId, toContextNode(record));
-      } else if (record.kind === "head_move" && record.laneId === laneId) {
+      } else if (record.kind === "head_move") {
         tree.requireNode(record.nodeId);
         tree.heads[record.target] = record.nodeId;
       }

@@ -1,7 +1,10 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  constants,
+  copyFileSync,
   existsSync,
   fsyncSync,
   ftruncateSync,
@@ -21,6 +24,7 @@ import {
   SCHEMA_VERSION,
   systemClock,
   type ArtifactEntry,
+  type ArtifactRegisterRecord,
   type Clock,
   type ContextNode,
   type NodeAppendRecord,
@@ -37,7 +41,6 @@ export const INTERRUPTED_TOOL_MESSAGE =
 const FSYNC_KINDS: ReadonlySet<SessionRecord["kind"]> = new Set([
   "lane_create",
   "lane_update",
-  "head_move",
   "branch_close",
   "lane_switch",
   "epoch_compact",
@@ -46,6 +49,9 @@ const FSYNC_KINDS: ReadonlySet<SessionRecord["kind"]> = new Set([
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const UNREADABLE_LOCK_GRACE_MS = 5_000;
 const NEWLINE_BYTE = 0x0a;
+const PS_TIMEOUT_MS = 2_000;
+
+export type RecordOfKind<K extends SessionRecord["kind"]> = Extract<SessionRecord, { kind: K }>;
 
 export interface FileSessionStoreOptions {
   projectRoot: string;
@@ -54,6 +60,7 @@ export interface FileSessionStoreOptions {
   isGitRepo?: boolean;
   clock?: Clock;
   onNotice?: (notice: string) => void;
+  fsync?: boolean;
 }
 
 export class SessionLockedError extends Error {
@@ -104,6 +111,40 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function readProcessStart(pid: number): string | undefined {
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      return startTicks ? `${bootId}:${startTicks}` : undefined;
+    }
+    if (process.platform === "win32") return undefined;
+    const started = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: { LC_ALL: "C", TZ: "UTC" },
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: PS_TIMEOUT_MS,
+    });
+    return started.trim().replace(/\s+/g, " ") || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+let ownProcessStart: { value: string | undefined } | undefined;
+
+function readOwnProcessStart(): string | undefined {
+  ownProcessStart ??= { value: readProcessStart(process.pid) };
+  return ownProcessStart.value;
+}
+
+function isPidReused(pid: number, recordedStart: string | undefined): boolean {
+  if (recordedStart === undefined) return false;
+  const currentStart = pid === process.pid ? readOwnProcessStart() : readProcessStart(pid);
+  return currentStart !== undefined && currentStart !== recordedStart;
+}
+
 function writeFully(fd: number, bytes: Uint8Array): void {
   let offset = 0;
   while (offset < bytes.length) {
@@ -111,12 +152,28 @@ function writeFully(fd: number, bytes: Uint8Array): void {
   }
 }
 
-function parseLockPid(content: string): number | undefined {
+function writeDurably(filePath: string, bytes: Uint8Array): void {
+  const fd = openSync(filePath, "wx", 0o600);
   try {
-    const pid = (JSON.parse(content) as { pid?: unknown } | null)?.pid;
-    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    writeFully(fd, bytes);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+interface LockOwner {
+  pid?: number;
+  startedAt?: string;
+}
+
+function parseLockOwner(content: string): LockOwner {
+  try {
+    const { pid, startedAt } = (JSON.parse(content) ?? {}) as Record<keyof LockOwner, unknown>;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return {};
+    return { pid, startedAt: typeof startedAt === "string" ? startedAt : undefined };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -145,7 +202,7 @@ function clearStaleLock(lockPath: string, observed: string): void {
       if (errorCode(error) !== "EEXIST") throw error;
     }
     unlinkSync(claimed);
-    throw new SessionLockedError(lockPath, parseLockPid(claimedContent));
+    throw new SessionLockedError(lockPath, parseLockOwner(claimedContent).pid);
   }
   unlinkSync(claimed);
 }
@@ -153,39 +210,37 @@ function clearStaleLock(lockPath: string, observed: string): void {
 function acquireLock(lockPath: string, clock: Clock, notify: (notice: string) => void): string {
   const content = JSON.stringify({
     pid: process.pid,
+    startedAt: readOwnProcessStart(),
     ts: new Date(clock.now()).toISOString(),
     token: randomBytes(8).toString("hex"),
   });
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        writeFully(fd, Buffer.from(content));
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      writeDurably(lockPath, Buffer.from(content));
       return content;
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
     }
     const observed = readIfPresent(lockPath);
     if (observed === undefined) continue;
-    const pid = parseLockPid(observed);
+    const { pid, startedAt } = parseLockOwner(observed);
+    const reused = pid !== undefined && isPidReused(pid, startedAt);
     if (pid === undefined) {
       const modifiedAt = statSync(lockPath, { throwIfNoEntry: false })?.mtimeMs;
       if (modifiedAt === undefined) continue;
       if (Date.now() - modifiedAt < UNREADABLE_LOCK_GRACE_MS) {
         throw new SessionLockedError(lockPath, undefined);
       }
-    } else if (isProcessAlive(pid)) {
+    } else if (isProcessAlive(pid) && !reused) {
       throw new SessionLockedError(lockPath, pid);
     }
     clearStaleLock(lockPath, observed);
     notify(
       pid === undefined
         ? "Cleared unreadable stale session lock"
-        : `Cleared stale session lock held by dead process ${pid}`,
+        : reused
+          ? `Cleared stale session lock: process id ${pid} now belongs to another process`
+          : `Cleared stale session lock held by dead process ${pid}`,
     );
   }
   throw new SessionLockedError(lockPath, undefined);
@@ -231,6 +286,36 @@ function parseRecords(bytes: Buffer): SessionRecord[] {
   return records;
 }
 
+class RecordIndex {
+  private readonly byKind = new Map<SessionRecord["kind"], SessionRecord[]>();
+  private readonly byLane = new Map<string, SessionRecord[]>();
+  private readonly artifacts = new Map<string, ArtifactRegisterRecord>();
+
+  add(record: SessionRecord): void {
+    this.push(this.byKind, record.kind, record);
+    if ("laneId" in record) this.push(this.byLane, record.laneId, record);
+    if (record.kind === "artifact_register") this.artifacts.set(record.ref, record);
+  }
+
+  ofKind(kind: SessionRecord["kind"]): readonly SessionRecord[] {
+    return this.byKind.get(kind) ?? [];
+  }
+
+  ofLane(laneId: string): readonly SessionRecord[] {
+    return this.byLane.get(laneId) ?? [];
+  }
+
+  artifact(ref: string): ArtifactRegisterRecord | undefined {
+    return this.artifacts.get(ref);
+  }
+
+  private push<K>(index: Map<K, SessionRecord[]>, key: K, record: SessionRecord): void {
+    const bucket = index.get(key);
+    if (bucket) bucket.push(record);
+    else index.set(key, [record]);
+  }
+}
+
 export class FileSessionStore implements SessionStore {
   readonly sessionId: string;
   readonly sessionDir: string;
@@ -242,6 +327,8 @@ export class FileSessionStore implements SessionStore {
   private readonly lockPath: string;
   private readonly lockContent: string;
   private readonly fd: number;
+  private readonly fsyncEnabled: boolean;
+  private readonly index = new RecordIndex();
   private records: SessionRecord[] = [];
   private size = 0;
   private closed = false;
@@ -250,6 +337,7 @@ export class FileSessionStore implements SessionStore {
     this.projectRoot = path.resolve(options.projectRoot);
     this.clock = options.clock ?? systemClock;
     this.onNotice = options.onNotice;
+    this.fsyncEnabled = options.fsync ?? true;
     this.sessionId = options.sessionId ?? `sess_${randomBytes(8).toString("hex")}`;
     if (!SESSION_ID_PATTERN.test(this.sessionId)) {
       throw new Error(`Invalid session id: ${JSON.stringify(this.sessionId)}`);
@@ -276,7 +364,7 @@ export class FileSessionStore implements SessionStore {
           rendererVersion: RENDERER_VERSION,
         });
       }
-      for (const laneId of listNodeLaneIds(this.records)) {
+      for (const laneId of listNodeLaneIds(this.getRecordsByKind("node_append"))) {
         for (const notice of recoverActivePath(this, laneId)) this.notice(notice);
       }
     } catch (error) {
@@ -303,7 +391,7 @@ export class FileSessionStore implements SessionStore {
     const bytes = Buffer.from(`${line}\n`, "utf8");
     try {
       writeFully(this.fd, bytes);
-      if (FSYNC_KINDS.has(record.kind)) fsyncSync(this.fd);
+      if (this.fsyncEnabled && FSYNC_KINDS.has(record.kind)) fsyncSync(this.fd);
     } catch (error) {
       ftruncateSync(this.fd, this.size);
       throw error;
@@ -311,6 +399,7 @@ export class FileSessionStore implements SessionStore {
     this.size += bytes.length;
     const stored = JSON.parse(line) as Extract<SessionRecord, { kind: T["kind"] }>;
     this.records.push(stored);
+    this.index.add(stored);
     return stored;
   }
 
@@ -323,14 +412,33 @@ export class FileSessionStore implements SessionStore {
   }
 
   getRecordsSince(seq: number): readonly SessionRecord[] {
-    return this.records.filter((record) => record.seq > seq);
+    let low = 0;
+    let high = this.records.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.records[middle]!.seq > seq) high = middle;
+      else low = middle + 1;
+    }
+    return this.records.slice(low);
+  }
+
+  getRecordsByKind<K extends SessionRecord["kind"]>(kind: K): RecordOfKind<K>[] {
+    return this.index.ofKind(kind).slice() as RecordOfKind<K>[];
+  }
+
+  getRecordsByLane(laneId: string): SessionRecord[] {
+    return this.index.ofLane(laneId).slice();
+  }
+
+  getArtifactRecord(ref: string): ArtifactRegisterRecord | undefined {
+    return this.index.artifact(ref);
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     try {
-      fsyncSync(this.fd);
+      if (this.fsyncEnabled) fsyncSync(this.fd);
     } finally {
       closeSync(this.fd);
       releaseLock(this.lockPath, this.lockContent);
@@ -347,23 +455,108 @@ export class FileSessionStore implements SessionStore {
     if (bytes.length > 0 && bytes[bytes.length - 1] !== NEWLINE_BYTE) {
       const keep = bytes.lastIndexOf(NEWLINE_BYTE) + 1;
       ftruncateSync(this.fd, keep);
-      fsyncSync(this.fd);
+      if (this.fsyncEnabled) fsyncSync(this.fd);
       this.notice(
         `Recovered session.jsonl: truncated ${bytes.length - keep} bytes of an unterminated final line`,
       );
       bytes = bytes.subarray(0, keep);
     }
     this.records = parseRecords(bytes);
+    for (const record of this.records) this.index.add(record);
     this.size = bytes.length;
   }
 }
 
-function listNodeLaneIds(records: readonly SessionRecord[]): string[] {
-  const laneIds = new Set<string>();
-  for (const record of records) {
-    if (record.kind === "node_append") laneIds.add(record.laneId);
+function listNodeLaneIds(records: readonly NodeAppendRecord[]): string[] {
+  return [...new Set(records.map((record) => record.laneId))];
+}
+
+export function recordsOfKind<K extends SessionRecord["kind"]>(
+  store: SessionStore,
+  kind: K,
+): readonly RecordOfKind<K>[] {
+  if (store instanceof FileSessionStore) return store.getRecordsByKind(kind);
+  return store.getRecords().filter((record): record is RecordOfKind<K> => record.kind === kind);
+}
+
+export function recordsOfLane(store: SessionStore, laneId: string): readonly SessionRecord[] {
+  if (store instanceof FileSessionStore) return store.getRecordsByLane(laneId);
+  return store.getRecords().filter((record) => "laneId" in record && record.laneId === laneId);
+}
+
+export interface RepairResult {
+  backupPath?: string;
+  keptRecords: number;
+  droppedLines: number;
+}
+
+class SalvageFilter {
+  private lastSeq = 0;
+  private readonly nodes = new Set<string>();
+  private readonly branches = new Set<string>();
+
+  accept(line: string): boolean {
+    let record: SessionRecord;
+    try {
+      record = JSON.parse(line) as SessionRecord;
+    } catch {
+      return false;
+    }
+    if (record?.schemaVersion !== SCHEMA_VERSION) return false;
+    if (!Number.isInteger(record.seq) || record.seq <= this.lastSeq) return false;
+    if (!this.hasKnownReferences(record)) return false;
+    this.lastSeq = record.seq;
+    if (record.kind === "node_append") this.nodes.add(this.nodeKey(record, record.nodeId));
+    if (record.kind === "branch_open") this.branches.add(record.branchId);
+    return true;
   }
-  return [...laneIds];
+
+  private nodeKey(record: { laneId: string }, nodeId: string): string {
+    return JSON.stringify([record.laneId, nodeId]);
+  }
+
+  private hasKnownReferences(record: SessionRecord): boolean {
+    const knows = (owner: { laneId: string }, nodeId: string): boolean =>
+      this.nodes.has(this.nodeKey(owner, nodeId));
+    switch (record.kind) {
+      case "node_append":
+        return record.parentId === null || knows(record, record.parentId);
+      case "head_move":
+        return knows(record, record.nodeId);
+      case "branch_open":
+        return knows(record, record.forkNodeId);
+      case "branch_close":
+        return this.branches.has(record.branchId) && knows(record, record.trunkResultNodeId);
+      case "epoch_compact":
+        return knows(record, record.newRootNodeId);
+      default:
+        return true;
+    }
+  }
+}
+
+export function repairCorruptLog(sessionLogPath: string): RepairResult {
+  const lockPath = path.join(path.dirname(sessionLogPath), "session.lock");
+  const lockContent = acquireLock(lockPath, systemClock, () => undefined);
+  try {
+    const lines = readFileSync(sessionLogPath, "utf8").split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    const filter = new SalvageFilter();
+    const kept = lines.filter((line) => filter.accept(line));
+    const droppedLines = lines.length - kept.length;
+    if (droppedLines === 0) return { keptRecords: kept.length, droppedLines };
+
+    const suffix = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+    const backupPath = `${sessionLogPath}.corrupt-${suffix}`;
+    copyFileSync(sessionLogPath, backupPath, constants.COPYFILE_EXCL);
+    chmodSync(backupPath, 0o600);
+    const repairedPath = `${sessionLogPath}.repair-${suffix}`;
+    writeDurably(repairedPath, Buffer.from(kept.map((line) => `${line}\n`).join("")));
+    renameSync(repairedPath, sessionLogPath);
+    return { backupPath, keptRecords: kept.length, droppedLines };
+  } finally {
+    releaseLock(lockPath, lockContent);
+  }
 }
 
 export function findUnansweredToolCallIds(pathNodes: readonly ContextNode[]): string[] {
@@ -401,8 +594,7 @@ export function recoverActivePath(store: SessionStore, laneId: string): string[]
   let openBranch: Extract<SessionRecord, { kind: "branch_open" }> | undefined;
   let commit: { nodeId: string; label: string; missing: Set<"trunk" | "active"> } | undefined;
 
-  for (const record of store.getRecords()) {
-    if (!("laneId" in record) || record.laneId !== laneId) continue;
+  for (const record of recordsOfLane(store, laneId)) {
     switch (record.kind) {
       case "node_append":
         nodes.set(record.nodeId, record);
@@ -532,9 +724,9 @@ export function branchEntryText(branchId: string, goal: string): string {
 }
 
 export function ensureSnapshotRecorded(store: SessionStore, entry: SnapshotEntry): void {
-  const recorded = store
-    .getRecords()
-    .some((record) => record.kind === "snapshot_record" && record.snapshotId === entry.snapshotId);
+  const recorded = recordsOfKind(store, "snapshot_record").some(
+    (record) => record.snapshotId === entry.snapshotId,
+  );
   if (recorded) return;
   store.append({
     kind: "snapshot_record",
@@ -547,9 +739,10 @@ export function ensureSnapshotRecorded(store: SessionStore, entry: SnapshotEntry
 }
 
 export function ensureArtifactRecorded(store: SessionStore, entry: ArtifactEntry): void {
-  const recorded = store
-    .getRecords()
-    .some((record) => record.kind === "artifact_register" && record.ref === entry.ref);
+  const recorded =
+    store instanceof FileSessionStore
+      ? store.getArtifactRecord(entry.ref) !== undefined
+      : recordsOfKind(store, "artifact_register").some((record) => record.ref === entry.ref);
   if (recorded) return;
   const { kind: artifactKind, ...fields } = entry;
   store.append({ kind: "artifact_register", artifactKind, ...fields });
