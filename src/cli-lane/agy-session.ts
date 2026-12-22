@@ -336,6 +336,7 @@ export class AgySessionDriver implements VendorDriver {
         else call.respond({ content: "This session is closed.", isError: true });
       },
     });
+    this.server.setTools(tools);
     const { url, token } = await this.server.listen();
     const headers = [{ name: "Authorization", value: `Bearer ${token}` }];
     const append = `${systemPrompt}\n\n${describeTools(tools)}`;

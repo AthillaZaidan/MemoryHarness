@@ -59,10 +59,12 @@ export class McpToolServer {
   private readonly options: McpToolServerOptions;
   private readonly token = randomBytes(32).toString("hex");
   private readonly server: Server;
+  private tools: readonly ToolDefinition[];
   private listening: Promise<McpEndpoint> | undefined;
 
   constructor(options: McpToolServerOptions) {
     this.options = options;
+    this.tools = options.tools;
     this.server = createServer((request, response) => {
       this.handle(request, response).catch(() => {
         if (!response.headersSent) response.writeHead(400);
@@ -83,6 +85,10 @@ export class McpToolServer {
       });
     });
     return this.listening;
+  }
+
+  setTools(tools: readonly ToolDefinition[]): void {
+    this.tools = tools;
   }
 
   close(): void {
@@ -137,7 +143,7 @@ export class McpToolServer {
         reply({ result: {} });
         return;
       case "tools/list":
-        reply({ result: { tools: this.options.tools } });
+        reply({ result: { tools: this.tools } });
         return;
       case "tools/call":
         this.openCall(params, response, reply);
