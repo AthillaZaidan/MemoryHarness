@@ -2,7 +2,7 @@
 
 MemoryHarness is a local coding agent harness, written from scratch in TypeScript. It keeps long sessions small and cheap by controlling what enters the model's context and never rewriting what is already there. It has no runtime dependencies.
 
-`mh` is its interactive command line. It drives models through their APIs (Anthropic, Gemini, OpenAI-compatible) or through the official `claude` and `agy` CLIs, and can move a session between them.
+`mh` is its command line. Use it interactively in a terminal, or run one prompt from a script. It drives models through their APIs (Anthropic, Gemini, OpenAI-compatible), a local Ollama server, or the official `claude` and `agy` CLIs, and can move a session between them.
 
 ## The four problems it solves
 
@@ -19,47 +19,54 @@ If a conversation still grows past its budget (120,000 tokens by default), an AP
 
 ## Quickstart
 
-You need [Bun](https://bun.sh) 1.4 or later and `git`.
+You need Node 26 or later, [Bun](https://bun.sh) 1.4 or later and `git`. Bun installs the development tools and runs the tests; the finished command does not need it.
 
 ```sh
 bun install
-bun run typecheck
-bun test
-bun run bench    # offline evaluation: no network, no API key, no cost
-bun run start    # interactive session on the offline simulator
+bun run build    # compiles src/ to dist/
+npm install -g . # links mh into your PATH
+mh doctor        # checks the runtime, configuration and model access
+mh               # starts a session in the current directory
 ```
 
-`bun run start` opens the `sim` lane, which gives canned replies so you can try the commands safely. To use a real model, choose a lane:
+The compiled command has no runtime dependencies. Rebuild after you change the source. To install a copy instead of a link, run `npm pack` and then `npm install -g ./memory-harness-0.1.0.tgz`.
+
+You can also run the source without building it:
 
 ```sh
-ANTHROPIC_API_KEY=... bun run start --lane anthropic
-bun run start --lane claude-cli --dir ~/code/my-project
-bun run start --session <id>    # resume a session in the same workspace
+bun run start                  # or: node src/cli/index.ts
+bun run typecheck
+bun test
+bun run bench                  # offline evaluation: no network, no API key, no cost
 ```
+
+## Choose a model
+
+Without `--lane` or `--model`, `mh` uses the lane in your [configuration](#configuration). If there is none, it takes the first lane that is ready, in this order: `anthropic`, `gemini`, `openai`, `claude-cli`, `agy-cli`, `ollama`. A terminal session with none ready opens `sim`, which gives canned replies so you can try the commands safely.
 
 | Lane | Needs | Default model |
 | --- | --- | --- |
-| `sim` | nothing | `claude-sonnet-5-6` (simulated) |
 | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-6` |
 | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-4` |
-| `openai` | `OPENAI_API_KEY` | `gpt-5-6` |
+| `openai` | `OPENAI_API_KEY` or `OPENAI_BASE_URL` | `gpt-5-6` |
 | `claude-cli` | `claude`, signed in | `claude-sonnet-5-6` |
 | `agy-cli` | `agy`, signed in | `gemini-4-neon-high` |
-
-Change the model with `--model <id>`. For OpenRouter, Ollama or another compatible server, set `OPENAI_BASE_URL`; OpenRouter reads `OPENROUTER_API_KEY`.
-
-### Node 26
-
-The command line also runs directly on Node 26 or later, with no build step:
+| `ollama` | a running Ollama server with a chat model | the first installed chat model |
+| `sim` | nothing | `claude-sonnet-5-6` (simulated) |
 
 ```sh
-node src/cli/index.ts --help
-node src/cli/index.ts bench
+mh --lane anthropic
+mh --lane ollama --model <installed model>
+mh --lane claude-cli --dir ~/code/my-project
 ```
 
-The benchmark gives the same numbers on Node but takes longer: about 70 seconds instead of 7 on the machine used for the results below. The tests need Bun.
+- **Ollama:** `mh` looks on `127.0.0.1:11434`. Set `OLLAMA_HOST` to use another address. The context budget is 32,768 tokens by default, and it does not change the context size of the Ollama server, so set that to match.
+- **Other OpenAI-compatible servers:** set `OPENAI_BASE_URL` and use the `openai` lane. OpenRouter reads `OPENROUTER_API_KEY`.
+- **Longer cache lifetime:** `--cache-retention 1h` keeps the Anthropic prompt cache for an hour instead of 5 minutes.
 
-## Commands in `mh`
+## Interactive sessions
+
+Answers stream as formatted Markdown. Tool calls and branches appear as cards, and a footer shows the state of the session. Everything stays in your terminal's normal scrollback. Use `--plain` to turn off colours, the spinner and cursor movement, or `--no-color` to turn off colours only.
 
 | Command | What it does |
 | --- | --- |
@@ -68,16 +75,95 @@ The benchmark gives the same numbers on Node but takes longer: about 70 seconds 
 | `/discard <reason>` | Drop a paused branch and record why; files stay as they are |
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
 | `/unfold <ref> [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
-| `/switch <lane\|model> [--fresh\|--resume]` | Hand the session to another lane, after showing the estimated cost |
+| `/switch <lane\|model> [--fresh\|--resume]` | Hand the session to another lane; `/model` does the same |
 | `/borrow <lane\|model> <task>` | Get one answer from another lane, then return |
-| `/stats` | Show cache hit rate, cost, tokens, peak context and lane warmth |
+| `/compact [focus]` | Summarise the conversation and start a new context from it (API lanes only) |
+| `/stats` | Show cache hit rate, cost, tokens and lane warmth; `/cost` does the same |
+| `/clear` | Close this session and start a new one on the same lane |
+| `/sessions [id]` | List this project's sessions, or open one; `/resume` does the same |
+| `/export [path]` | Save the transcript as Markdown |
+| `/doctor` | Check the runtime, configuration and model access |
 | `/bench [S1,S2...]` | Run the offline evaluation suite |
 | `/help` | List the commands |
 | `/exit` | Close the session |
 
-- To pick a lane and a model together, write `<lane>:<model>`, for example `/switch anthropic:claude-opus-5-6`.
-- Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it.
-- On API lanes, `mh` asks before every file edit and shell command. CLI lanes use the vendor's own permission mode, which accepts file edits by default.
+- To pick a lane and a model together, write `<lane>:<model>`, for example `/switch anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
+- Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
+- A multi-line paste stays one prompt. You can also type while the model works on an API lane; your message reaches it after the current step.
+- Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
+
+### Sessions
+
+```sh
+mh sessions        # list this project's sessions
+mh --continue      # reopen the latest one
+mh --resume <id>   # reopen a specific one
+```
+
+## Scripts and pipes
+
+`-p` runs one prompt and prints only the final answer. Notes and errors go to stderr.
+
+```sh
+mh -p "Explain the failing test" < test.log
+git diff | mh -p "Review this change" --permission auto-read
+mh -p "Fix the lint errors" --permission yolo --json
+mh -p "Now add a test" --continue
+```
+
+- Piped input of up to 1 MiB is added to the prompt. Larger input is rejected. `mh` waits for the pipe to close, so if your script leaves stdin open, add `< /dev/null`.
+- `-p` never falls back to `sim`. If no lane is ready, it fails.
+- Nobody can answer a permission question here, so the default mode denies edits and shell commands.
+
+With `--json`, every line is one JSON object with `"v": 1` and a `type`. The first is normally `session` and the last is `result`; the agent's events, such as `text` and `turn_end`, come between them. If `mh` rejects the command line, it prints only an error on stderr.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | The turn failed, or no lane is ready |
+| `2` | An option was not valid, the session does not exist, or the input was too large |
+| `130` | Interrupted with Ctrl-C |
+
+## Permissions
+
+Set the mode with `--permission` or in your user configuration.
+
+| Mode | File edits | Shell commands |
+| --- | --- | --- |
+| `ask` (default) | ask | ask |
+| `auto-read` | deny | deny |
+| `allow-session` | allow | ask |
+| `yolo` | allow | allow |
+
+A prompt shows the diff or command first. Answer `y` for once, `s` for the rest of the session, or `n`.
+
+The table describes API lanes. CLI lanes map these modes to the vendor's own, and nobody can answer a prompt while they run, so use `allow-session` when one should edit files. They do not accept `yolo`. See [CLI integration](docs/CLI_INTEGRATION.md) for the mapping.
+
+## Configuration
+
+Defaults come from `~/.memoryharness/config.json`, then `.memoryharness.json` in the workspace, then the command line. Later ones win.
+
+```json
+{
+  "lane": "anthropic",
+  "model": "claude-sonnet-5-6",
+  "effort": "medium",
+  "contextBudgetTokens": 120000,
+  "theme": "auto"
+}
+```
+
+Only the user file may set `permission` and `pricing`, so a repository cannot grant itself access. Keep API keys in environment variables; `mh` ignores them in these files.
+
+### Project instructions
+
+`mh` adds these files to the system prompt:
+
+- `~/.memoryharness/AGENTS.md`
+- `AGENTS.md`, or `CLAUDE.md` if there is none, in each directory from the git root to the workspace
+- `MEMORY.md` in the same directories
+
+Together they may use 32 KB. If they are longer, the most general ones are cut first. A session keeps the instructions it started with, because changing them would invalidate the cache. After you edit a file, use `/clear` or start a new session.
 
 ## Benchmark
 
@@ -87,42 +173,49 @@ These are the results of `bun run bench` in this repository on 2026-12-22. All o
 
 | Scenario | Arm | Hit rate | Cost (USD) | Cache write tokens | Peak trunk context | Recall | Task |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| S1 | A | 98.4% | $0.8119 | 92,297 | 92,297 | n/a | n/a |
-| S1 | B1 | 97.4% | $0.5790 | 92,480 | 51,643 | n/a | n/a |
-| S1 | B2 | 98.4% | $0.5146 | 57,929 | 57,929 | n/a | n/a |
-| S1 | B3 | 98.3% | $0.4879 | 58,112 | 51,643 | n/a | n/a |
-| S2 | A | 86.5% | $0.0098 | 2,041 | 2,041 | n/a | PASS |
-| S2 | B1 | 87.4% | $0.0113 | 2,282 | 1,960 | n/a | PASS |
-| S2 | B2 | 86.4% | $0.0100 | 2,092 | 2,092 | n/a | PASS |
-| S2 | B3 | 87.2% | $0.0114 | 2,334 | 1,992 | n/a | PASS |
-| S3 | A | 80.0% | $0.7393 | 254,155 | 254,155 | 100.0% | n/a |
-| S3 | B1 | 11.7% | $0.6467 | 255,138 | 2,306 | 100.0% | n/a |
-| S3 | B2 | 89.8% | $0.0278 | 7,248 | 7,248 | 100.0% | n/a |
-| S3 | B3 | 84.7% | $0.0316 | 8,231 | 2,306 | 100.0% | n/a |
-| S4 | A | 90.8% | $0.0274 | 7,198 | 7,198 | 100.0% | n/a |
-| S4 | B1 | 84.9% | $0.0452 | 11,100 | 5,630 | 57.1% | n/a |
-| S4 | B2 | 92.7% | $0.0413 | 9,665 | 9,665 | 100.0% | n/a |
-| S4 | B3 | 86.1% | $0.0721 | 16,555 | 9,287 | 57.1% | n/a |
-| S5 | A | 88.6% | $0.4588 | 137,867 | 137,867 | n/a | PASS |
-| S5 | B1 | 41.9% | $0.3659 | 138,638 | 33,187 | n/a | PASS |
-| S5 | B2 | 90.1% | $0.0390 | 9,404 | 9,404 | n/a | PASS |
-| S5 | B3 | 91.2% | $0.0455 | 10,219 | 8,657 | n/a | PASS |
+| S1 | A | 98.4% | $0.8127 | 92,381 | 92,381 | n/a | n/a |
+| S1 | B1 | 97.4% | $0.5798 | 92,564 | 51,727 | n/a | n/a |
+| S1 | B2 | 98.4% | $0.5155 | 58,033 | 58,033 | n/a | n/a |
+| S1 | B3 | 98.3% | $0.4888 | 58,216 | 51,727 | n/a | n/a |
+| S2 | A | 86.2% | $0.0106 | 2,301 | 2,301 | n/a | PASS |
+| S2 | B1 | 86.9% | $0.0121 | 2,543 | 2,133 | n/a | PASS |
+| S2 | B2 | 86.1% | $0.0108 | 2,354 | 2,354 | n/a | PASS |
+| S2 | B3 | 86.8% | $0.0122 | 2,596 | 2,165 | n/a | PASS |
+| S3 | A | 80.0% | $0.7396 | 254,239 | 254,239 | 100.0% | n/a |
+| S3 | B1 | 12.2% | $0.6470 | 255,222 | 2,390 | 100.0% | n/a |
+| S3 | B2 | 89.7% | $0.0294 | 7,749 | 7,749 | 100.0% | n/a |
+| S3 | B3 | 84.6% | $0.0331 | 8,733 | 2,390 | 100.0% | n/a |
+| S4 | A | 90.8% | $0.0277 | 7,282 | 7,282 | 100.0% | n/a |
+| S4 | B1 | 85.3% | $0.0433 | 10,421 | 4,951 | 57.1% | n/a |
+| S4 | B2 | 92.8% | $0.0414 | 9,649 | 9,649 | 100.0% | n/a |
+| S4 | B3 | 86.5% | $0.0679 | 15,104 | 7,832 | 57.1% | n/a |
+| S5 | A | 88.6% | $0.4604 | 138,367 | 138,367 | n/a | PASS |
+| S5 | B1 | 42.5% | $0.3674 | 139,138 | 33,511 | n/a | PASS |
+| S5 | B2 | 89.7% | $0.0468 | 11,849 | 11,849 | n/a | PASS |
+| S5 | B3 | 90.6% | $0.0532 | 12,663 | 10,541 | n/a | PASS |
 
 `S6` tests cache-bug detection and is not part of the comparison: all 5 deliberate bugs were reported, with no false alarms. Every arm in the table had 0 avoidable cache misses and 0 malformed requests.
 
 What the numbers say:
 
-- **Large outputs gain most.** In `S3`, `B3` cuts peak trunk context by 99.1% and cost by 96%. In `S5`, a small repository task, it cuts them by 93.7% and 90%.
+- **Large outputs gain most.** In `S3`, `B3` cuts peak trunk context by 99.1% and cost by 96%. In `S5`, a small repository task, it cuts them by 92.4% and 88%.
 - **Branches cost more on small work.** In `S2`, `B1` and `B3` cost more than `A`. Exploring 40,000 tokens pays back after about 3 later requests, 10,000 after about 11, and 2,000 only after about 53.
 - **A fold can lose detail.** In `S4`, `B1` and `B3` recall 57.1%. They answer every question that uses the notes' own words and none that are paraphrased, because `unfold` matches literal text. They also cost more than `A`.
 - **Hit rate alone misleads.** In `S5`, `B1` has less than half of `A`'s hit rate and still costs less.
 
-Live runs against real models are not implemented yet. See the [evaluation guide](docs/EVALUATION.md) for methods, gates and limits.
+The suite no longer forces its temporary files to disk, which mostly helps Node. These are median times for the full suite over four runs on an Apple M5 that was also doing other work, so treat them as approximate:
+
+| Runtime | Before | Now |
+| --- | ---: | ---: |
+| Node 26.13 | 32 s | 19 s |
+| Bun 1.4 | 10 s | 10 s |
+
+Both runtimes print the same report. Live runs against real models are not implemented yet. See the [evaluation guide](docs/EVALUATION.md) for methods, gates and limits.
 
 ## Architecture
 
 ```text
-                    src/cli   mh REPL and mh bench
+                    src/cli   mh sessions, headless runs, mh bench
                                   |
                                   v
   src/core   sessions, artifacts, unfold, snapshots, capsules,
@@ -145,7 +238,9 @@ Live runs against real models are not implemented yet. See the [evaluation guide
 | `src/api-lane/adapters/` | `anthropic`, `gemini`, `openai-compat`, and the offline cache simulator |
 | `src/cli-lane/` | `ClaudeCliLane` and `AgyCliLane` |
 | `src/eval/` | Scenarios, conformance checks and the runner |
-| `src/cli/` | `index.ts` parses arguments; `repl.ts` runs the session |
+| `src/cli/` | `index.ts` parses arguments; `repl.ts` runs interactive and headless sessions; the rest covers input, configuration, lane detection and reports |
+| `src/cli/ui/` | Terminal output: Markdown, cards, diffs, footer and screen |
+| `scripts/build.mjs` | Compiles `src/` to `dist/` |
 | `src/index.ts` | Public library entrypoint |
 
 Sessions are stored in `~/.memoryharness/projects/`, outside your repository. Each one is an append-only `session.jsonl` file plus its artifacts, readable only by your user. An interrupted session recovers when you reopen it.
@@ -156,10 +251,10 @@ Sessions are stored in `~/.memoryharness/projects/`, outside your repository. Ea
 
 ## Use it as a library
 
-`src/index.ts` exports the stores, lanes, adapters, lane manager and evaluation runner. Run this from the repository root with Bun:
+`src/index.ts` exports the stores, lanes, adapters, lane manager and evaluation runner. After `bun run build`, run this from the repository root:
 
 ```ts
-import { AllowAllPermissionPolicy, CacheSimAdapter, createWiredApiLane } from "./src/index.js";
+import { AllowAllPermissionPolicy, CacheSimAdapter, createWiredApiLane } from "memory-harness";
 
 const { lane, store } = createWiredApiLane({
   projectRoot: process.cwd(),

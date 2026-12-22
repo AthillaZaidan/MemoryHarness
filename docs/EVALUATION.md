@@ -13,9 +13,9 @@ The offline suite makes no network calls and costs nothing. Replies are scripted
 bun run bench
 ```
 
-This is the same as `mh bench`. With Node 26 or later, run `node src/cli/index.ts bench`; it gives the same numbers but takes longer.
+This is the same as `mh bench`. With Node 26 or later, you can also run `node src/cli/index.ts bench`. It gives the same numbers but takes about twice as long: 19 seconds against 10 under Bun on a busy Apple M5.
 
-The full suite takes a few seconds under Bun. It needs `git` on your `PATH`, and it works in temporary directories that it deletes afterwards. `bun test` runs the same scenarios as tests.
+The suite does not force its temporary session files to disk, because nothing needs them after the run. Real sessions still do. The suite needs `git` on your `PATH`, and works in temporary directories that it deletes afterwards. `bun test` runs the same scenarios as tests.
 
 To run part of the suite, or change the output, add options:
 
@@ -35,10 +35,11 @@ bun run bench --scenarios S3,S5 --arms A,B3 --no-conformance --json
 | `0` | Every offline gate that ran passed |
 | `1` | A gate failed, or the run stopped with an error |
 | `2` | An option was not valid |
+| `130` | Interrupted with Ctrl-C |
 
-Inside an `mh` session, `/bench` runs the full suite and `/bench S1,S2` runs part of it. From code, call `runEvalSuite({ scenarios, arms, includeConformance })` from `src/eval/runner.ts`.
+Inside an `mh` session, `/bench` runs the full suite and `/bench S1,S2` runs part of it; Ctrl-C cancels it. From code, call `runEvalSuite({ scenarios, arms, includeConformance, signal })` from `src/eval/runner.ts`.
 
-Gates that compare arms need both arms. If you leave out `A`, the 40% context gates are skipped. If you leave out `A` or `B1`, the S1 break-even gates are skipped. `S6` does not use arms.
+Gates that compare arms need both arms. If you leave out `A`, the 40% context gates are skipped. If you leave out `A` or `B1`, the S1 break-even gates are skipped. A skipped gate appears as `SKIPPED` with the arms it needs, and the first line counts them: `Overall: **PASS** (3 gates skipped)`. It does not fail the run, but it was not checked either. In JSON it has `"skipped": true` and `"passed": false`. `S6` does not use arms.
 
 ## The four arms
 
@@ -108,7 +109,7 @@ The `2` counts the two extra requests a branch adds: one to open it and one to f
 
 | Explored | Measured break-even | Formula |
 | --- | --- | --- |
-| 2,000 tokens | 52.7 requests | 50.3 |
+| 2,000 tokens | 52.8 requests | 50.4 |
 | 10,000 tokens | 10.8 requests | 10.5 |
 | 40,000 tokens | 2.7 requests | 2.6 |
 
