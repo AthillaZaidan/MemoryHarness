@@ -49,6 +49,142 @@ afterEach(() => {
   }
 });
 
+function parsePreview(content: string): {
+  shown: number[];
+  omitted: number[];
+  labels: Record<"head" | "tail", number[]>;
+} {
+  const expand = (start: string, end = start): number[] =>
+    Array.from({ length: Number(end) - Number(start) + 1 }, (_, i) => Number(start) + i);
+  const label = (name: string): number[] => {
+    const match = new RegExp(`^--- ${name} \\(L(\\d+)-(\\d+)\\)`, "m").exec(content);
+    return match === null ? [] : expand(match[1]!, match[2]);
+  };
+  const omittedText = /^omitted: ([^;\n]*)/m.exec(content)?.[1] ?? "";
+  return {
+    shown: Array.from(content.matchAll(/^L(\d+)(?:@\d+)?: /gm), (m) => Number(m[1])),
+    omitted: Array.from(omittedText.matchAll(/L(\d+)(?:-(\d+))?/g)).flatMap((m) =>
+      expand(m[1]!, m[2]),
+    ),
+    labels: { head: label("head"), tail: label("tail") },
+  };
+}
+
+function expectHonestCoverage(content: string, totalLines: number): void {
+  const { shown, omitted, labels } = parsePreview(content);
+  const all = [...shown, ...omitted].sort((a, b) => a - b);
+  expect(all).toEqual(Array.from({ length: totalLines }, (_, i) => i + 1));
+  for (const claimed of [...labels.head, ...labels.tail]) {
+    expect(shown).toContain(claimed);
+  }
+}
+
+describe("preview line accounting", () => {
+  const base = { toolUseId: "call", isError: false, exitCode: 0 };
+
+  test("labels and omitted ranges partition the artifact at every budget", async () => {
+    const lines = Array.from({ length: 900 }, (_, i) =>
+      i % 97 === 50
+        ? `fatal ${String.fromCharCode(97 + (i % 13))}: ${"é".repeat(300)}`
+        : `row ${i + 1} ${"z".repeat((i * 37) % 500)}`,
+    );
+    for (const previewMaxBytes of [400, 700, 1_500, 3_000, 8_192]) {
+      const { store } = createHarness();
+      const [res] = await interceptToolOutputs(
+        store,
+        [{ ...base, toolName: "run_shell", command: "make", content: lines.join("\n") }],
+        { previewMaxBytes },
+      );
+      expect(Buffer.byteLength(res!.content, "utf8")).toBeLessThanOrEqual(previewMaxBytes);
+      expectHonestCoverage(res!.content, 900);
+      expect(parsePreview(res!.content).shown).toContain(900);
+      expect(res!.content).toContain('unfold({ ref: "out_1"');
+    }
+  });
+
+  test("read_file continues from the first line that was actually dropped", async () => {
+    const { store } = createHarness();
+    const lines = Array.from({ length: 500 }, (_, i) => `src ${i + 1} ${"q".repeat(300)}`);
+    const [res] = await interceptToolOutputs(store, [
+      { ...base, toolName: "read_file", content: `${lines.join("\n")}\n` },
+    ]);
+    const { shown } = parsePreview(res!.content);
+    expect(shown.length).toBeGreaterThan(10);
+    expect(shown.length).toBeLessThan(80);
+    expectHonestCoverage(res!.content, 500);
+    expect(res!.content).toContain(`Next unread line: startLine=${shown.length + 1} (of 500)`);
+  });
+
+  test("ranged read_file reports the continuation in file coordinates", async () => {
+    for (const [startLine, next] of [
+      [1000, 1080],
+      [1001, 1081],
+    ] as const) {
+      const { store } = createHarness();
+      const lines = Array.from({ length: 2_000 }, (_, i) => `file line ${startLine + i}`);
+      const [res] = await interceptToolOutputs(store, [
+        { ...base, toolName: "read_file", content: lines.join("\n"), startLine },
+      ]);
+      expect(res!.content).toContain(`L80: file line ${next - 1}\n`);
+      expect(res!.content).not.toContain(`file line ${next}\n`);
+      expect(res!.content).toContain(`Next unread line: startLine=${next} `);
+      expect(res!.content).toContain(`file lines ${startLine}-${next - 1}`);
+    }
+  });
+
+  test("caps echoed commands at 200 characters", async () => {
+    const { store, records } = createHarness();
+    const command = `node -e "${"c".repeat(7_900)}"`;
+    const [res] = await interceptToolOutputs(store, [
+      { ...base, toolName: "run_shell", command, content: "output row\n".repeat(3_000) },
+    ]);
+    const echoed = /`([^`]*)`/.exec(res!.content)?.[1] ?? "";
+    expect(echoed.length).toBe(200);
+    expect(echoed.endsWith("...")).toBe(true);
+    expect(parsePreview(res!.content).shown.length).toBeGreaterThan(80);
+    const registered = records.find((r) => r.kind === "artifact_register");
+    expect(registered?.kind === "artifact_register" && registered.command).toBe(command);
+  });
+
+  test("marks clipped lines and centers long signal lines on the match", async () => {
+    const { store } = createHarness();
+    const lines = Array.from({ length: 300 }, (_, i) => `ok ${i + 1}`);
+    lines[149] = `${"a".repeat(20_000)} TypeError: buried deep ${"b".repeat(5_000)}`;
+    const [res] = await interceptToolOutputs(store, [
+      { ...base, toolName: "run_shell", content: lines.join("\n") },
+    ]);
+    expect(res!.content).toContain("TypeError: buried deep");
+    expect(res!.content).toMatch(/^omitted: .*; clipped: L150$/m);
+  });
+
+  test("surfaces signals from head lines that the budget dropped", async () => {
+    const { store } = createHarness();
+    const lines = Array.from({ length: 200 }, (_, i) =>
+      i === 24 ? "Exception: early failure" : `step ${i + 1} ${"w".repeat(700)}`,
+    );
+    const [res] = await interceptToolOutputs(store, [
+      { ...base, toolName: "run_shell", content: lines.join("\n") },
+    ]);
+    expect(res!.content).toContain("L25: Exception: early failure");
+    expectHonestCoverage(res!.content, 200);
+  });
+
+  test("grep previews count only the matches they show", async () => {
+    const { store } = createHarness();
+    const lines = Array.from(
+      { length: 400 },
+      (_, i) => `src/file_${i % 5}.ts:${i + 1}:${"m".repeat(400)}`,
+    );
+    const [res] = await interceptToolOutputs(store, [
+      { ...base, toolName: "grep", content: lines.join("\n") },
+    ]);
+    const { shown } = parsePreview(res!.content);
+    expect(res!.content).toContain(`--- first matches (L1-${shown.length}) ---`);
+    expect(res!.content).toContain("src/file_0.ts: 80");
+    expectHonestCoverage(res!.content, 400);
+  });
+});
+
 describe("interceptToolOutputs", () => {
   test("hands rendered view text and line counts to the artifact store", async () => {
     const { store } = createHarness();

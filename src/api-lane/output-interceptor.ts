@@ -34,8 +34,19 @@ const SIGNAL_RE = /error|fatal|panic|exception|traceback|assert|fail/i;
 const BINARY_PROBE_BYTES = 8 * 1024;
 const HEAD_LINES = 30;
 const TAIL_LINES = 60;
+const JSON_HEAD_LINES = 12;
+const READ_FILE_HEAD_LINES = 80;
+const GREP_HEAD_LINES = 40;
 const SIGNAL_CONTEXT_LINES = 3;
 const MAX_SIGNAL_CLUSTERS = 4;
+const MAX_COMMAND_CHARS = 200;
+const CLIPPED_LINE_CHARS = 240;
+const FALLBACK_CLIP_CHARS = [CLIPPED_LINE_CHARS, 120, 40];
+const POINTER_ONLY_BUDGET_BYTES = 320;
+const SUMMARY_LINE_CHARS = 300;
+const SUMMARY_BUDGET_SHARE = 0.35;
+const RESERVED_TAIL_SHARE = 0.3;
+const RESERVED_HEAD_SHARE = 0.15;
 
 function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, "utf8");
@@ -94,43 +105,74 @@ function normalizeSignalSignature(line: string): string {
   return line.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
 }
 
-function computeOmittedRanges(
-  totalLines: number,
-  included: ReadonlySet<number>,
-): string {
-  if (totalLines === 0) {
-    return "none";
-  }
-  const ranges: string[] = [];
-  let start = -1;
-  for (let lineNum = 1; lineNum <= totalLines; lineNum += 1) {
-    if (!included.has(lineNum)) {
-      if (start === -1) {
-        start = lineNum;
-      }
-    } else if (start !== -1) {
-      const end = lineNum - 1;
-      ranges.push(start === end ? `L${start}` : `L${start}-${end}`);
-      start = -1;
-    }
-  }
-  if (start !== -1) {
-    ranges.push(start === totalLines ? `L${start}` : `L${start}-${totalLines}`);
-  }
-  return ranges.length === 0 ? "none" : ranges.join(", ");
+interface LineRange {
+  start: number;
+  end: number;
 }
 
-function formatLineForPreview(
+function groupConsecutive(sortedLines: readonly number[]): LineRange[] {
+  const ranges: LineRange[] = [];
+  for (const line of sortedLines) {
+    const last = ranges[ranges.length - 1];
+    if (last !== undefined && line === last.end + 1) {
+      last.end = line;
+    } else {
+      ranges.push({ start: line, end: line });
+    }
+  }
+  return ranges;
+}
+
+function describeRange({ start, end }: LineRange): string {
+  return start === end ? `L${start}` : `L${start}-${end}`;
+}
+
+function describeRanges(ranges: readonly LineRange[]): string {
+  return ranges.length === 0 ? "none" : ranges.map(describeRange).join(", ");
+}
+
+function omittedRanges(totalLines: number, kept: readonly LineRange[]): LineRange[] {
+  const omitted: LineRange[] = [];
+  let next = 1;
+  for (const range of kept) {
+    if (range.start > next) {
+      omitted.push({ start: next, end: range.start - 1 });
+    }
+    next = range.end + 1;
+  }
+  if (next <= totalLines) {
+    omitted.push({ start: next, end: totalLines });
+  }
+  return omitted;
+}
+
+interface PreviewLine {
+  text: string;
+  clipped: boolean;
+}
+
+function wholeLine(lineNum: number, lineText: string): PreviewLine {
+  return { text: `L${lineNum}: ${lineText}`, clipped: false };
+}
+
+function clipLine(
   lineNum: number,
   lineText: string,
-  longLineThreshold: number,
-  maxLineChars = 400,
-): string {
-  if (lineText.length > longLineThreshold) {
-    const head = sliceUtf16Safe(lineText, 0, Math.min(maxLineChars, 240)).slice;
-    return `L${lineNum}@0: ${head}... [${lineText.length} UTF-16 chars]`;
-  }
-  return `L${lineNum}: ${lineText}`;
+  offset: number,
+  maxChars = CLIPPED_LINE_CHARS,
+): PreviewLine {
+  const { slice, start, end } = sliceUtf16Safe(lineText, offset, maxChars);
+  const ellipsis = end < lineText.length ? "..." : "";
+  return {
+    text: `L${lineNum}@${start}: ${slice}${ellipsis} [${lineText.length} UTF-16 chars]`,
+    clipped: true,
+  };
+}
+
+function clipLineAtSignal(lineNum: number, lineText: string, maxChars?: number): PreviewLine {
+  const matchAt = Math.max(0, lineText.search(SIGNAL_RE));
+  const lead = Math.floor((maxChars ?? CLIPPED_LINE_CHARS) / 4);
+  return clipLine(lineNum, lineText, Math.max(0, matchAt - lead), maxChars);
 }
 
 interface SignalCluster {
@@ -327,20 +369,279 @@ function clampPreviewToBudget(
   if (utf8Bytes(full) <= budgetBytes) {
     return full;
   }
-
   const minimal = `${header}\n${footer}`;
-  if (utf8Bytes(minimal) > budgetBytes) {
-    // Tight budget (e.g. minPointerBytes = 256): keep header prefix + exact footer pointer.
-    const footerBytes = utf8Bytes(footer);
-    const availableForHeader = Math.max(0, budgetBytes - footerBytes - 1);
-    const clippedHeader = truncateUtf8Safe(header, availableForHeader);
-    return clippedHeader.length > 0 ? `${clippedHeader}\n${footer}` : truncateUtf8Safe(footer, budgetBytes);
+  if (utf8Bytes(minimal) <= budgetBytes) {
+    return minimal;
+  }
+  const availableForHeader = Math.max(0, budgetBytes - utf8Bytes(footer) - 1);
+  const clippedHeader = truncateUtf8Safe(header, availableForHeader);
+  return clippedHeader.length > 0
+    ? `${clippedHeader}\n${footer}`
+    : truncateUtf8Safe(footer, budgetBytes);
+}
+
+function clipText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${sliceUtf16Safe(text, 0, maxChars - 3).slice}...`;
+}
+
+function fitSummary(summary: string, budgetBytes: number): string {
+  const limit = Math.floor(budgetBytes * SUMMARY_BUDGET_SHARE);
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of summary.split("\n")) {
+    const clipped = clipText(line, SUMMARY_LINE_CHARS);
+    used += utf8Bytes(clipped) + 1;
+    if (used > limit) {
+      break;
+    }
+    kept.push(clipped);
+  }
+  return kept.join("\n");
+}
+
+interface PreviewLayout {
+  headLines: number;
+  tailLines: number;
+  showSignals: boolean;
+  intro?: string;
+  describeHead: (lastLine: number) => string;
+  describeAfter?: (lastHeadLine: number) => string;
+}
+
+function describeGrepFiles(lines: readonly string[]): string {
+  const fileCounts = new Map<string, number>();
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    if (colon > 0) {
+      const file = line.slice(0, colon);
+      fileCounts.set(file, (fileCounts.get(file) ?? 0) + 1);
+    }
+  }
+  if (fileCounts.size === 0) {
+    return "";
+  }
+  const summary = Array.from(fileCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 15)
+    .map(([file, count]) => `  ${file}: ${count}`);
+  return [`--- matches by file (${fileCounts.size} files) ---`, ...summary].join("\n");
+}
+
+function readFileLayout(
+  ref: string,
+  totalLines: number,
+  fileStartLine: number | undefined,
+): PreviewLayout {
+  const offset = Math.max(1, fileStartLine ?? 1) - 1;
+  return {
+    headLines: READ_FILE_HEAD_LINES,
+    tailLines: 0,
+    showSignals: false,
+    describeHead: (lastLine) => {
+      const fileLines = offset > 0 ? ` file lines ${offset + 1}-${offset + lastLine}` : "";
+      return `--- head (L1-${lastLine})${fileLines} ---`;
+    },
+    describeAfter: (lastHeadLine) => {
+      if (lastHeadLine >= totalLines) {
+        return "";
+      }
+      const next = lastHeadLine + 1;
+      const position =
+        offset > 0 ? `${ref} L${next} of ${totalLines}` : `of ${totalLines}`;
+      return `--- continue ---\nNext unread line: startLine=${offset + next} (${position})`;
+    },
+  };
+}
+
+function selectLayout(params: {
+  ref: string;
+  raw: RawToolOutput;
+  view: ArtifactView;
+  viewText: string;
+  lines: readonly string[];
+  budgetBytes: number;
+}): PreviewLayout {
+  const { ref, raw, view, viewText, lines, budgetBytes } = params;
+  const describeHead = (lastLine: number): string => `--- head (L1-${lastLine}) ---`;
+
+  if (view === "json_pretty") {
+    return {
+      headLines: JSON_HEAD_LINES,
+      tailLines: 0,
+      showSignals: false,
+      intro: `--- json outline ---\n${fitSummary(buildJsonOutline(viewText), budgetBytes)}`,
+      describeHead,
+    };
+  }
+  if (raw.toolName === "read_file") {
+    return readFileLayout(ref, lines.length, raw.startLine);
+  }
+  if (raw.toolName === "grep") {
+    const fileSummary = fitSummary(describeGrepFiles(lines), budgetBytes);
+    return {
+      headLines: GREP_HEAD_LINES,
+      tailLines: 0,
+      showSignals: false,
+      describeHead: (lastLine) => `--- first matches (L1-${lastLine}) ---`,
+      describeAfter: () => fileSummary,
+    };
+  }
+  return { headLines: HEAD_LINES, tailLines: TAIL_LINES, showSignals: true, describeHead };
+}
+
+function renderPreviewBody(
+  layout: PreviewLayout,
+  totalLines: number,
+  kept: ReadonlyMap<number, PreviewLine>,
+  signalMatches: number,
+): string {
+  const lineNums = Array.from(kept.keys()).sort((a, b) => a - b);
+  const ranges = groupConsecutive(lineNums);
+  const clipped = groupConsecutive(lineNums.filter((lineNum) => kept.get(lineNum)!.clipped));
+  const middle = [...ranges];
+  const head = middle[0]?.start === 1 ? middle.shift() : undefined;
+  const tail = middle[middle.length - 1]?.end === totalLines ? middle.pop() : undefined;
+
+  const sections: string[] = [];
+  const pushLines = (range: LineRange): void => {
+    for (let lineNum = range.start; lineNum <= range.end; lineNum += 1) {
+      sections.push(kept.get(lineNum)!.text);
+    }
+  };
+
+  if (layout.intro !== undefined) {
+    sections.push(layout.intro);
+  }
+  if (head !== undefined) {
+    sections.push(layout.describeHead(head.end));
+    pushLines(head);
+  }
+  if (middle.length > 0) {
+    sections.push(
+      `--- signals: ${signalMatches} matches, showing ${middle.length} clusters ---`,
+    );
+    for (const range of middle) {
+      sections.push(`${describeRange(range)}:`);
+      pushLines(range);
+    }
+  }
+  if (tail !== undefined) {
+    sections.push(`--- tail (L${tail.start}-${tail.end}) ---`);
+    pushLines(tail);
+  }
+  const clippedNote = clipped.length > 0 ? `; clipped: ${describeRanges(clipped)}` : "";
+  sections.push(`omitted: ${describeRanges(omittedRanges(totalLines, ranges))}${clippedNote}`);
+  const after = layout.describeAfter?.(head?.end ?? 0) ?? "";
+  if (after.length > 0) {
+    sections.push(after);
+  }
+  return sections.join("\n");
+}
+
+function composePreview(params: {
+  header: string;
+  footer: string;
+  layout: PreviewLayout;
+  lines: readonly string[];
+  budgetBytes: number;
+  longLineThreshold: number;
+}): string {
+  const { header, footer, layout, lines, budgetBytes, longLineThreshold } = params;
+  const kept = new Map<number, PreviewLine>();
+  let signalMatches = 0;
+
+  const render = (): string =>
+    `${header}\n${renderPreviewBody(layout, lines.length, kept, signalMatches)}\n${footer}`;
+  let usedBytes = utf8Bytes(render());
+  if (usedBytes > budgetBytes) {
+    return clampPreviewToBudget(header, "", footer, budgetBytes);
+  }
+  const available = budgetBytes - usedBytes;
+
+  const tryKeep = (lineNum: number, line: PreviewLine, limit: number): boolean => {
+    kept.set(lineNum, line);
+    const nextBytes = utf8Bytes(render());
+    if (nextBytes > Math.min(limit, budgetBytes)) {
+      kept.delete(lineNum);
+      return false;
+    }
+    usedBytes = nextBytes;
+    return true;
+  };
+  const formatLine = (lineNum: number): PreviewLine => {
+    const text = lines[lineNum - 1]!;
+    return text.length > longLineThreshold
+      ? clipLine(lineNum, text, 0)
+      : wholeLine(lineNum, text);
+  };
+  const extendHead = (limit: number): number => {
+    const last = Math.min(layout.headLines, lines.length);
+    for (let lineNum = 1; lineNum <= last; lineNum += 1) {
+      if (!kept.has(lineNum) && !tryKeep(lineNum, formatLine(lineNum), limit)) {
+        return lineNum - 1;
+      }
+    }
+    return last;
+  };
+  const extendTail = (limit: number): number => {
+    const first = Math.max(1, lines.length - layout.tailLines + 1);
+    let awaitingContent = true;
+    for (let lineNum = lines.length; lineNum >= first; lineNum -= 1) {
+      const text = lines[lineNum - 1]!;
+      if (!kept.has(lineNum) && !tryKeep(lineNum, formatLine(lineNum), limit)) {
+        const keptSuffix =
+          awaitingContent &&
+          FALLBACK_CLIP_CHARS.some((maxChars) =>
+            tryKeep(lineNum, clipLine(lineNum, text, text.length - maxChars, maxChars), budgetBytes),
+          );
+        if (!keptSuffix) {
+          return lineNum + 1;
+        }
+      }
+      awaitingContent &&= text.trim().length === 0;
+    }
+    return first;
+  };
+
+  const tailStart = extendTail(usedBytes + Math.floor(available * RESERVED_TAIL_SHARE));
+  const headShare = layout.tailLines > 0 ? RESERVED_HEAD_SHARE : 1;
+  const headEnd = extendHead(usedBytes + Math.floor(available * headShare));
+
+  if (layout.showSignals) {
+    const { totalMatches, selected } = findSignalClusters(lines, headEnd, tailStart);
+    signalMatches = totalMatches;
+    const matchShare = Math.floor((budgetBytes - usedBytes) / Math.max(1, selected.length));
+    const shown = selected.filter(({ matchLine }) => {
+      const text = lines[matchLine - 1]!;
+      const preferred =
+        text.length > longLineThreshold
+          ? clipLineAtSignal(matchLine, text)
+          : wholeLine(matchLine, text);
+      return (
+        tryKeep(matchLine, preferred, usedBytes + matchShare) ||
+        FALLBACK_CLIP_CHARS.some((maxChars) =>
+          tryKeep(matchLine, clipLineAtSignal(matchLine, text, maxChars), budgetBytes),
+        )
+      );
+    });
+    for (const direction of [-1, 1]) {
+      for (const cluster of shown) {
+        for (let distance = 1; distance <= SIGNAL_CONTEXT_LINES; distance += 1) {
+          const lineNum = cluster.matchLine + direction * distance;
+          if (lineNum < cluster.startLine || lineNum > cluster.endLine) {
+            break;
+          }
+          if (!kept.has(lineNum) && !tryKeep(lineNum, formatLine(lineNum), budgetBytes)) {
+            break;
+          }
+        }
+      }
+    }
   }
 
-  const fixedBytes = utf8Bytes(header) + utf8Bytes(footer) + 2; // two newlines
-  const bodyBudget = Math.max(0, budgetBytes - fixedBytes);
-  const clippedBody = truncateUtf8Safe(body, bodyBudget);
-  return clippedBody.length > 0 ? `${header}\n${clippedBody}\n${footer}` : `${header}\n${footer}`;
+  extendHead(budgetBytes);
+  extendTail(budgetBytes);
+  return render();
 }
 
 function buildPreview(params: {
@@ -367,7 +668,6 @@ function buildPreview(params: {
     budgetBytes,
     longLineThreshold,
   } = params;
-  const lines = viewText.length === 0 ? [] : viewText.split("\n");
   const capNote = capped ? " | [capture capped at 10 MB]" : "";
   const footer = buildPointerFooter(ref);
 
@@ -377,193 +677,21 @@ function buildPreview(params: {
     return clampPreviewToBudget(header, "Binary content omitted (NUL byte detected in first 8 KB).", footer, budgetBytes);
   }
 
-  const cmdPart = raw.command !== undefined ? ` \`${raw.command}\`` : "";
+  const cmdPart =
+    raw.command !== undefined ? ` \`${clipText(raw.command, MAX_COMMAND_CHARS)}\`` : "";
   const exitPart = raw.exitCode !== undefined ? ` exit=${raw.exitCode}` : "";
   const header = `[${ref}] ${raw.toolName}${cmdPart}${exitPart} | ${lineCount} lines, ${rawBytes.byteLength} bytes | view=${view} | partial view (heuristic)${capNote}`;
 
-  if (budgetBytes <= 320) {
+  if (budgetBytes <= POINTER_ONLY_BUDGET_BYTES) {
     return clampPreviewToBudget(header, "", footer, budgetBytes);
   }
 
-  if (view === "json_pretty") {
-    const outline = buildJsonOutline(viewText);
-    const sampleHead = lines
-      .slice(0, 12)
-      .map((l, i) => formatLineForPreview(i + 1, l, longLineThreshold, 200))
-      .join("\n");
-    const body = `--- json outline ---\n${outline}\n--- head (L1-${Math.min(12, lines.length)}) ---\n${sampleHead}`;
-    return clampPreviewToBudget(header, body, footer, budgetBytes);
+  const lines = viewText.length === 0 ? [] : viewText.split("\n");
+  if (raw.toolName === "read_file" && lines[lines.length - 1] === "") {
+    lines.pop();
   }
-
-  if (raw.toolName === "read_file") {
-    const headCount = Math.min(lines.length, 80);
-    const headLines = lines
-      .slice(0, headCount)
-      .map((l, i) => formatLineForPreview(i + 1, l, longLineThreshold))
-      .join("\n");
-    const continueHint =
-      headCount < lines.length
-        ? `\n--- continue ---\nNext unread line: startLine=${headCount + 1} (of ${lines.length})`
-        : "";
-    return clampPreviewToBudget(
-      header,
-      `--- head (L1-${headCount}) ---\n${headLines}${continueHint}`,
-      footer,
-      budgetBytes,
-    );
-  }
-
-  if (raw.toolName === "grep") {
-    const fileCounts = new Map<string, number>();
-    for (const line of lines) {
-      const colon = line.indexOf(":");
-      if (colon > 0) {
-        const file = line.slice(0, colon);
-        fileCounts.set(file, (fileCounts.get(file) ?? 0) + 1);
-      }
-    }
-    const summaryLines = Array.from(fileCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 15)
-      .map(([file, count]) => `  ${file}: ${count}`);
-    const firstMatches = lines
-      .slice(0, 40)
-      .map((l, i) => formatLineForPreview(i + 1, l, longLineThreshold))
-      .join("\n");
-    const bodyParts = [`--- first matches (L1-${Math.min(40, lines.length)}) ---`, firstMatches];
-    if (summaryLines.length > 0) {
-      bodyParts.push(`--- matches by file (${fileCounts.size} files) ---`, ...summaryLines);
-    }
-    return clampPreviewToBudget(header, bodyParts.join("\n"), footer, budgetBytes);
-  }
-
-  // Default & run_shell: head (L1-30) + clustered signals (±3 context) + tail (last 60) + omitted ranges.
-  const headEnd = Math.min(HEAD_LINES, lines.length);
-  const tailStart = Math.max(headEnd + 1, lines.length - TAIL_LINES + 1);
-  const included = new Set<number>();
-
-  const sections: string[] = [];
-  const headFormatted: string[] = [];
-  for (let lineNum = 1; lineNum <= headEnd; lineNum += 1) {
-    included.add(lineNum);
-    headFormatted.push(formatLineForPreview(lineNum, lines[lineNum - 1]!, longLineThreshold));
-  }
-  sections.push(`--- head (L1-${headEnd}) ---\n${headFormatted.join("\n")}`);
-
-  const { totalMatches, selected } = findSignalClusters(lines, headEnd, tailStart);
-  const signalSectionLines: string[] = [];
-  if (selected.length > 0) {
-    signalSectionLines.push(
-      `--- signals: ${totalMatches} matches, showing ${selected.length} clusters ---`,
-    );
-    for (const cluster of selected) {
-      signalSectionLines.push(`L${cluster.startLine}-${cluster.endLine}:`);
-      for (let lineNum = cluster.startLine; lineNum <= cluster.endLine; lineNum += 1) {
-        if (included.has(lineNum)) {
-          continue;
-        }
-        included.add(lineNum);
-        signalSectionLines.push(
-          formatLineForPreview(lineNum, lines[lineNum - 1]!, longLineThreshold),
-        );
-      }
-    }
-  }
-
-  const tailCandidates: Array<{ lineNum: number; text: string }> = [];
-  if (tailStart <= lines.length) {
-    for (let lineNum = tailStart; lineNum <= lines.length; lineNum += 1) {
-      tailCandidates.push({
-        lineNum,
-        text: formatLineForPreview(lineNum, lines[lineNum - 1]!, longLineThreshold),
-      });
-    }
-  }
-
-  // Reserve space for header, footer, omitted ranges, signals, and tail (trimmed from start).
-  const initialOmittedLine = `omitted: ${computeOmittedRanges(lines.length, included)}`;
-  const reservedTailBytes =
-    tailCandidates.length > 0
-      ? Math.min(
-          Math.floor(budgetBytes * 0.3),
-          utf8Bytes(`--- tail (L${tailStart}-${lines.length}) ---\n`) +
-            utf8Bytes(tailCandidates.map((t) => t.text).join("\n")),
-        )
-      : 0;
-  const reservedSignalBytes = utf8Bytes(signalSectionLines.join("\n"));
-  const fixedBytes =
-    utf8Bytes(header) +
-    utf8Bytes(initialOmittedLine) +
-    utf8Bytes(footer) +
-    4 +
-    (signalSectionLines.length > 0 ? 1 : 0);
-
-  let remaining = Math.max(0, budgetBytes - fixedBytes);
-  let signalText = "";
-  if (signalSectionLines.length > 0) {
-    const sigLimit = Math.min(reservedSignalBytes, Math.floor(remaining * 0.55) || remaining);
-    signalText = truncateUtf8Safe(signalSectionLines.join("\n"), sigLimit);
-    remaining = Math.max(0, remaining - utf8Bytes(signalText));
-  }
-
-  const tailBudget = Math.min(reservedTailBytes, remaining);
-  const headBudget = Math.max(0, remaining - tailBudget);
-
-  // Build tail from the end backwards so the final lines are always preserved.
-  let tailText = "";
-  if (tailCandidates.length > 0 && tailBudget > 0) {
-    const keptTail: Array<{ lineNum: number; text: string }> = [];
-    let usedBytes = 0;
-    for (let i = tailCandidates.length - 1; i >= 0; i -= 1) {
-      const candidate = tailCandidates[i]!;
-      const labelStart = candidate.lineNum;
-      const tailHeader = `--- tail (L${labelStart}-${lines.length}) ---\n`;
-      const addedLineBytes = utf8Bytes(candidate.text) + (keptTail.length > 0 ? 1 : 0);
-      if (utf8Bytes(tailHeader) + usedBytes + addedLineBytes <= tailBudget) {
-        keptTail.push(candidate);
-        usedBytes += addedLineBytes;
-      } else {
-        break;
-      }
-    }
-    keptTail.reverse();
-    if (keptTail.length > 0) {
-      const actualTailStart = keptTail[0]!.lineNum;
-      for (const item of keptTail) {
-        included.add(item.lineNum);
-      }
-      tailText =
-        `--- tail (L${actualTailStart}-${lines.length}) ---\n` +
-        keptTail.map((item) => item.text).join("\n");
-    } else {
-      const lastCandidate = tailCandidates[tailCandidates.length - 1]!;
-      const tailHeader = `--- tail (L${lastCandidate.lineNum}-${lines.length}) ---\n`;
-      const avail = Math.max(0, tailBudget - utf8Bytes(tailHeader));
-      if (avail > 0) {
-        let suffix = lastCandidate.text;
-        while (suffix.length > 0 && utf8Bytes(suffix) > avail) {
-          suffix = suffix.slice(1);
-          const code = suffix.charCodeAt(0);
-          if (code >= 0xdc00 && code <= 0xdfff) {
-            suffix = suffix.slice(1);
-          }
-        }
-        included.add(lastCandidate.lineNum);
-        tailText = `${tailHeader}${suffix}`;
-      }
-    }
-  }
-
-  const omitted = computeOmittedRanges(lines.length, included);
-  const omittedLine = `omitted: ${omitted}`;
-
-  const headText = truncateUtf8Safe(sections[0]!, headBudget);
-
-  const assembledBody = [headText, signalText, tailText, omittedLine]
-    .filter((s) => s.length > 0)
-    .join("\n");
-
-  return clampPreviewToBudget(header, assembledBody, footer, budgetBytes);
+  const layout = selectLayout({ ref, raw, view, viewText, lines, budgetBytes });
+  return composePreview({ header, footer, layout, lines, budgetBytes, longLineThreshold });
 }
 
 export async function interceptToolOutputs(
