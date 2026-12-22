@@ -217,7 +217,9 @@ class ReadlineInputController implements InputController {
   constructor(options: InputControllerOptions) {
     this.options = options;
     const { input, output, completer } = options;
-    this.isInteractive = options.terminal ?? (input.isTTY === true && output.isTTY === true);
+    this.isInteractive =
+      options.terminal ??
+      (input.isTTY === true && output.isTTY === true && process.env["TERM"] !== "dumb");
     this.history = options.history ?? createMemoryHistory();
     this.recall = this.isInteractive
       ? this.history.entries.map((entry) => this.toRecallLine(entry)).reverse()

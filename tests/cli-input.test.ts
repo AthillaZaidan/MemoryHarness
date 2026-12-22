@@ -29,14 +29,19 @@ interface Harness {
 }
 
 let directory: string;
+let savedTerm: string | undefined;
 const open: InputController[] = [];
 
 beforeEach(() => {
   directory = mkdtempSync(path.join(tmpdir(), "mh-input-"));
+  savedTerm = process.env["TERM"];
+  process.env["TERM"] = "xterm-256color";
 });
 
 afterEach(() => {
   for (const controller of open.splice(0)) controller.close();
+  if (savedTerm === undefined) delete process.env["TERM"];
+  else process.env["TERM"] = savedTerm;
   rmSync(directory, { recursive: true, force: true });
 });
 
@@ -196,6 +201,17 @@ describe("line input", () => {
     expect(await controller.read("> ")).toBe("two\nthree");
     expect(await controller.read("> ")).toBe("last");
     expect(await controller.read("> ")).toBeUndefined();
+    expect(output()).not.toContain("\x1b");
+    expect(rawModes).toEqual([]);
+  });
+
+  test("disables interactive mode when TERM is dumb", async () => {
+    process.env["TERM"] = "dumb";
+    const { controller, type, end, output, rawModes } = start({ isTTY: true });
+    expect(controller.isInteractive).toBe(false);
+    type("hello\n");
+    end();
+    expect(await controller.read("> ")).toBe("hello");
     expect(output()).not.toContain("\x1b");
     expect(rawModes).toEqual([]);
   });
