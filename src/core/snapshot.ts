@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -26,9 +26,23 @@ const GIT_CAVEATS: readonly string[] = [
 
 const NONGIT_CAVEAT = "non-git workspace: shell side effects not snapshotted";
 
+const MAX_LISTED_PROBLEMS = 5;
+const MAX_PROBLEM_CHARS = 300;
+
 interface GitPaths {
   indexPath: string;
   objectsDir: string;
+}
+
+interface GitResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface GitCapture {
+  treeSha: string;
+  caveats: string[];
 }
 
 export interface WorkspaceSnapshotServiceOptions {
@@ -50,6 +64,23 @@ function isSnapshotIdSafe(snapshotId: string): boolean {
   );
 }
 
+function listWithOverflow(items: readonly string[]): string {
+  const shown = items
+    .slice(0, MAX_LISTED_PROBLEMS)
+    .map((item) => item.slice(0, MAX_PROBLEM_CHARS))
+    .join("; ");
+  const hidden = items.length - MAX_LISTED_PROBLEMS;
+  return hidden > 0 ? `${shown} (+${hidden} more)` : shown;
+}
+
+function describeAddFailure(stderr: string): string {
+  const lines = stderr.split("\n").filter((line) => line && !/^(?:hint|warning): /.test(line));
+  const reasons = lines
+    .filter((line) => /^(?:error|fatal): (?!unable to index file )/.test(line))
+    .map((line) => line.replace(/^\w+: /, ""));
+  return `Some paths could not be captured: ${listWithOverflow(reasons.length > 0 ? reasons : lines)}`;
+}
+
 export class WorkspaceSnapshotService implements SnapshotService {
   private readonly store: SessionStore;
   private readonly artifactStore?: ArtifactStore;
@@ -62,6 +93,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
   private readonly snapshots = new Map<string, SnapshotEntry>();
   private readonly snapshotOrder: string[] = [];
   private readonly nonGitBackupsBySnapshot = new Map<string, Map<string, SnapshotNonGitEntry>>();
+  private readonly caveatsBySnapshot = new Map<string, string[]>();
   private readonly unknownSnapshots = new Set<string>();
   private counter = 0;
 
@@ -171,13 +203,30 @@ export class WorkspaceSnapshotService implements SnapshotService {
     }
     return {
       ...process.env,
+      LC_ALL: "C",
       GIT_INDEX_FILE: this.sideIndexPath,
       GIT_OBJECT_DIRECTORY: this.sideObjectsDir,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates.join(delimiter),
     };
   }
 
-  private captureGitTree(): string {
+  private runGit(args: readonly string[]): GitResult {
+    const { status, stdout, stderr, error } = spawnSync("git", args, {
+      cwd: this.store.projectRoot,
+      env: this.buildGitEnv(),
+      encoding: "utf8",
+    });
+    if (error) throw error;
+    return { status, stdout, stderr };
+  }
+
+  private requireGit(args: readonly string[]): string {
+    const { status, stdout, stderr } = this.runGit(args);
+    if (status !== 0) throw new Error(`git ${args[0]} exited with ${status}: ${stderr.trim()}`);
+    return stdout;
+  }
+
+  private captureGitTree(): GitCapture {
     if (this.gitPaths === null) {
       throw new Error("Not a git repository");
     }
@@ -190,20 +239,11 @@ export class WorkspaceSnapshotService implements SnapshotService {
       unlinkSync(this.sideIndexPath);
     }
 
-    const env = this.buildGitEnv();
-    execFileSync("git", ["add", "-A"], {
-      cwd: this.store.projectRoot,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const treeSha = execFileSync("git", ["write-tree"], {
-      cwd: this.store.projectRoot,
-      env,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-
-    return treeSha;
+    const added = this.runGit(["add", "-A", "--ignore-errors", "--", "."]);
+    return {
+      treeSha: this.requireGit(["write-tree"]).trim(),
+      caveats: added.status === 0 ? [] : [describeAddFailure(added.stderr)],
+    };
   }
 
   private runGitDiffTree(
@@ -216,7 +256,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
     const env = this.buildGitEnv();
     const rawNames = execFileSync(
       "git",
-      ["diff-tree", "-r", "--name-only", "--no-renames", "-z", entryTreeSha, exitTreeSha],
+      ["diff-tree", "-r", "--relative", "--name-only", "--no-renames", "-z", entryTreeSha, exitTreeSha],
       {
         cwd: this.store.projectRoot,
         env,
@@ -234,6 +274,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
         "diff-tree",
         "-r",
         "-p",
+        "--relative",
         "--no-ext-diff",
         "--no-textconv",
         "--binary",
@@ -349,7 +390,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
     const snapshotId = this.nextSnapshotId();
 
     if (this.isGitRepo) {
-      const treeSha = this.captureGitTree();
+      const { treeSha, caveats } = this.captureGitTree();
       const rec = this.store.append({
         kind: "snapshot_record",
         snapshotId,
@@ -363,6 +404,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       };
       this.snapshots.set(snapshotId, entry);
       this.snapshotOrder.push(snapshotId);
+      this.caveatsBySnapshot.set(snapshotId, caveats);
       return entry;
     }
 
@@ -431,6 +473,10 @@ export class WorkspaceSnapshotService implements SnapshotService {
     };
   }
 
+  private captureCaveats(...snapshotIds: readonly string[]): Set<string> {
+    return new Set(snapshotIds.flatMap((id) => this.caveatsBySnapshot.get(id) ?? []));
+  }
+
   async diff(entrySnapshotId: string, exitSnapshotId: string): Promise<SnapshotDiffResult> {
     const entry = this.snapshots.get(entrySnapshotId);
     const exit = this.snapshots.get(exitSnapshotId);
@@ -465,7 +511,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
         unknownChanges: false,
         unifiedDiff,
         ...(diffArtifactRef !== undefined ? { diffArtifactRef } : {}),
-        caveats: [...GIT_CAVEATS],
+        caveats: [...GIT_CAVEATS, ...this.captureCaveats(entrySnapshotId, exitSnapshotId)],
       };
     }
 
@@ -497,8 +543,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       if (entry.treeSha === undefined) {
         throw new Error("Git snapshot missing treeSha");
       }
-      const currentTree = this.captureGitTree();
-      return this.runGitDiffTree(entry.treeSha, currentTree).changedFiles;
+      return this.runGitDiffTree(entry.treeSha, this.captureGitTree().treeSha).changedFiles;
     }
 
     const startIdx = this.snapshotOrder.indexOf(sinceSnapshotId);

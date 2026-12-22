@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -13,7 +15,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { FileArtifactStore } from "../src/core/artifact-store.js";
-import { WorkspaceSnapshotService } from "../src/core/snapshot.js";
+import {
+  WorkspaceSnapshotService,
+  type WorkspaceSnapshotServiceOptions,
+} from "../src/core/snapshot.js";
 import {
   SCHEMA_VERSION,
   type SessionRecord,
@@ -186,6 +191,53 @@ describe("WorkspaceSnapshotService (git)", () => {
     expect(diff.changedFiles).toEqual(["first.txt"]);
     expect(diff.unifiedDiff).toContain("hello");
     expect(existsSync(join(repoDir, ".git", "index"))).toBe(false);
+  });
+});
+
+describe("WorkspaceSnapshotService (git robustness)", () => {
+  function setup(subdir = ".", options: Partial<WorkspaceSnapshotServiceOptions> = {}) {
+    const repoDir = createTempDir("mh-robust-repo-");
+    const sessionDir = createTempDir("mh-robust-sess-");
+    initGitRepo(repoDir);
+    writeFileSync(join(repoDir, "base.txt"), "base\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "base"]);
+    const root = join(repoDir, subdir);
+    mkdirSync(root, { recursive: true });
+    const store = createMockStore(sessionDir, root);
+    const snapshots = new WorkspaceSnapshotService({ store, ...options });
+    return { repoDir, root, sessionDir, store, snapshots };
+  }
+
+  test("scopes a workspace subdirectory and hides sibling changes", async () => {
+    const { repoDir, root, snapshots } = setup("packages/app");
+    const entry = await snapshots.capture("entry");
+    writeFileSync(join(root, "mine.txt"), "mine\n");
+    writeFileSync(join(repoDir, "base.txt"), "sibling edit\n");
+    writeFileSync(join(repoDir, "packages", "other.txt"), "sibling\n");
+    expect(await snapshots.listChangedFiles(entry.snapshotId)).toEqual(["mine.txt"]);
+    const exit = await snapshots.capture("exit");
+    const diff = await snapshots.diff(entry.snapshotId, exit.snapshotId);
+    expect(diff.changedFiles).toEqual(["mine.txt"]);
+    expect(diff.unifiedDiff).toContain("+++ b/mine.txt");
+    expect(diff.unifiedDiff).not.toContain("sibling");
+  });
+
+  test("records caveats for unborn nested repos and unreadable files", async () => {
+    const { root, snapshots } = setup();
+    const entry = await snapshots.capture("entry");
+    mkdirSync(join(root, "nested"));
+    git(join(root, "nested"), ["init"]);
+    writeFileSync(join(root, "nested", "inner.txt"), "x\n");
+    writeFileSync(join(root, "secret.txt"), "x\n");
+    chmodSync(join(root, "secret.txt"), 0o000);
+    writeFileSync(join(root, "visible.txt"), "x\n");
+    const exit = await snapshots.capture("exit");
+    const { changedFiles, caveats } = await snapshots.diff(entry.snapshotId, exit.snapshotId);
+    expect(changedFiles).toEqual(["visible.txt"]);
+    const caveat = caveats.find((item) => item.startsWith("Some paths could not be captured"))!;
+    expect(caveat).toContain("nested/");
+    expect(caveat).toContain("secret.txt");
   });
 });
 
