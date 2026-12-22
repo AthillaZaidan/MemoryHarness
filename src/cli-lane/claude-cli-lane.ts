@@ -33,6 +33,10 @@ function readUsage(value: unknown): NormalizedUsage | undefined {
   };
 }
 
+function textBlockId(messageId: string, index: number): string {
+  return index === 0 ? messageId : `${messageId}#${index}`;
+}
+
 function describeFailure(message: JsonObject): string {
   const errors: unknown[] = Array.isArray(message["errors"]) ? message["errors"] : [];
   const causes = [
@@ -66,7 +70,12 @@ function flattenContent(content: unknown): string {
 
 export class ClaudeStreamParser implements CliStreamParser {
   private readonly usageByMessage = new Map<string, NormalizedUsage>();
+  private readonly finalTextBlocks = new Map<string, number>();
   private readonly summary: CliTurnSummary = {};
+  private streamedMessageId: string | undefined;
+  private streamedTextBlocks = 0;
+  private streamedTextId = "";
+  private unfinishedTextId: string | undefined;
 
   accept(message: JsonObject): CliStreamItem[] {
     this.summary.sessionId = readText(message["session_id"]) ?? this.summary.sessionId;
@@ -74,12 +83,15 @@ export class ClaudeStreamParser implements CliStreamParser {
       this.acceptResult(message);
       return [];
     }
+    if (readText(message["parent_tool_use_id"])) return [];
+    if (message["type"] === "system") return this.readSystemStatus(message);
+    if (message["type"] === "stream_event") return this.acceptStreamEvent(message["event"]);
     const body = message["message"];
-    if (!isJsonObject(body) || readText(message["parent_tool_use_id"])) return [];
+    if (!isJsonObject(body)) return [];
     const blocks: unknown[] = Array.isArray(body["content"]) ? body["content"] : [];
     if (message["type"] === "assistant") {
       this.acceptUsage(body);
-      return blocks.flatMap((block) => this.readAssistantBlock(block));
+      return blocks.flatMap((block) => this.readAssistantBlock(block, readText(body["id"])));
     }
     return message["type"] === "user" ? blocks.flatMap((block) => this.readUserBlock(block)) : [];
   }
@@ -99,6 +111,58 @@ export class ClaudeStreamParser implements CliStreamParser {
       usage.outputTokens += part.outputTokens;
     }
     return { ...this.summary, usage };
+  }
+
+  private readSystemStatus(message: JsonObject): CliStreamItem[] {
+    if (message["subtype"] === "api_retry") {
+      const retryInMs = readCount(message["retry_delay_ms"]);
+      return [{ type: "status", phase: "retrying", retryInMs }];
+    }
+    if (message["subtype"] !== "status") return [];
+    const phase = message["status"] === "compacting" ? "compacting" : "waiting";
+    return [{ type: "status", phase }];
+  }
+
+  private acceptStreamEvent(event: unknown): CliStreamItem[] {
+    if (!isJsonObject(event)) return [];
+    if (event["type"] === "message_start") {
+      const unfinished = this.unfinishedTextId;
+      this.unfinishedTextId = undefined;
+      this.streamedMessageId = isJsonObject(event["message"])
+        ? readText(event["message"]["id"])
+        : undefined;
+      this.streamedTextBlocks = 0;
+      return unfinished ? [{ type: "message_reset", messageId: unfinished }] : [];
+    }
+    const messageId = this.streamedMessageId;
+    if (!messageId) return [];
+    const block = event["content_block"];
+    if (event["type"] === "content_block_start" && isJsonObject(block)) {
+      if (block["type"] === "thinking") return [{ type: "status", phase: "thinking" }];
+      if (block["type"] === "text") {
+        this.streamedTextId = textBlockId(messageId, this.streamedTextBlocks);
+        this.streamedTextBlocks += 1;
+      }
+      return [];
+    }
+    const delta = event["delta"];
+    if (event["type"] !== "content_block_delta" || !isJsonObject(delta)) return [];
+    if (delta["type"] === "thinking_delta") {
+      const text = readText(delta["thinking"]);
+      return text ? [{ type: "thinking_delta", messageId, text }] : [];
+    }
+    const text = delta["type"] === "text_delta" ? readText(delta["text"]) : undefined;
+    if (!text) return [];
+    this.unfinishedTextId = this.streamedTextId;
+    return [{ type: "text_delta", messageId: this.streamedTextId, text }];
+  }
+
+  private finishTextBlock(messageId: string): string {
+    const index = this.finalTextBlocks.get(messageId) ?? 0;
+    this.finalTextBlocks.set(messageId, index + 1);
+    const id = textBlockId(messageId, index);
+    if (this.unfinishedTextId === id) this.unfinishedTextId = undefined;
+    return id;
   }
 
   private acceptUsage(body: JsonObject): void {
@@ -125,11 +189,12 @@ export class ClaudeStreamParser implements CliStreamParser {
       : { ok, message: describeFailure(message) || `claude reported ${subtype}` };
   }
 
-  private readAssistantBlock(block: unknown): CliStreamItem[] {
+  private readAssistantBlock(block: unknown, bodyId: string | undefined): CliStreamItem[] {
     if (!isJsonObject(block)) return [];
     if (block["type"] === "text") {
       const text = readText(block["text"]);
-      return text ? [{ type: "text", text }] : [];
+      const messageId = bodyId === undefined ? undefined : this.finishTextBlock(bodyId);
+      return text ? [{ type: "text", text, ...(messageId ? { messageId } : {}) }] : [];
     }
     if (block["type"] !== "tool_use") return [];
     return [
@@ -169,6 +234,7 @@ export class ClaudeCliLane extends CliLane {
       args: [
         "-p",
         "--verbose",
+        "--include-partial-messages",
         ...this.commonArgs(this.modelId, PERMISSION_ARGS[this.permissionMode]),
       ],
       stdinText: prompt,

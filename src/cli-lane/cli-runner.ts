@@ -21,7 +21,6 @@ import {
   type PricingTable,
   type SessionStore,
   type ToolCall,
-  type ToolResult,
   type TurnEventRecord,
   type UsageRecord,
   type Warmth,
@@ -369,10 +368,21 @@ const ABANDONED_OUTCOME: CliProcessOutcome = {
   ignoredLines: 0,
 };
 
-export type CliStreamItem =
-  | { type: "text"; text: string }
-  | { type: "tool_call"; toolCall: ToolCall }
-  | { type: "tool_result"; toolResult: ToolResult };
+type StatusPhase = Extract<LaneEvent, { type: "status" }>["phase"];
+
+export type CliStreamItem = Extract<
+  LaneEvent,
+  {
+    type:
+      | "text"
+      | "text_delta"
+      | "thinking_delta"
+      | "message_reset"
+      | "status"
+      | "tool_call"
+      | "tool_result";
+  }
+>;
 
 export interface CliTurnSummary {
   sessionId?: string;
@@ -455,7 +465,8 @@ export abstract class CliLane implements Lane {
   private readonly cumulativeCostBySession = new Map<string, number>();
   private readonly artifactHashes: ArtifactHashCache = new Map();
   private reportedIssues: ReadonlyMap<string, string> = new Map();
-  private readonly toolCalls = new Map<string, ToolCall>();
+  private readonly toolCalls = new Map<string, { call: ToolCall; startedAt: number }>();
+  private phase: StatusPhase | undefined;
   private running = false;
 
   protected constructor(options: CliLaneOptions, binaryName: string, provider: string) {
@@ -506,7 +517,7 @@ export abstract class CliLane implements Lane {
         this.vendorSessionId = undefined;
         this.recordProgress();
         parser = this.createParser(turnId);
-        yield { type: "status", phase: "retrying" };
+        yield* this.changePhase("retrying");
         failure = yield* this.attemptTurn(turnId, input, parser, signal, true);
       }
       const summary = parser.finish();
@@ -523,6 +534,7 @@ export abstract class CliLane implements Lane {
     } finally {
       this.running = false;
       this.toolCalls.clear();
+      this.phase = undefined;
       if (!settled) {
         this.recordEvent(turnId, { type: "turn_end", text: "aborted" });
         this.keepVendorSession(parser.finish().sessionId);
@@ -598,7 +610,7 @@ export abstract class CliLane implements Lane {
       let step = await stream.next();
       try {
         while (!step.done) {
-          emitted = true;
+          emitted ||= step.value.type !== "status";
           yield step.value;
           step = await stream.next();
         }
@@ -632,6 +644,7 @@ export abstract class CliLane implements Lane {
       mkdirSync(this.artifactDir(name), { recursive: true, mode: 0o700 });
     }
     const invocation = this.buildInvocation(await this.composePrompt(input, recovering));
+    yield* this.changePhase("waiting");
     const messages = streamCliProcess({
       ...invocation,
       binary,
@@ -647,8 +660,7 @@ export abstract class CliLane implements Lane {
         if (next.done) return next.value;
         for (const parsed of parser.accept(next.value)) {
           const item = parsed.type === "tool_result" ? await this.spillResult(parsed) : parsed;
-          this.recordItem(turnId, item);
-          yield item;
+          yield* this.present(turnId, item);
         }
       }
     } finally {
@@ -773,13 +785,46 @@ export abstract class CliLane implements Lane {
     }
   }
 
+  private *changePhase(phase: StatusPhase, retryInMs?: number): Generator<LaneEvent> {
+    if (phase === this.phase && retryInMs === undefined) return;
+    this.phase = phase;
+    yield { type: "status", phase, ...(retryInMs === undefined ? {} : { retryInMs }) };
+  }
+
+  private *present(turnId: string, item: CliStreamItem): Generator<LaneEvent> {
+    if (item.type === "status") {
+      yield* this.changePhase(item.phase, item.retryInMs);
+      return;
+    }
+    if (item.type === "thinking_delta") yield* this.changePhase("thinking");
+    if (item.type === "text_delta") yield* this.changePhase("responding");
+    this.recordItem(turnId, item);
+    if (item.type === "tool_call") {
+      const { id, name } = item.toolCall;
+      this.toolCalls.set(id, { call: item.toolCall, startedAt: this.clock.now() });
+      yield item;
+      yield { type: "tool_start", toolCallId: id, toolName: name };
+    } else if (item.type === "tool_result") {
+      const { toolUseId, isError } = item.toolResult;
+      const started = this.toolCalls.get(toolUseId);
+      if (started) {
+        const durationMs = Math.max(0, this.clock.now() - started.startedAt);
+        yield { type: "tool_end", toolCallId: toolUseId, durationMs, isError };
+      }
+      yield item;
+      yield* this.changePhase("waiting");
+    } else {
+      yield item;
+    }
+  }
+
   private async spillResult(
     item: Extract<CliStreamItem, { type: "tool_result" }>,
   ): Promise<CliStreamItem> {
     const { content, toolUseId } = item.toolResult;
     const bytes = Buffer.byteLength(content);
     if (bytes <= MAX_INLINE_RESULT_BYTES) return item;
-    const call = this.toolCalls.get(toolUseId);
+    const call = this.toolCalls.get(toolUseId)?.call;
     const command = call?.args["command"] ?? call?.args["CommandLine"];
     const { ref, lines } = await this.options.artifacts.writeArtifact({
       kind: "output",
@@ -806,14 +851,13 @@ export abstract class CliLane implements Lane {
       this.recordEvent(turnId, { type: "assistant_text", text: item.text });
     } else if (item.type === "tool_call") {
       const { id, name, args } = item.toolCall;
-      this.toolCalls.set(id, item.toolCall);
       this.recordEvent(turnId, {
         type: "tool_call",
         toolName: name,
         toolCallId: id,
         toolArgs: args,
       });
-    } else {
+    } else if (item.type === "tool_result") {
       const { toolUseId, content, isError, artifactRefs } = item.toolResult;
       this.recordEvent(turnId, {
         type: "tool_result",

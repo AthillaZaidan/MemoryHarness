@@ -316,6 +316,7 @@ describe("arguments", () => {
     expect(calls[0]!.args).toEqual([
       "-p",
       "--verbose",
+      "--include-partial-messages",
       "--output-format",
       "stream-json",
       "--model",
@@ -433,8 +434,11 @@ describe("turn records", () => {
     const { lane } = makeLane("claude", [{ messages: claudeTurn() }]);
     const events = await collect(lane);
     expect(events.map((event) => event.type)).toEqual([
+      "status",
       "text",
       "tool_call",
+      "tool_start",
+      "tool_end",
       "tool_result",
       "text",
       "usage",
@@ -518,7 +522,7 @@ describe("turn records", () => {
   test("agy falls back to the terminal response and usage when no steps are reported", async () => {
     const { lane } = makeLane("agy", [{ messages: agyTurn().slice(-1) }]);
     const events = await collect(lane);
-    expect(events[0]).toEqual({ type: "text", text: "done" });
+    expect(events.find((event) => event.type === "text")).toMatchObject({ text: "done" });
     expect(records("usage_record")[0]!.inputUncached).toBe(99_999);
   });
 });
@@ -599,7 +603,7 @@ describe.each(["claude", "agy"] as const)("%s lifecycle", (vendor) => {
     setTimeout(() => abort.abort(), 20);
     const events = await collect(lane, { text: "go" }, abort.signal);
     expect(events.at(-1)).toMatchObject({ type: "turn_end", stopReason: "aborted" });
-    for await (const _ of lane.runTurn({ text: "again" })) break;
+    for await (const event of lane.runTurn({ text: "again" })) if (event.type !== "status") break;
     expect(calls.map((call) => call.killed[0])).toEqual(["SIGTERM", "SIGTERM"]);
     expect(records("turn_event").at(-1)).toMatchObject({ type: "turn_end", text: "aborted" });
     expect(calls[1]!.args).toContain(sessionId);
@@ -608,7 +612,7 @@ describe.each(["claude", "agy"] as const)("%s lifecycle", (vendor) => {
 
   test("an abandoned first turn keeps its vendor session", async () => {
     const { lane } = makeLane(vendor, [{ messages: turn().slice(0, 4), hang: true }]);
-    for await (const _ of lane.runTurn({ text: "go" })) break;
+    for await (const event of lane.runTurn({ text: "go" })) if (event.type !== "status") break;
     expect(records("lane_update")).toHaveLength(1);
     expect(makeLane(vendor, []).lane).toMatchObject({ vendorSessionId: sessionId, lastSeenSeq: 0 });
   });
@@ -976,6 +980,109 @@ describe("tool result size", () => {
     await collect(lane);
     expect(loggedResult().toolResult).toHaveLength(16 * 1024);
     expect(artifacts.list()).toHaveLength(0);
+  });
+});
+
+describe("streaming events", () => {
+  const streamEvent = (event: JsonObject, extra: JsonObject = {}): JsonObject => ({
+    type: "stream_event",
+    session_id: "sess-claude",
+    event,
+    ...extra,
+  });
+  const messageStart = (id: string) => streamEvent({ type: "message_start", message: { id } });
+  const blockStart = (type: string) =>
+    streamEvent({ type: "content_block_start", content_block: { type } });
+  const textDelta = (text: string, extra: JsonObject = {}) =>
+    streamEvent({ type: "content_block_delta", delta: { type: "text_delta", text } }, extra);
+  const finalText = (id: string, text: string): JsonObject => ({
+    type: "assistant",
+    session_id: "sess-claude",
+    message: { id, content: [{ type: "text", text }] },
+  });
+  const success = claudeTurn().at(-1)!;
+
+  test("claude deltas share the message id of their final text", async () => {
+    const { lane } = makeLane("claude", [
+      {
+        messages: [
+          claudeTurn()[0]!,
+          messageStart("m1"),
+          blockStart("thinking"),
+          streamEvent({
+            type: "content_block_delta",
+            delta: { type: "thinking_delta", thinking: "hmm" },
+          }),
+          blockStart("text"),
+          textDelta("he"),
+          textDelta("subagent", { parent_tool_use_id: "toolu_9" }),
+          textDelta("llo"),
+          finalText("m1", "hello"),
+          blockStart("text"),
+          textDelta("again"),
+          finalText("m1", "again"),
+          success,
+        ],
+      },
+    ]);
+    const events = await collect(lane);
+    expect(events.slice(0, -2)).toEqual([
+      { type: "status", phase: "waiting" },
+      { type: "status", phase: "thinking" },
+      { type: "thinking_delta", messageId: "m1", text: "hmm" },
+      { type: "status", phase: "responding" },
+      { type: "text_delta", messageId: "m1", text: "he" },
+      { type: "text_delta", messageId: "m1", text: "llo" },
+      { type: "text", messageId: "m1", text: "hello" },
+      { type: "text_delta", messageId: "m1#1", text: "again" },
+      { type: "text", messageId: "m1#1", text: "again" },
+    ]);
+    expect(
+      records("turn_event").flatMap((r) => (r.type === "assistant_text" ? [r.text] : [])),
+    ).toEqual(["hello", "again"]);
+  });
+
+  test("claude resets a partial message replaced after an api retry", async () => {
+    const { lane } = makeLane("claude", [
+      {
+        messages: [
+          messageStart("m1"),
+          blockStart("text"),
+          textDelta("lost"),
+          { type: "system", subtype: "api_retry", retry_delay_ms: 500 },
+          messageStart("m2"),
+          { type: "system", subtype: "status", status: "compacting" },
+          finalText("m2", "kept"),
+          success,
+        ],
+      },
+    ]);
+    const events = await collect(lane);
+    expect(events).toContainEqual({ type: "status", phase: "retrying", retryInMs: 500 });
+    expect(events).toContainEqual({ type: "message_reset", messageId: "m1" });
+    expect(events).toContainEqual({ type: "status", phase: "compacting" });
+  });
+
+  test("agy steps stream deltas and report tool timing", async () => {
+    let tick = 0;
+    const { lane } = makeLane("agy", [{ messages: agyTurn() }], {
+      clock: { now: () => (tick += 5) },
+    });
+    const events = await collect(lane);
+    const text = events.filter((event) => event.type === "text" || event.type === "text_delta");
+    expect(text.map((event) => [event.type, event.text])).toEqual([
+      ["text_delta", "read"],
+      ["text_delta", "ing"],
+      ["text", "reading"],
+      ["text_delta", "done"],
+      ["text", "done"],
+    ]);
+    expect(new Set(text.slice(0, 3).map((event) => event.messageId)).size).toBe(1);
+    const start = events.find((event) => event.type === "tool_start");
+    const end = events.find((event) => event.type === "tool_end");
+    expect(start).toMatchObject({ toolName: "run_command" });
+    expect(end).toMatchObject({ toolCallId: start!.toolCallId, isError: true });
+    expect(end!.durationMs).toBeGreaterThan(0);
   });
 });
 

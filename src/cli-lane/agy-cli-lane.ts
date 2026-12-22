@@ -77,13 +77,16 @@ export class AgyStreamParser implements CliStreamParser {
     if (settled) this.acceptUsage(step);
     if (step["step_type"] === "tool") return this.acceptTool(step, stepKey, settled);
     if (step["step_type"] !== "agent_response") return [];
-    const text = (this.textByStep.get(stepKey) ?? "") + (readText(step["text_delta"]) ?? "");
+    const messageId = `${this.turnId}_step_${stepKey}`;
+    const delta = readText(step["text_delta"]);
+    const text = (this.textByStep.get(messageId) ?? "") + (delta ?? "");
+    const deltas: CliStreamItem[] = delta ? [{ type: "text_delta", messageId, text: delta }] : [];
     if (!settled) {
-      this.textByStep.set(stepKey, text);
-      return [];
+      this.textByStep.set(messageId, text);
+      return deltas;
     }
-    this.textByStep.delete(stepKey);
-    return this.emitText(text);
+    this.textByStep.delete(messageId);
+    return [...deltas, ...this.finishText(messageId, text)];
   }
 
   private acceptUsage(step: JsonObject): void {
@@ -128,7 +131,9 @@ export class AgyStreamParser implements CliStreamParser {
   }
 
   private acceptResult(result: JsonObject): CliStreamItem[] {
-    const unfinished = [...this.textByStep.values()].flatMap((text) => this.emitText(text));
+    const unfinished = [...this.textByStep].flatMap(([messageId, text]) =>
+      this.finishText(messageId, text),
+    );
     this.textByStep.clear();
     this.summary.usage ??= readUsage(result["usage"]);
     const status = readText(result["status"]) ?? "UNKNOWN";
@@ -138,13 +143,17 @@ export class AgyStreamParser implements CliStreamParser {
       : { ok, message: readText(result["error"]) ?? `agy reported status ${status}` };
     return this.emittedText
       ? unfinished
-      : [...unfinished, ...this.emitText(readText(result["response"]) ?? "")];
+      : [
+          ...unfinished,
+          ...this.finishText(`${this.turnId}_response`, readText(result["response"]) ?? ""),
+        ];
   }
 
-  private emitText(text: string): CliStreamItem[] {
-    if (!text.trim()) return [];
+  private finishText(messageId: string, text: string): CliStreamItem[] {
+    if (!text) return [];
+    if (!text.trim()) return [{ type: "message_reset", messageId }];
     this.emittedText = true;
-    return [{ type: "text", text }];
+    return [{ type: "text", text, messageId }];
   }
 }
 
