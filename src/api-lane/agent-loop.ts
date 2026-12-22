@@ -695,7 +695,12 @@ export class ApiLane implements Lane {
     }, WAITING_STATUS_DELAY_MS);
     const work = (async () => {
       try {
-        return await this.adapter.send(request, linked, ({ type, text }) => {
+        return await this.adapter.send(request, linked, ({ type, text, retryInMs }) => {
+          if (type === "retrying") {
+            phase = undefined;
+            queue.push({ type: "status", phase: "retrying", retryInMs });
+            return;
+          }
           enter(type === "text" ? "responding" : "thinking");
           if (!text) return;
           progress.streamed = true;

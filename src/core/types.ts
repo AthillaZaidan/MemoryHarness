@@ -457,7 +457,11 @@ export interface AdapterResponse {
   usage: NormalizedUsage;
 }
 
-export type AdapterDelta = { type: "text" | "thinking"; text: string };
+export interface AdapterDelta {
+  type: "text" | "thinking" | "retrying";
+  text: string;
+  retryInMs?: number;
+}
 
 export interface ProviderAdapter {
   readonly provider: string;
