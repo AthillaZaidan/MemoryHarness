@@ -17,6 +17,7 @@ export interface TreeNode {
 
 type RecordOf<K extends SessionRecord["kind"]> = Extract<SessionRecord, { kind: K }>;
 
+const CLI_LANE_ID = /^(?:claude|agy)-cli/;
 const EXIT_TAGS: Readonly<Record<BranchExit, string>> = {
   fold: "fold",
   auto_folded: "auto-fold",
@@ -130,7 +131,7 @@ export function buildSessionTree(store: SessionStore, activeLaneId?: string): Tr
       laneKind === "api" ? buildApiLane(store, laneId) : buildCliLane(records, laneId);
     return {
       kind: "lane",
-      label: `${laneId} (${laneKind}, ${modelId})`,
+      label: `${laneId} (${CLI_LANE_ID.test(laneId) ? "cli" : laneKind}, ${modelId})`,
       isActive: laneId === activeLaneId,
       children: children.length > 0 ? children : [{ kind: "note", label: "no messages yet" }],
     };
