@@ -228,6 +228,19 @@ describe("non-git workspace", () => {
     ]);
   });
 
+  test("reports unknown changes once a shell command has run", async () => {
+    wire([
+      uses(["edit_file", { path: "a.txt", oldString: "alpha", newString: "beta" }]),
+      says("edited"),
+      uses(["run_shell", { command: "touch side-effect" }]),
+      says("ran"),
+    ]);
+    await run();
+    expect((await wired.snapshots.listChangedFiles("snap_1")) as string[]).toEqual(["a.txt"]);
+    await run();
+    expect(await wired.snapshots.listChangedFiles("snap_1")).toBe("unknown");
+  });
+
   test("shares one set of services between lanes on the same store", async () => {
     const first = wire([]);
     const second = wire([], { store: first.store, laneId: "lane_2" });

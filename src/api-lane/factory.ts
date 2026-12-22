@@ -205,10 +205,10 @@ class ShellCaptureSpool {
   }
 }
 
-function trackNonGitEdits({
+function trackNonGitChanges({
   store,
   snapshots,
-}: SessionServices): Pick<CodingToolsOptions, "beforeEdit" | "afterEdit"> {
+}: SessionServices): Pick<CodingToolsOptions, "beforeEdit" | "afterEdit" | "afterShell"> {
   if (snapshots.getIsGitRepo()) return {};
   const currentWindow = (): string | undefined =>
     store.getRecords().findLast((record) => record.kind === "snapshot_record")?.snapshotId;
@@ -226,6 +226,10 @@ function trackNonGitEdits({
         isGitRepo: false,
         nonGitBackups: snapshots.getNonGitBackups(snapshotId),
       });
+    },
+    afterShell: () => {
+      const tracker = snapshots as { markUnknownChanges?(snapshotId?: string): void };
+      tracker.markUnknownChanges?.(currentWindow());
     },
   };
 }
@@ -273,7 +277,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     shellCaptureCapBytes: options.shellCaptureCapBytes,
     outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
     beginShellCapture: async () => spool.begin(),
-    ...trackNonGitEdits(services),
+    ...trackNonGitChanges(services),
   });
   const lane = new ApiLane({
     id: options.laneId ?? DEFAULT_LANE_ID,

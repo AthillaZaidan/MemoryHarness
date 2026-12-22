@@ -609,6 +609,20 @@ describe("run_shell", () => {
     tail.forEach((value, index) => expect(value).toBe(tail[0]! + index));
   });
 
+  test("reports every executed command to afterShell", async () => {
+    const seen: [string, number | undefined][] = [];
+    const afterShell = (command: string, exitCode: number | undefined) =>
+      void seen.push([command, exitCode]);
+    await run("run_shell", { command: "exit 4" }, { afterShell });
+    await run("run_shell", { command: "sleep 9", timeoutMs: 50 }, { afterShell });
+    const permissions = new DenyAllPermissionPolicy();
+    await run("run_shell", { command: "true" }, { afterShell, permissions });
+    expect(seen).toEqual([
+      ["exit 4", 4],
+      ["sleep 9", undefined],
+    ]);
+  });
+
   test("tracks the child pid only while it runs", async () => {
     const before = listTrackedPids();
     const pending = run("run_shell", { command: "echo $$; sleep 0.3" });

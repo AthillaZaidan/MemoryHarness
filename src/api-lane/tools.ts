@@ -251,6 +251,7 @@ export interface CodingToolsOptions {
   beginShellCapture?: (command: string) => Promise<ShellCaptureTarget>;
   beforeEdit?: (relPath: string) => Promise<void> | void;
   afterEdit?: (relPath: string) => Promise<void> | void;
+  afterShell?: (command: string, exitCode: number | undefined) => void;
 }
 
 class ToolInputError extends Error {}
@@ -1259,11 +1260,13 @@ export class CodingTools {
     const captureFd = target ? openSync(target.partialPath, "wx", 0o600) : undefined;
     const cap = this.options.shellCaptureCapBytes ?? SHELL_CAPTURE_CAP_BYTES;
     const capture = new HeadTailCapture(cap, captureFd);
+    let exitCode: number | undefined;
 
     try {
       const outcome = await this.spawnShell(command, cwd, timeoutMs, signal, (chunk) =>
         capture.append(chunk),
       );
+      exitCode = outcome.exitCode ?? undefined;
       const output = capture.finish((droppedBytes) => [
         ...(droppedBytes > 0
           ? [`[capture capped at ${cap / (1024 * 1024)} MB; ${droppedBytes} bytes dropped]`]
@@ -1280,7 +1283,7 @@ export class CodingTools {
       return {
         rawText: output.toString("utf8"),
         isError: outcome.exitCode !== 0,
-        exitCode: outcome.exitCode ?? undefined,
+        exitCode,
         command,
         capture: target && {
           ref: target.ref,
@@ -1292,6 +1295,7 @@ export class CodingTools {
       };
     } finally {
       if (captureFd !== undefined) closeSync(captureFd);
+      this.options.afterShell?.(command, exitCode);
     }
   }
 
