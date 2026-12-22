@@ -1,26 +1,53 @@
 import path from "node:path";
-import type { LaneExtensions } from "../api-lane/factory.js";
+import type { LaneExtensions, WorkspaceHooks } from "../api-lane/factory.js";
 import { CORE_TOOL_DEFINITIONS } from "../api-lane/tools.js";
 import type { HarnessTool } from "../api-lane/toolset.js";
 import type { Clock, PermissionPolicy, SessionStore } from "../core/types.js";
+import type { AgentDefinition } from "../customize/agents.js";
 import { NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { createSkillTool } from "../customize/skills.js";
 import { findGitRoot } from "../customize/sources.js";
 import { WebSearch, type SearchSettings } from "../web/search.js";
 import { createWebTools } from "../web/web-tools.js";
+import { createAgentTools } from "./agent-tools.js";
+import {
+  AgentManager,
+  MAIN_AGENT_ID,
+  type AgentHost,
+  type AgentRuntime,
+  type AgentSeat,
+} from "./agents.js";
 import { BackgroundShells } from "./background-shells.js";
 import { NoticeBoard } from "./notices.js";
 import { createQuestionTool, type AskUser } from "./question.js";
-import { buildSystemPrompt, type PromptEnvironment } from "./system-prompt.js";
+import { AGENT_ROLE, buildSystemPrompt, type PromptEnvironment } from "./system-prompt.js";
 
-export interface HarnessRuntimeOptions {
-  store: SessionStore;
-  permissions: PermissionPolicy;
+interface SharedOptions {
   search?: SearchSettings;
-  askUser?: AskUser;
   customizations?: Customizations;
+  workspaceHooks?: WorkspaceHooks;
   clock?: Clock;
 }
+
+export interface HarnessRuntimeOptions extends SharedOptions {
+  store: SessionStore;
+  permissions: PermissionPolicy;
+  askUser?: AskUser;
+  agentHost?: AgentHost<HarnessRuntime>;
+  baseDir?: string;
+}
+
+interface Membership {
+  manager: AgentManager<HarnessRuntime>;
+  seat: AgentSeat;
+  definition?: AgentDefinition;
+}
+
+const ALWAYS_AVAILABLE = ["branch", "fold", "discard", "unfold", "agent_send"];
+const COMPANION_TOOLS: Readonly<Record<string, readonly string[]>> = {
+  run_shell: ["shell_output", "shell_stop"],
+  agent: ["agent_wait", "agent_stop"],
+};
 
 function describeEnvironment(workspace: string, now: number): PromptEnvironment {
   return {
@@ -31,54 +58,112 @@ function describeEnvironment(workspace: string, now: number): PromptEnvironment 
   };
 }
 
-export class HarnessRuntime {
+function listAllowedTools({ tools }: AgentDefinition): ReadonlySet<string> | undefined {
+  if (!tools) return undefined;
+  return new Set([...ALWAYS_AVAILABLE, ...tools.flatMap((name) => [name, ...(COMPANION_TOOLS[name] ?? [])])]);
+}
+
+export class HarnessRuntime implements AgentRuntime {
   readonly notices = new NoticeBoard();
   readonly shells: BackgroundShells;
-  private readonly sharedTools: readonly HarnessTool[];
+  readonly agents: AgentManager<HarnessRuntime> | undefined;
+  private readonly options: HarnessRuntimeOptions;
+  private readonly membership: Membership | undefined;
+  private readonly allowedTools: ReadonlySet<string> | undefined;
   private readonly customizations: Customizations;
   private readonly environment: PromptEnvironment;
+  private readonly sharedTools: readonly HarnessTool[];
 
-  constructor(options: HarnessRuntimeOptions) {
-    const { store, permissions, search, askUser, customizations = NO_CUSTOMIZATIONS } = options;
-    const { skills } = customizations;
-    this.customizations = customizations;
-    this.environment = describeEnvironment(store.projectRoot, options.clock?.now() ?? Date.now());
+  constructor(options: HarnessRuntimeOptions, membership?: Membership) {
+    const { store, clock } = options;
+    this.options = options;
+    this.customizations = options.customizations ?? NO_CUSTOMIZATIONS;
+    this.environment = describeEnvironment(store.projectRoot, clock?.now() ?? Date.now());
     this.shells = new BackgroundShells({
       cwd: store.projectRoot,
       logDir: path.join(store.sessionDir, "background"),
       notices: this.notices,
     });
-    this.sharedTools = [
-      ...createWebTools({ permissions, search: new WebSearch({ settings: search }) }),
-      createQuestionTool(askUser),
-      ...(skills.some(({ isModelInvocable }) => isModelInvocable)
-        ? [createSkillTool({ skills, permissions })]
-        : []),
-    ];
+    this.agents = membership?.manager ?? this.createAgentManager();
+    this.membership =
+      membership ??
+      (this.agents && { manager: this.agents, seat: { id: MAIN_AGENT_ID, depth: 0 } });
+    this.allowedTools = membership?.definition && listAllowedTools(membership.definition);
+    this.sharedTools = this.createTools();
   }
 
   get tools(): readonly HarnessTool[] {
-    return [...this.shells.tools(), ...this.sharedTools];
+    return [...this.shells.tools(), ...this.sharedTools].filter(({ definition }) =>
+      this.isToolEnabled(definition.name),
+    );
   }
 
   get laneExtensions(): LaneExtensions {
+    const { workspaceHooks } = this.options;
     return {
       extensions: () => this.tools,
+      isToolEnabled: (name) => this.isToolEnabled(name),
       startBackground: this.shells.start,
       systemPrompt: () => this.renderSystemPrompt(),
+      workspaceHooks: this.isMain || !workspaceHooks ? [] : [workspaceHooks],
     };
   }
 
-  private renderSystemPrompt(): string {
-    const definitions = [...CORE_TOOL_DEFINITIONS, ...this.tools.map(({ definition }) => definition)];
-    return buildSystemPrompt({
-      toolNames: new Set(definitions.map(({ name }) => name)),
-      environment: this.environment,
-      skills: this.customizations.skills,
-    });
+  settle(): Promise<void> {
+    return this.shells.stopAll();
   }
 
   close(): void {
     this.shells.close();
+  }
+
+  private get isMain(): boolean {
+    return this.membership === undefined || this.membership.seat.id === MAIN_AGENT_ID;
+  }
+
+  private isToolEnabled(name: string): boolean {
+    return this.allowedTools?.has(name) ?? true;
+  }
+
+  private createAgentManager(): AgentManager<HarnessRuntime> | undefined {
+    const { store, agentHost, baseDir, clock } = this.options;
+    if (!agentHost) return undefined;
+    const manager: AgentManager<HarnessRuntime> = new AgentManager({
+      store,
+      host: agentHost,
+      baseDir,
+      clock,
+      definitions: this.customizations.agents,
+      notices: this.notices,
+      createRuntime: ({ seat, definition, ...own }) =>
+        new HarnessRuntime({ ...this.options, ...own }, { manager, seat, definition }),
+    });
+    return manager;
+  }
+
+  private createTools(): readonly HarnessTool[] {
+    const { permissions, search, askUser } = this.options;
+    const { skills } = this.customizations;
+    return [
+      ...createWebTools({ permissions, search: new WebSearch({ settings: search }) }),
+      ...(this.isMain ? [createQuestionTool(askUser)] : []),
+      ...(skills.some(({ isModelInvocable }) => isModelInvocable)
+        ? [createSkillTool({ skills, permissions })]
+        : []),
+      ...(this.membership ? createAgentTools({ ...this.membership, permissions }) : []),
+    ];
+  }
+
+  private renderSystemPrompt(): string {
+    const names = [...CORE_TOOL_DEFINITIONS, ...this.tools.map(({ definition }) => definition)]
+      .map(({ name }) => name)
+      .filter((name) => this.isToolEnabled(name));
+    const prompt = this.membership?.definition?.prompt;
+    return buildSystemPrompt({
+      toolNames: new Set(names),
+      environment: this.environment,
+      skills: this.customizations.skills,
+      ...(this.isMain ? {} : { role: [AGENT_ROLE, prompt].filter(Boolean).join("\n\n") }),
+    });
   }
 }
