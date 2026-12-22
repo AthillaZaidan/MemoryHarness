@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -10,13 +18,14 @@ import {
   resolveBinaryOnPath,
   streamCliProcess,
   verifyArtifactIntegrity,
+  type ArtifactHashCache,
   type CliChildProcess,
   type CliLane,
   type CliSpawnOptions,
   type JsonObject,
   type SpawnImpl,
 } from "../src/cli-lane/cli-runner.js";
-import { FileArtifactStore } from "../src/core/artifact-store.js";
+import { FileArtifactStore, sha256Hex } from "../src/core/artifact-store.js";
 import { FileSessionStore } from "../src/core/session-store.js";
 import type { LaneEvent, LaneTurnInput, SessionRecord } from "../src/core/types.js";
 
@@ -785,6 +794,40 @@ test("verifyArtifactIntegrity names each kind of damage", async () => {
   expect(verifyArtifactIntegrity(artifacts, [good.ref, "out_99"])).toEqual([
     { ref: "out_99", reason: "unknown_ref" },
   ]);
+});
+
+test("unchanged artifacts are not hashed again", async () => {
+  const { ref } = await artifacts.writeArtifact({ kind: "output", view: "text", content: "a" });
+  const file = artifacts.resolveSafePath(ref);
+  const cache: ArtifactHashCache = new Map();
+  expect(verifyArtifactIntegrity(artifacts, [ref], cache)).toEqual([]);
+  cache.get(ref)!.sha256 = "cached";
+  expect(verifyArtifactIntegrity(artifacts, [ref], cache)).toEqual([
+    { ref, reason: "sha256_mismatch" },
+  ]);
+  const { atime, mtime } = statSync(file);
+  writeFileSync(file, "b");
+  utimesSync(file, atime, mtime);
+  verifyArtifactIntegrity(artifacts, [ref], cache);
+  expect(cache.get(ref)!.sha256).toBe(sha256Hex(Buffer.from("b")));
+});
+
+test("each integrity warning is emitted once per unchanged state", async () => {
+  const { ref } = await artifacts.writeArtifact({ kind: "output", view: "text", content: "a" });
+  const file = artifacts.resolveSafePath(ref);
+  const { lane } = makeLane(
+    "claude",
+    Array.from({ length: 7 }, () => ({ messages: claudeTurn() })),
+  );
+  const warnings = async () => errorCodes(await collect(lane)).length;
+  writeFileSync(file, "tampered");
+  expect([await warnings(), await warnings()]).toEqual([1, 0]);
+  writeFileSync(file, "tampered again");
+  expect([await warnings(), await warnings()]).toEqual([1, 0]);
+  rmSync(file);
+  expect([await warnings(), await warnings()]).toEqual([1, 0]);
+  writeFileSync(file, "a");
+  expect(await warnings()).toBe(0);
 });
 
 test("claude captures ttft_ms from result events", async () => {

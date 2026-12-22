@@ -128,9 +128,31 @@ export interface ArtifactIntegrityIssue {
   reason: "unknown_ref" | "unreadable" | "sha256_mismatch";
 }
 
+interface HashedFile {
+  fileState: string;
+  sha256: string;
+}
+
+export type ArtifactHashCache = Map<string, HashedFile>;
+
+function describeFileState(filePath: string): string {
+  const { size, mtimeMs, ctimeMs, ino } = statSync(filePath);
+  return [size, mtimeMs, ctimeMs, ino].join(":");
+}
+
+function hashArtifact(ref: string, filePath: string, cache: ArtifactHashCache): string {
+  const fileState = describeFileState(filePath);
+  const cached = cache.get(ref);
+  if (cached?.fileState === fileState) return cached.sha256;
+  const sha256 = sha256Hex(readFileSync(filePath));
+  cache.set(ref, { fileState, sha256 });
+  return sha256;
+}
+
 export function verifyArtifactIntegrity(
   artifacts: ArtifactStore,
   refs: readonly string[] = artifacts.list().map((entry) => entry.ref),
+  cache: ArtifactHashCache = new Map(),
 ): ArtifactIntegrityIssue[] {
   const issues: ArtifactIntegrityIssue[] = [];
   for (const ref of new Set(refs)) {
@@ -140,9 +162,10 @@ export function verifyArtifactIntegrity(
       continue;
     }
     try {
-      const actual = sha256Hex(readFileSync(artifacts.resolveSafePath(ref)));
+      const actual = hashArtifact(ref, artifacts.resolveSafePath(ref), cache);
       if (actual !== entry.sha256) issues.push({ ref, reason: "sha256_mismatch" });
     } catch {
+      cache.delete(ref);
       issues.push({ ref, reason: "unreadable" });
     }
   }
@@ -404,6 +427,8 @@ export abstract class CliLane implements Lane {
   private readonly clock: Clock;
   private readonly telemetry: TelemetryTracker;
   private readonly cumulativeCostBySession = new Map<string, number>();
+  private readonly artifactHashes: ArtifactHashCache = new Map();
+  private reportedIssues: ReadonlyMap<string, string> = new Map();
   private running = false;
 
   protected constructor(options: CliLaneOptions, binaryName: string, provider: string) {
@@ -695,7 +720,16 @@ export abstract class CliLane implements Lane {
   }
 
   private *reportTampering(): Generator<LaneEvent> {
-    for (const { ref, reason } of verifyArtifactIntegrity(this.options.artifacts)) {
+    const issues = verifyArtifactIntegrity(this.options.artifacts, undefined, this.artifactHashes);
+    const previouslyReported = this.reportedIssues;
+    this.reportedIssues = new Map(
+      issues.map(({ ref, reason }) => [
+        ref,
+        `${reason}:${this.artifactHashes.get(ref)?.fileState ?? ""}`,
+      ]),
+    );
+    for (const { ref, reason } of issues) {
+      if (previouslyReported.get(ref) === this.reportedIssues.get(ref)) continue;
       yield {
         type: "error",
         message: `Artifact ${ref} failed its integrity check after the ${this.binaryName} turn (${reason})`,
