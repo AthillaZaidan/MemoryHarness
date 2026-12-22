@@ -55,6 +55,13 @@ const CONTEXT_OVERFLOW_STATUSES: ReadonlySet<number> = new Set([400, 413]);
 const CONTEXT_OVERFLOW_MESSAGE =
   /(?:prompt|input) is too long|context[_ ]length[_ ]exceeded|maximum context length|exceeds?\b.{0,60}\bcontext (?:window|length|size)|input token count.{0,60}exceeds|request_too_large/i;
 const ACCOUNT_STATUSES: ReadonlySet<number> = new Set([401, 402, 403, 429]);
+const RECOVERABLE_CODES: ReadonlySet<string> = new Set([
+  "missing_api_key",
+  "cli_auth_required",
+  "cli_not_found",
+  "cli_unavailable",
+  "cli_usage_limit",
+]);
 
 const TRANSIENT_CODES: ReadonlySet<string> = new Set([
   "ECONNRESET",
@@ -183,7 +190,8 @@ export function isTransientError(error: unknown): boolean {
 function isAccountError(error: unknown): boolean {
   const shape = asErrorShape(error);
   const status = readStatus(shape);
-  return (status !== undefined && ACCOUNT_STATUSES.has(status)) || shape.code === "missing_api_key";
+  if (status !== undefined && ACCOUNT_STATUSES.has(status)) return true;
+  return typeof shape.code === "string" && RECOVERABLE_CODES.has(shape.code);
 }
 
 export function isContextOverflowError(error: unknown): boolean {
