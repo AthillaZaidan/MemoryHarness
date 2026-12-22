@@ -17,6 +17,7 @@ import type {
   LaneEvent,
   LaneTurnInput,
   SessionRecord,
+  SnapshotService,
   Warmth,
 } from "../src/core/types.js";
 
@@ -124,6 +125,27 @@ test("return policy boundaries", () => {
   expect(
     chooseReturnStrategy({ warmth: "unknown", estimatedTokens: 20_000, contextBudgetTokens: 10_000 }),
   ).toBe("fresh_capsule");
+});
+
+test("a failed session_start snapshot is disclosed instead of aborting startup", async () => {
+  const { artifacts, snapshots } = getSessionServices(store);
+  const notices: string[] = [];
+  let failures = 1;
+  const flaky: SnapshotService = {
+    capture: async (label) => {
+      if (failures-- > 0) throw new Error("git broke");
+      return snapshots.capture(label);
+    },
+    diff: (...args) => snapshots.diff(...args),
+    listChangedFiles: (id) => snapshots.listChangedFiles(id),
+  };
+  const { manager } = await makeManager({
+    snapshots: flaky,
+    onNotice: (notice) => notices.push(notice),
+  });
+  expect(notices).toEqual(["Workspace snapshot failed (session_start): git broke"]);
+  const { capsuleRef } = await manager.switchTo("b");
+  expect(await artifacts.readViewText(capsuleRef!)).toContain("Files changed: unknown");
 });
 
 describe("switchTo", () => {

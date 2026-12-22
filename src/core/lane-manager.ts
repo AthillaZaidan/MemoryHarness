@@ -16,6 +16,7 @@ import {
 
 export const DEFAULT_COLD_RESUME_MAX_TOKENS = 30_000;
 
+const UNAVAILABLE_SNAPSHOT_ID = "snap_unavailable";
 const MAX_BORROWED_ANSWER_CHARS = 8_000;
 const MAX_TASK_ECHO_CHARS = 500;
 const DEFAULT_CONTINUE_TEXT = `${HARNESS_TEXT_PREFIX}Continue the task from the handoff above.`;
@@ -39,6 +40,7 @@ export interface LaneManagerOptions {
   coldResumeMaxTokens?: number;
   hasPendingToolUse?: (lane: Lane) => boolean;
   estimateTokens?: (text: string) => number;
+  onNotice?: (notice: string) => void;
 }
 
 export interface TransferOptions {
@@ -173,7 +175,9 @@ export class LaneManager {
     }
     const slot = this.requireSlot(key);
     slot.lane ??= await this.createFresh(slot);
-    if (this.latestSnapshotId() === undefined) await this.captureSnapshot("session_start");
+    if (this.latestSnapshotId() === undefined && !(await this.captureSnapshot("session_start"))) {
+      this.recordUnavailableBaseline();
+    }
     this.activeKeyValue = key;
     return slot.lane;
   }
@@ -379,7 +383,7 @@ export class LaneManager {
       return { accepted: false, stopReason, text, error: error ?? `Turn ended with ${stopReason}` };
     }
     this.recordProgress(lane, startSeq, end.lastSeq);
-    await this.captureSnapshot("turn_end").catch(() => undefined);
+    await this.captureSnapshot("turn_end");
     return { accepted: true, stopReason: end.stopReason, text };
   }
 
@@ -510,8 +514,25 @@ export class LaneManager {
     return record?.kind === "snapshot_record" ? record.snapshotId : undefined;
   }
 
-  private async captureSnapshot(label: string): Promise<void> {
-    ensureSnapshotRecorded(this.store, await this.options.snapshots.capture(label));
+  private async captureSnapshot(label: string): Promise<boolean> {
+    try {
+      ensureSnapshotRecorded(this.store, await this.options.snapshots.capture(label));
+      return true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.options.onNotice?.(`Workspace snapshot failed (${label}): ${reason}`);
+      return false;
+    }
+  }
+
+  private recordUnavailableBaseline(): void {
+    const session = this.store.getRecords().find((record) => record.kind === "session_init");
+    this.store.append({
+      kind: "snapshot_record",
+      snapshotId: UNAVAILABLE_SNAPSHOT_ID,
+      isGitRepo: session?.kind === "session_init" && session.isGitRepo,
+      unknownChanges: true,
+    });
   }
 
   private countTokens(text: string): number {
