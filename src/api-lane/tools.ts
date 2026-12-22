@@ -23,12 +23,14 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { sniffMediaType, type RawMedia } from "../core/media-store.js";
 import {
   assertWithinWorkspace,
   assertWritableWorkspacePath,
   sanitizeShellEnv,
 } from "../core/permissions.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
+import { readMedia, type SupportsMedia } from "../core/read-media.js";
 import type {
   PermissionPolicy,
   PermissionRequest,
@@ -42,6 +44,7 @@ export const SHELL_CAPTURE_CAP_BYTES = 10 * 1024 * 1024;
 const CAPTURE_HEAD_FRACTION = 0.2;
 const CAPTURE_NOTE_RESERVE_BYTES = 1024;
 const MAX_READ_BYTES = 10 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 const MAX_GREP_MATCHES = 5_000;
 const MAX_GLOB_RESULTS = 5_000;
 const MAX_GREP_LINE_CHARS = 500;
@@ -54,6 +57,7 @@ const STREAM_LINE_OVERLAP_CHARS = 64 * 1024;
 const MAX_REGEX_LINE_CHARS = 20_000;
 const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,)/;
 const MAX_FILE_LIST_BYTES = 256 * 1024 * 1024;
+const MEDIA_PATH = /\.(?:png|jpe?g|gif|webp|pdf)$/i;
 const DIFF_CONTEXT_LINES = 3;
 const MAX_DIFF_LCS_CELLS = 1_000_000;
 const MAX_DIFF_LINE_CHARS = 500;
@@ -90,12 +94,13 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "read_file",
     description:
-      "Read a UTF-8 text file in the workspace. Use startLine and endLine (1-indexed, inclusive) for part of a large file. Long results end with the next startLine to request.",
+      "Read a file in the workspace: text, an image (PNG, JPEG, GIF, WebP), or a PDF. Use startLine and endLine (1-indexed, inclusive) for part of a large text file, and pages for part of a PDF. Long results end with the next startLine to request.",
     inputSchema: schema(
       {
         path: text("File path relative to the workspace root."),
         startLine: count("First line to read."),
         endLine: count("Last line to read."),
+        pages: text('PDF pages to read, such as "3" or "1-5".'),
       },
       ["path"],
     ),
@@ -231,6 +236,8 @@ export interface ToolExecution {
   path?: string;
   capture?: ShellCapture;
   startLine?: number;
+  media?: RawMedia[];
+  keepInline?: boolean;
 }
 
 export interface ToolOutputLimits {
@@ -252,6 +259,7 @@ export interface CodingToolsOptions {
   shellTimeoutMs?: number;
   shellCaptureCapBytes?: number;
   outputLimits?: Partial<ToolOutputLimits>;
+  supportsMedia?: SupportsMedia;
   startBackground?: (command: string) => Promise<ToolExecution>;
   beginShellCapture?: (command: string) => Promise<ShellCaptureTarget>;
   beforeEdit?: (relPath: string) => Promise<void> | void;
@@ -1056,12 +1064,15 @@ export class CodingTools {
     return path.relative(this.resolvePath("."), resolved);
   }
 
-  private async readRegularFile(resolved: string): Promise<Buffer> {
+  private async readRegularFile(
+    resolved: string,
+    maxBytes = MAX_READ_BYTES,
+  ): Promise<Buffer> {
     const info = await stat(resolved);
     if (!info.isFile()) throw new ToolInputError("not a regular file");
-    if (info.size > MAX_READ_BYTES) {
+    if (info.size > maxBytes) {
       throw new ToolInputError(
-        `file is ${info.size} bytes, above the ${MAX_READ_BYTES} byte limit; use run_shell to read part of it`,
+        `file is ${info.size} bytes, above the ${maxBytes} byte limit; use run_shell to read part of it`,
       );
     }
     return readFile(resolved);
@@ -1076,7 +1087,21 @@ export class CodingTools {
     }
     const resolved = this.resolvePath(target);
     await this.authorize("read_file", target, "Read a workspace file", args);
-    const bytes = await this.readRegularFile(resolved);
+    const isMediaPath = MEDIA_PATH.test(target);
+    const bytes = await this.readRegularFile(resolved, isMediaPath ? MAX_MEDIA_BYTES : undefined);
+    const mediaType = sniffMediaType(bytes);
+    if (mediaType) {
+      const { supportsMedia = () => false } = this.options;
+      const pages = optionalText(args, "pages");
+      const reading = await readMedia({
+        bytes,
+        name: target,
+        mediaType,
+        pages,
+        supports: supportsMedia,
+      });
+      return { rawText: reading.text, media: reading.media, isError: false, path: target };
+    }
     if (isBinary(bytes)) {
       const digest = createHash("sha256").update(bytes).digest("hex");
       return {

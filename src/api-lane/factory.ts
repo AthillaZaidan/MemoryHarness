@@ -6,6 +6,7 @@ import {
   renderArtifactView,
   sha256Hex,
 } from "../core/artifact-store.js";
+import { MediaStore } from "../core/media-store.js";
 import { FileSessionStore } from "../core/session-store.js";
 import { WorkspaceSnapshotService } from "../core/snapshot.js";
 import { loadPricingTable, TelemetryTracker } from "../core/telemetry.js";
@@ -97,6 +98,7 @@ export interface SessionServices {
   artifacts: FileArtifactStore;
   snapshots: WorkspaceSnapshotService;
   telemetry: TelemetryTracker;
+  media: MediaStore;
 }
 
 export interface WiredApiLane extends SessionServices {
@@ -133,6 +135,7 @@ export function getSessionServices(
       clock: options.clock ?? systemClock,
       pricingTable: pricing,
     }),
+    media: new MediaStore(store.sessionDir),
   };
   servicesByStore.set(store, { services, pricing });
   return services;
@@ -168,7 +171,17 @@ class ShellCaptureSpool {
     return { ref: `out_${number}`, partialPath, finalPath: partialPath };
   }
 
-  async intercept(outputs: readonly RawToolOutput[]): Promise<ToolResult[]> {
+  async intercept(all: readonly RawToolOutput[]): Promise<ToolResult[]> {
+    const outputs = all.filter(({ keepInline }) => !keepInline);
+    const intercepted = await this.interceptLarge(outputs);
+    return all.map((output) => {
+      if (!output.keepInline) return intercepted[outputs.indexOf(output)]!;
+      const { toolUseId, content, isError, exitCode } = output;
+      return { toolUseId, content, isError, exitCode };
+    });
+  }
+
+  private async interceptLarge(outputs: readonly RawToolOutput[]): Promise<ToolResult[]> {
     const captured = outputs.flatMap(({ capture, content }) =>
       capture ? [{ capture, content, digest: this.digest(Buffer.from(content, "utf8")) }] : [],
     );
@@ -294,7 +307,7 @@ function buildSystemPrompt({ systemPrompt, instructions }: WiredApiLaneOptions):
 function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLane {
   const { adapter, clock, permissions, projectRoot } = options;
   const services = getSessionServices(store, options);
-  const { artifacts, snapshots, telemetry } = services;
+  const { artifacts, snapshots, telemetry, media } = services;
   const spool = new ShellCaptureSpool(artifacts, store.sessionDir, options.interceptor);
   const tracking = trackNonGitChanges(services);
   const tools = new CodingTools({
@@ -304,6 +317,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     shellTimeoutMs: options.shellTimeoutMs,
     shellCaptureCapBytes: options.shellCaptureCapBytes,
     outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
+    supportsMedia: (mediaType) => adapter.supportsMedia?.(mediaType) ?? false,
     startBackground: options.startBackground,
     beginShellCapture: async () => spool.begin(),
     ...tracking,
@@ -339,6 +353,8 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     maxStepsPerTurn: options.maxStepsPerTurn,
     endpoint: options.endpoint,
     getSteering: options.getSteering,
+    loadMedia: media.load,
+    saveMedia: (raw) => media.save(raw),
     clock,
     interceptOutputBatch: (outputs) => spool.intercept(outputs),
     unfold: (args) => executeUnfold(artifacts, args),

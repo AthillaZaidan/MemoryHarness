@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { estimateMediaTokens, type LoadMedia, type RawMedia } from "../core/media-store.js";
 import { ensureArtifactRecorded, recordsOfKind, recordsOfLane } from "../core/session-store.js";
 import { renderNodesAsBranchText, summarizeEpochDeterministic } from "../core/summarizer.js";
 import {
@@ -16,6 +17,7 @@ import {
   type Lane,
   type LaneEvent,
   type LaneTurnInput,
+  type MediaBlock,
   type NormalizedUsage,
   type ProviderAdapter,
   type SessionStore,
@@ -98,7 +100,8 @@ export type OutputInterceptorCallback = (
   meta: ToolOutputMeta,
 ) => Promise<ToolResult>;
 
-export interface RawToolOutput extends ToolResult, Omit<ToolExecution, "rawText" | "isError"> {
+export interface RawToolOutput
+  extends ToolResult, Omit<ToolExecution, "rawText" | "isError" | "media"> {
   toolName: string;
 }
 
@@ -137,6 +140,8 @@ export interface ApiLaneOptions {
   random?: () => number;
   endpoint?: string;
   getSteering?: () => string[];
+  loadMedia?: LoadMedia;
+  saveMedia?: (media: RawMedia) => MediaBlock;
 }
 
 type SendOutcome =
@@ -441,7 +446,8 @@ export class ApiLane implements Lane {
         this.refreshPrefix();
         this.branches.resumeActiveBranch();
         yield* this.compactIfNeeded(turnId, "recent_turns", this.adapter.estimateTokens(text));
-        this.appendNode({ role: "user", text });
+        const { media } = input;
+        this.appendNode({ role: "user", text, ...(media?.length ? { media } : {}) });
         this.recordEvent(turnId, { type: "user", text: input.text });
         stopReason = yield* this.runSteps(turnId, signal);
       } catch (error) {
@@ -669,6 +675,7 @@ export class ApiLane implements Lane {
       tools: this.tools,
       nodes: this.tree.getActivePath(),
       forkNodeId: this.branches.activeBranch?.forkNodeId,
+      loadMedia: this.options.loadMedia,
     });
     const maxRetries = this.options.maxRetries ?? DEFAULT_MAX_RETRIES;
     const sleep = this.options.sleep ?? defaultSleep;
@@ -826,8 +833,15 @@ export class ApiLane implements Lane {
           results.set(call.id, result);
           return result;
         }
-        const { rawText, ...details } = await this.executeTool(call, signal);
-        const output = { ...details, toolUseId: call.id, toolName: call.name, content: rawText };
+        const { rawText, media = [], ...details } = await this.executeTool(call, signal);
+        const { saveMedia } = this.options;
+        const output: RawToolOutput = {
+          ...details,
+          toolUseId: call.id,
+          toolName: call.name,
+          content: rawText,
+          ...(saveMedia && media.length > 0 ? { media: media.map(saveMedia) } : {}),
+        };
         executed.set(call.id, output);
         return details;
       });
@@ -985,6 +999,7 @@ export class ApiLane implements Lane {
         return intercepted.map((result, index) => ({
           ...result,
           toolUseId: outputs[index]!.toolUseId,
+          ...(outputs[index]!.media ? { media: outputs[index]!.media } : {}),
         }));
       } catch (error) {
         return outputs.map((output) => failure(output, error));
@@ -1129,9 +1144,15 @@ export class ApiLane implements Lane {
     for (const node of this.tree.getActivePath().reverse()) {
       const measured = this.contextTokensAt.get(node.nodeId);
       if (measured !== undefined) return tokens + measured;
-      tokens += this.adapter.estimateTokens(nodeText(node));
+      tokens += this.estimateNodeTokens(node);
     }
     return tokens + this.staticTokens;
+  }
+
+  private estimateNodeTokens(node: ContextNode): number {
+    const { media = [], toolResults = [] } = node.irView;
+    const attached = [...media, ...toolResults.flatMap((result) => result.media ?? [])];
+    return this.adapter.estimateTokens(nodeText(node)) + estimateMediaTokens(attached);
   }
 
   private async *compactIfNeeded(
@@ -1169,7 +1190,7 @@ export class ApiLane implements Lane {
     let tokens = 0;
     for (let index = last; index >= earliest; index -= 1) {
       const node = nodes[index]!;
-      tokens += this.adapter.estimateTokens(nodeText(node));
+      tokens += this.estimateNodeTokens(node);
       if (tokens > limit) break;
       if (isUserPrompt(node)) start = index;
     }
