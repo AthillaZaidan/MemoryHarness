@@ -8,7 +8,7 @@ import type {
 import type { McpCallResult } from "./mcp-tool-server.js";
 
 const RESUME_TARGET_MISSING =
-  /resume_target_not_found|no conversation found with session id|(?:conversation|session) \S+ not found|session not found/i;
+  /resume_target_not_found|no conversation found with session id|no message found with message\.uuid|(?:conversation|session) \S+ not found|session not found/i;
 const AUTH_REQUIRED =
   /authentication required|not logged in|please run \/login|invalid api key|oauth token (?:has )?expired|failed to authenticate/i;
 const UNAVAILABLE =
@@ -58,6 +58,7 @@ export interface VendorStep {
   toolCalls: ToolCall[];
   stopReason: Exclude<AdapterResponse["stopReason"], "error">;
   usage: NormalizedUsage;
+  messageId?: string;
 }
 
 export interface VendorImage {
@@ -82,12 +83,18 @@ export interface VendorSession {
   close(): void;
 }
 
+export interface VendorResume {
+  sessionId: string;
+  isFork: boolean;
+  atMessageId?: string;
+}
+
 export interface VendorSessionParams {
   modelId: string;
   effort: string;
   systemPrompt: string;
   tools: readonly ToolDefinition[];
-  resume?: { sessionId: string; isFork: boolean };
+  resume?: VendorResume;
 }
 
 export interface VendorDriver {
