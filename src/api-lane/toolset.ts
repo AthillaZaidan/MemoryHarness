@@ -1,9 +1,11 @@
+import type { SupportsMedia } from "../core/read-media.js";
 import type { ToolCall, ToolDefinition } from "../core/types.js";
 import { CORE_TOOL_DEFINITIONS, type ToolExecution } from "./tools.js";
 
 export interface ToolCallContext {
   toolCallId: string;
   signal?: AbortSignal;
+  supportsMedia?: SupportsMedia;
 }
 
 export interface HarnessTool {
@@ -23,6 +25,7 @@ export interface ToolSetOptions {
   coreDefinitions?: readonly ToolDefinition[];
   extensions?: () => readonly HarnessTool[];
   isEnabled?: (name: string) => boolean;
+  supportsMedia?: SupportsMedia;
 }
 
 export class ToolArgumentError extends Error {
@@ -60,7 +63,7 @@ export class ToolSet implements ToolExecutor {
   }
 
   async execute(call: ToolCall, signal?: AbortSignal): Promise<ToolExecution> {
-    const { core, isEnabled = () => true } = this.options;
+    const { core, supportsMedia, isEnabled = () => true } = this.options;
     if (!isEnabled(call.name)) {
       return { rawText: `${call.name} is not available to this agent.`, isError: true };
     }
@@ -68,7 +71,7 @@ export class ToolSet implements ToolExecutor {
     if (!tool) return core.execute(call, signal);
     try {
       signal?.throwIfAborted();
-      return await tool.execute(call.args, { toolCallId: call.id, signal });
+      return await tool.execute(call.args, { toolCallId: call.id, signal, supportsMedia });
     } catch (error) {
       if (signal?.aborted) return { rawText: `${call.name} interrupted by user.`, isError: true };
       const message = error instanceof Error ? error.message : String(error);

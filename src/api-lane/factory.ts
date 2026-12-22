@@ -310,6 +310,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
   const { artifacts, snapshots, telemetry, media } = services;
   const spool = new ShellCaptureSpool(artifacts, store.sessionDir, options.interceptor);
   const tracking = trackNonGitChanges(services);
+  const supportsMedia = (mediaType: string) => adapter.supportsMedia?.(mediaType) ?? false;
   const tools = new CodingTools({
     workspaceRoot: projectRoot,
     permissions,
@@ -317,7 +318,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     shellTimeoutMs: options.shellTimeoutMs,
     shellCaptureCapBytes: options.shellCaptureCapBytes,
     outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
-    supportsMedia: (mediaType) => adapter.supportsMedia?.(mediaType) ?? false,
+    supportsMedia,
     startBackground: options.startBackground,
     beginShellCapture: async () => spool.begin(),
     ...tracking,
@@ -330,6 +331,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     core: tools,
     extensions: options.extensions,
     isEnabled: options.isToolEnabled,
+    supportsMedia,
   });
   const lane = new ApiLane({
     id: options.laneId ?? DEFAULT_LANE_ID,
