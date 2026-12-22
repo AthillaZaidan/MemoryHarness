@@ -7,15 +7,20 @@ import {
   readText,
   type CliInvocation,
   type CliLaneOptions,
+  type CliPermissionMode,
   type CliStreamItem,
   type CliStreamParser,
   type CliTurnSummary,
   type JsonObject,
 } from "./cli-runner.js";
 
-export interface ClaudeCliLaneOptions extends CliLaneOptions {
-  permissionMode?: string;
-}
+export type ClaudeCliLaneOptions = CliLaneOptions;
+
+const PERMISSION_ARGS: Readonly<Record<CliPermissionMode, readonly string[]>> = {
+  ask: ["--permission-mode", "manual", "--permission-prompts", "none"],
+  "auto-read": ["--permission-mode", "plan"],
+  "allow-session": ["--permission-mode", "acceptEdits"],
+};
 
 function readUsage(value: unknown): NormalizedUsage | undefined {
   if (!isJsonObject(value)) return undefined;
@@ -155,11 +160,8 @@ export class ClaudeStreamParser implements CliStreamParser {
 }
 
 export class ClaudeCliLane extends CliLane {
-  private readonly permissionMode: string;
-
   constructor(options: ClaudeCliLaneOptions) {
     super(options, "claude", "anthropic");
-    this.permissionMode = options.permissionMode ?? "acceptEdits";
   }
 
   protected buildInvocation(prompt: string): CliInvocation {
@@ -167,7 +169,7 @@ export class ClaudeCliLane extends CliLane {
       args: [
         "-p",
         "--verbose",
-        ...this.commonArgs(this.modelId, ["--permission-mode", this.permissionMode]),
+        ...this.commonArgs(this.modelId, PERMISSION_ARGS[this.permissionMode]),
       ],
       stdinText: prompt,
     };

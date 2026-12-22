@@ -17,6 +17,7 @@ import {
   type LaneEvent,
   type LaneTurnInput,
   type NormalizedUsage,
+  type PermissionMode,
   type SessionStore,
   type ToolCall,
   type ToolResult,
@@ -396,6 +397,7 @@ export interface CliLaneOptions {
   store: SessionStore;
   artifacts: ArtifactStore;
   binaryPath?: string;
+  permissionMode?: PermissionMode;
   settings?: string | JsonObject;
   ttlMs?: number;
   contextBudgetTokens?: number;
@@ -408,6 +410,21 @@ export interface CliLaneOptions {
 function appendStderr(message: string, stderrTail: string): string {
   if (!stderrTail || message.includes(stderrTail)) return message;
   return stderrTail.includes(message) ? stderrTail : `${message}: ${stderrTail}`;
+}
+
+export type CliPermissionMode = Exclude<PermissionMode, "yolo">;
+
+function requireCliPermissionMode(
+  binaryName: string,
+  mode: PermissionMode = "ask",
+): CliPermissionMode {
+  if (mode === "ask" || mode === "auto-read" || mode === "allow-session") return mode;
+  if (mode === "yolo") {
+    throw new Error(
+      `Permission mode "yolo" is not available for ${binaryName}: official CLI lanes never pass permission bypass flags. Use "ask", "auto-read", or "allow-session".`,
+    );
+  }
+  throw new Error(`Unknown permission mode for ${binaryName}: ${String(mode)}`);
 }
 
 interface TurnFailure {
@@ -428,6 +445,7 @@ export abstract class CliLane implements Lane {
   estimatedTokens = 0;
 
   protected readonly options: CliLaneOptions;
+  protected readonly permissionMode: CliPermissionMode;
   private readonly binaryName: string;
   private readonly store: SessionStore;
   private readonly clock: Clock;
@@ -439,6 +457,7 @@ export abstract class CliLane implements Lane {
   private running = false;
 
   protected constructor(options: CliLaneOptions, binaryName: string, provider: string) {
+    this.permissionMode = requireCliPermissionMode(binaryName, options.permissionMode);
     this.options = options;
     this.binaryName = binaryName;
     this.id = options.id;

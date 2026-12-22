@@ -321,7 +321,9 @@ describe("arguments", () => {
       "--model",
       "claude-sonnet-5-6",
       "--permission-mode",
-      "acceptEdits",
+      "manual",
+      "--permission-prompts",
+      "none",
       "--add-dir",
       path.join(store.sessionDir, "outputs"),
       "--add-dir",
@@ -345,7 +347,7 @@ describe("arguments", () => {
       "--model",
       "gemini-4",
       "--mode",
-      "accept-edits",
+      "plan",
       "--add-dir",
       path.join(store.sessionDir, "outputs"),
       "--add-dir",
@@ -368,6 +370,33 @@ describe("arguments", () => {
       expect(vendor === "claude" ? stdin : JSON.parse(stdin).message.content).toBe(text);
     },
   );
+
+  test.each([
+    ["claude", "ask", "--permission-mode manual --permission-prompts none --add-dir"],
+    ["claude", "auto-read", "--permission-mode plan --add-dir"],
+    ["claude", "allow-session", "--permission-mode acceptEdits --add-dir"],
+    ["agy", "ask", "--mode plan --add-dir"],
+    ["agy", "auto-read", "--mode plan --add-dir"],
+    ["agy", "allow-session", "--mode accept-edits --add-dir"],
+  ] as const)("%s maps permission mode %s to vendor flags", async (vendor, permissionMode, flags) => {
+    const { lane, calls } = makeLane(vendor, [{ messages: VENDORS[vendor].turn() }], {
+      permissionMode,
+    });
+    await collect(lane);
+    const joined = calls[0]!.args.join(" ");
+    expect(joined).toContain(flags);
+    expect(joined).not.toMatch(/dangerously|bypass/i);
+  });
+
+  test.each(["claude", "agy"] as const)("%s rejects permission bypass", (vendor) => {
+    expect(() => makeLane(vendor, [], { permissionMode: "yolo" })).toThrow(
+      "never pass permission bypass flags",
+    );
+    expect(() => makeLane(vendor, [], { permissionMode: "bypassPermissions" })).toThrow(
+      "Unknown permission mode",
+    );
+    expect(records("lane_create")).toHaveLength(0);
+  });
 
   test.each(["claude", "agy"] as const)(
     "%s only shares artifact folders and never skips permissions",

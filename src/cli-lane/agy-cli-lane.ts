@@ -7,15 +7,20 @@ import {
   readText,
   type CliInvocation,
   type CliLaneOptions,
+  type CliPermissionMode,
   type CliStreamItem,
   type CliStreamParser,
   type CliTurnSummary,
   type JsonObject,
 } from "./cli-runner.js";
 
-export interface AgyCliLaneOptions extends CliLaneOptions {
-  mode?: string;
-}
+export type AgyCliLaneOptions = CliLaneOptions;
+
+const PERMISSION_ARGS: Readonly<Record<CliPermissionMode, readonly string[]>> = {
+  ask: ["--mode", "plan"],
+  "auto-read": ["--mode", "plan"],
+  "allow-session": ["--mode", "accept-edits"],
+};
 
 function readUsage(value: unknown): NormalizedUsage | undefined {
   if (!isJsonObject(value)) return undefined;
@@ -144,11 +149,8 @@ export class AgyStreamParser implements CliStreamParser {
 }
 
 export class AgyCliLane extends CliLane {
-  private readonly mode: string;
-
   constructor(options: AgyCliLaneOptions) {
     super(options, "agy", "gemini");
-    this.mode = options.mode ?? "accept-edits";
   }
 
   protected buildInvocation(prompt: string): CliInvocation {
@@ -156,7 +158,7 @@ export class AgyCliLane extends CliLane {
       args: [
         "--input-format",
         "stream-json",
-        ...this.commonArgs(this.modelId, ["--mode", this.mode]),
+        ...this.commonArgs(this.modelId, PERMISSION_ARGS[this.permissionMode]),
       ],
       stdinText: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
     };
