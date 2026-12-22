@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -62,7 +63,8 @@ export interface StepView {
   results: readonly ToolResult[];
 }
 
-export type ScriptStep = ScriptedReply | ((view: StepView) => ScriptedReply);
+export type ReplyPolicy = (view: StepView) => ScriptedReply;
+export type ScriptStep = ScriptedReply | ReplyPolicy;
 
 export interface EvalWorkspace {
   baseDir: string;
@@ -70,7 +72,21 @@ export interface EvalWorkspace {
   dispose(): void;
 }
 
-export function createWorkspace(files: Record<string, string> = {}): EvalWorkspace {
+export const RUN_SCRIPT = '"$EVAL_RUNTIME"';
+
+function commitFixture(root: string): void {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+  git("init", "-q");
+  git("add", "-A");
+  git(
+    ...["user.name=eval", "user.email=eval@example.invalid", "commit.gpgsign=false"].flatMap(
+      (setting) => ["-c", setting],
+    ),
+    ...["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "fixture"],
+  );
+}
+
+export function createWorkspace(files: Record<string, string> = {}, git = false): EvalWorkspace {
   const baseDir = mkdtempSync(path.join(tmpdir(), "mh-eval-"));
   const root = path.join(baseDir, "work");
   mkdirSync(root);
@@ -79,6 +95,7 @@ export function createWorkspace(files: Record<string, string> = {}): EvalWorkspa
     mkdirSync(path.dirname(target), { recursive: true });
     writeFileSync(target, content);
   }
+  if (git) commitFixture(root);
   return {
     baseDir,
     root,
@@ -112,7 +129,7 @@ export interface EvalSession {
   readonly executedTools: ToolCall[];
   runTurn(
     text: string,
-    steps: readonly ScriptStep[],
+    steps: readonly ScriptStep[] | ReplyPolicy,
     options?: { signal?: AbortSignal; allowUnusedSteps?: boolean },
   ): Promise<LaneEvent[]>;
   metrics(): ArmMetrics;
@@ -131,6 +148,69 @@ export interface ArmMetrics {
   peakBranchContext: number;
   trunkContextArea: number;
   validityFailures: number;
+  recall?: number;
+  taskPassed?: boolean;
+}
+
+export type ScenarioId = "S1" | "S2" | "S3" | "S4" | "S5" | "S6";
+
+export interface GateResult {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ScenarioResult {
+  id: ScenarioId;
+  title: string;
+  arms: ArmMetrics[];
+  gates: GateResult[];
+  passed: boolean;
+}
+
+export function gate(name: string, passed: boolean, detail: string | number): GateResult {
+  return { name, passed, detail: String(detail) };
+}
+
+export function summarizeScenario(
+  id: ScenarioId,
+  title: string,
+  arms: ArmMetrics[],
+  ownGates: readonly GateResult[],
+): ScenarioResult {
+  const total = (read: (metrics: ArmMetrics) => number): number =>
+    arms.reduce((sum, metrics) => sum + read(metrics), 0);
+  const invalid = total((metrics) => metrics.validityFailures);
+  const avoidable = total((metrics) => metrics.avoidableMissTokens);
+  const gates = [
+    ...(arms.length > 0
+      ? [
+          gate("no validity failures", invalid === 0, invalid),
+          gate("no avoidable misses", avoidable === 0, `${avoidable} tokens`),
+        ]
+      : []),
+    ...ownGates,
+  ];
+  return { id, title, arms, gates, passed: gates.every((entry) => entry.passed) };
+}
+
+export function trunkReductionGates(arms: readonly ArmMetrics[]): GateResult[] {
+  const baseline = arms.find((metrics) => metrics.arm === "A");
+  if (!baseline) return [];
+  return arms
+    .filter((metrics) => armOffloads(metrics.arm))
+    .map(({ arm, peakTrunkContext }) => {
+      const reduction = 1 - peakTrunkContext / baseline.peakTrunkContext;
+      return gate(
+        `${arm} peak trunk context is at least 40% below A`,
+        reduction >= 0.4,
+        `${(reduction * 100).toFixed(1)}%`,
+      );
+    });
+}
+
+export function toolResults(events: readonly LaneEvent[]): ToolResult[] {
+  return events.flatMap((event) => (event.type === "tool_result" ? [event.toolResult] : []));
 }
 
 export function openEvalSession(options: EvalSessionOptions): EvalSession {
@@ -148,10 +228,12 @@ export function openEvalSession(options: EvalSessionOptions): EvalSession {
   const codingTools = new CodingTools({
     workspaceRoot: workspace.root,
     permissions: new AllowAllPermissionPolicy(),
+    env: { ...process.env, EVAL_RUNTIME: process.execPath },
   });
   const requests: AdapterRequest[] = [];
   const executedTools: ToolCall[] = [];
   const script: ScriptStep[] = [];
+  let policy: ReplyPolicy | undefined;
   let callCount = 0;
   let laneErrors = 0;
 
@@ -167,7 +249,7 @@ export function openEvalSession(options: EvalSessionOptions): EvalSession {
     responder: (request) => {
       requests.push(request);
       clock.advance(REQUEST_LATENCY_MS);
-      const step = script.shift();
+      const step = policy ?? script.shift();
       if (!step) throw new Error("Eval script exhausted");
       const reply =
         typeof step === "function"
@@ -232,7 +314,8 @@ export function openEvalSession(options: EvalSessionOptions): EvalSession {
     requests,
     executedTools,
     runTurn: async (text, steps, { signal, allowUnusedSteps = false } = {}) => {
-      script.splice(0, script.length, ...steps);
+      policy = typeof steps === "function" ? steps : undefined;
+      script.splice(0, script.length, ...(typeof steps === "function" ? [] : steps));
       const events: LaneEvent[] = [];
       for await (const event of lane.runTurn({ text }, signal)) events.push(event);
       laneErrors += events.filter((event) => event.type === "error").length;
@@ -264,10 +347,13 @@ export function openEvalSession(options: EvalSessionOptions): EvalSession {
 }
 
 export async function withEvalSession<T>(
-  options: Omit<EvalSessionOptions, "workspace"> & { files?: Record<string, string> },
+  options: Omit<EvalSessionOptions, "workspace"> & {
+    files?: Record<string, string>;
+    git?: boolean;
+  },
   run: (session: EvalSession, workspace: EvalWorkspace) => Promise<T>,
 ): Promise<T> {
-  const workspace = createWorkspace(options.files);
+  const workspace = createWorkspace(options.files, options.git);
   try {
     const session = openEvalSession({ ...options, workspace });
     try {
