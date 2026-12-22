@@ -346,6 +346,40 @@ describe("grep and glob", () => {
     chmodSync(path.join(root, "locked"), 0o700);
   });
 
+  test("matches a regular expression only when asked", async () => {
+    writeFileSync(path.join(root, "src/c.ts"), "t.o\r\nTomato\r\n");
+    const grep = async (args: Record<string, unknown>) => (await run("grep", args)).rawText;
+    expect(await grep({ pattern: "t.o" })).toBe("src/c.ts:1: t.o\r");
+    expect(await grep({ pattern: "^t.o$", regex: true })).toBe("src/a.ts:2: two\nsrc/c.ts:1: t.o\r");
+    expect(await grep({ pattern: "^TOM", regex: true, ignoreCase: true })).toContain("src/c.ts:2:");
+    expect(await grep({ pattern: "(", regex: true })).toContain("not a valid regular expression");
+    expect(await grep({ pattern: "(a+)+$", regex: true })).toContain("nests quantifiers");
+    expect(await grep({ pattern: "(two|one)+", regex: true })).toContain("src/a.ts:1: one");
+  });
+
+  test("streams files above the read limit", async () => {
+    const line = `${"x".repeat(99)}\n`;
+    const filler = line.repeat(110_000);
+    writeFileSync(path.join(root, "huge.log"), `${filler}NEEDLE \u00e9\n${line}NEEDLE end`);
+    expect((await run("grep", { pattern: "NEEDLE" })).rawText).toBe(
+      "huge.log:110001: NEEDLE \u00e9\nhuge.log:110003: NEEDLE end",
+    );
+    writeFileSync(path.join(root, "huge.log"), `${"y".repeat(9_000_000)}NEEDLE${"y".repeat(4_000_000)}`);
+    const { rawText } = await run("grep", { pattern: "NEEDLE" });
+    expect(rawText).toStartWith("huge.log:1: ");
+    expect(rawText.split("\n")).toHaveLength(1);
+    expect(rawText).toContain("NEEDLE");
+  });
+
+  test("reports skipped binary and unreadable files", async () => {
+    writeFileSync(path.join(root, "b.bin"), Buffer.from([0, 1]));
+    writeFileSync(path.join(root, "c.bin"), Buffer.from([0, 1]));
+    writeFileSync(path.join(root, "locked.txt"), "two", { mode: 0o000 });
+    expect((await run("grep", { pattern: "two" })).rawText).toBe(
+      "src/a.ts:2: two\n[skipped 2 binary files and 1 unreadable file]",
+    );
+  });
+
   test("lists matching files in sorted order", async () => {
     writeFileSync(path.join(root, "z.ts"), "");
     expect((await run("glob", { pattern: "**/*.ts" })).rawText).toBe("src/a.ts\nz.ts");

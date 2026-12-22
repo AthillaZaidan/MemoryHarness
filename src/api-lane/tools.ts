@@ -1,6 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, openSync, renameSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  createReadStream,
+  openSync,
+  renameSync,
+  writeSync,
+} from "node:fs";
 import {
   access,
   lstat,
@@ -14,6 +21,7 @@ import {
   stat,
 } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   assertWithinWorkspace,
   assertWritableWorkspacePath,
@@ -36,6 +44,11 @@ const MAX_GREP_LINE_CHARS = 500;
 const PIPE_DRAIN_GRACE_MS = 250;
 const READ_CONCURRENCY = 12;
 const STAT_CONCURRENCY = 64;
+const STREAM_CHUNK_BYTES = 1024 * 1024;
+const MAX_STREAM_LINE_CHARS = 4 * 1024 * 1024;
+const STREAM_LINE_OVERLAP_CHARS = 64 * 1024;
+const MAX_REGEX_LINE_CHARS = 20_000;
+const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,)/;
 const MAX_FILE_LIST_BYTES = 256 * 1024 * 1024;
 const DIFF_CONTEXT_LINES = 3;
 const MAX_DIFF_LCS_CELLS = 1_000_000;
@@ -100,13 +113,14 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "grep",
     description:
-      "Search workspace files for a literal substring (not a regular expression). Skips .git, node_modules, files ignored by git, binary files, and symlinks.",
+      "Search workspace files for literal text, or for a regular expression when regex is true. Skips .git, node_modules, files ignored by git, binary files, and symlinks.",
     inputSchema: schema(
       {
-        pattern: text("Literal text to find."),
+        pattern: text("Literal text to find, or a JavaScript regular expression when regex is true."),
         path: text("File or directory to search. Defaults to the workspace root."),
         glob: text("Only search files whose path relative to the searched directory matches. A pattern without / matches file names."),
         ignoreCase: { type: "boolean", description: "Match case-insensitively." },
+        regex: { type: "boolean", description: "Treat pattern as a regular expression." },
       },
       ["pattern"],
     ),
@@ -222,6 +236,8 @@ export interface CodingToolsOptions {
 }
 
 class ToolInputError extends Error {}
+
+class BinaryFileError extends Error {}
 
 function requireText(args: Record<string, unknown>, key: string, allowEmpty = false): string {
   const value = args[key];
@@ -689,13 +705,17 @@ async function* mapInBatches<T, R>(
   run: (item: T) => Promise<R>,
 ): AsyncGenerator<R> {
   let batch: Promise<R>[] = [];
-  for await (const item of items) {
-    batch.push(run(item));
-    if (batch.length < size) continue;
+  try {
+    for await (const item of items) {
+      batch.push(run(item));
+      if (batch.length < size) continue;
+      yield* await Promise.all(batch);
+      batch = [];
+    }
     yield* await Promise.all(batch);
-    batch = [];
+  } finally {
+    await Promise.allSettled(batch);
   }
-  yield* await Promise.all(batch);
 }
 
 function runGit(
@@ -785,6 +805,68 @@ async function* filterFiles(
   accept: (file: string) => boolean,
 ): AsyncGenerator<string> {
   for await (const file of files) if (accept(file)) yield file;
+}
+
+type LineMatcher = (line: string) => number;
+
+function createLineMatcher(pattern: string, ignoreCase: boolean, regex: boolean): LineMatcher {
+  if (!regex) {
+    const needle = ignoreCase ? pattern.toLowerCase() : pattern;
+    return (line) => (ignoreCase ? line.toLowerCase() : line).indexOf(needle);
+  }
+  if (NESTED_QUANTIFIER.test(pattern)) {
+    throw new ToolInputError("pattern nests quantifiers such as (a+)+; simplify it");
+  }
+  let expression: RegExp;
+  try {
+    expression = new RegExp(pattern, ignoreCase ? "i" : "");
+  } catch (error) {
+    throw new ToolInputError(`pattern is not a valid regular expression: ${String(error)}`);
+  }
+  return (line) => line.slice(0, MAX_REGEX_LINE_CHARS).replace(/\r$/, "").search(expression);
+}
+
+async function* streamLines(
+  file: string,
+  signal?: AbortSignal,
+): AsyncGenerator<{ number: number; line: string }> {
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  let number = 1;
+  let isFirstChunk = true;
+  for await (const chunk of createReadStream(file, { highWaterMark: STREAM_CHUNK_BYTES, signal })) {
+    if (isFirstChunk && isBinary(chunk as Buffer)) throw new BinaryFileError();
+    isFirstChunk = false;
+    const lines = (carry + decoder.write(chunk as Buffer)).split("\n");
+    carry = lines.pop()!;
+    for (const line of lines) {
+      yield { number, line };
+      number += 1;
+    }
+    if (carry.length > MAX_STREAM_LINE_CHARS) {
+      yield { number, line: carry };
+      carry = carry.slice(-STREAM_LINE_OVERLAP_CHARS);
+    }
+  }
+  carry += decoder.end();
+  if (carry) yield { number, line: carry };
+}
+
+async function* readLines(
+  file: string,
+  signal?: AbortSignal,
+): AsyncGenerator<{ number: number; line: string }> {
+  const info = await stat(file);
+  if (!info.isFile()) throw new ToolInputError("not a regular file");
+  if (info.size > MAX_READ_BYTES) {
+    yield* streamLines(file, signal);
+    return;
+  }
+  const bytes = await readFile(file, { signal });
+  if (isBinary(bytes)) throw new BinaryFileError();
+  for (const [index, line] of bytes.toString("utf8").split("\n").entries()) {
+    yield { number: index + 1, line };
+  }
 }
 
 function excerptAround(line: string, matchIndex: number): string {
@@ -952,28 +1034,36 @@ export class CodingTools {
     const pattern = requireText(args, "pattern");
     const target = optionalText(args, "path") ?? ".";
     const glob = optionalText(args, "glob");
-    const ignoreCase = optionalFlag(args, "ignoreCase");
+    const match = createLineMatcher(
+      pattern,
+      optionalFlag(args, "ignoreCase"),
+      optionalFlag(args, "regex"),
+    );
     const resolved = this.resolvePath(target);
     await this.authorize("grep", target, "Search workspace files", args);
-    const needle = ignoreCase ? pattern.toLowerCase() : pattern;
     const root = this.resolvePath(".");
     const isDirectory = (await stat(resolved)).isDirectory();
     const accept = isDirectory && glob ? createPathMatcher(resolved, glob) : () => true;
     const files = isDirectory ? filterFiles(listFiles(resolved, signal), accept) : [resolved];
+    let binaryFiles = 0;
+    let unreadableFiles = 0;
     const search = async (file: string): Promise<string[]> => {
-      signal?.throwIfAborted();
-      const bytes = await this.readRegularFile(file).catch((error: unknown) => {
-        if (isDirectory) return undefined;
-        throw error;
-      });
-      if (!bytes || isBinary(bytes)) return [];
       const label = path.relative(root, file);
       const found: string[] = [];
-      for (const [index, line] of bytes.toString("utf8").split("\n").entries()) {
-        const column = (ignoreCase ? line.toLowerCase() : line).indexOf(needle);
-        if (column === -1) continue;
-        found.push(`${label}:${index + 1}: ${excerptAround(line, column)}`);
-        if (found.length > MAX_GREP_MATCHES) break;
+      let lastMatch = 0;
+      try {
+        for await (const { number, line } of readLines(file, signal)) {
+          const column = number === lastMatch ? -1 : match(line);
+          if (column === -1) continue;
+          lastMatch = number;
+          found.push(`${label}:${number}: ${excerptAround(line, column)}`);
+          if (found.length > MAX_GREP_MATCHES) break;
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error instanceof BinaryFileError) binaryFiles += 1;
+        else if (isDirectory) unreadableFiles += 1;
+        else throw error;
       }
       return found;
     };
@@ -985,7 +1075,13 @@ export class CodingTools {
       matches.push(`[stopped after ${MAX_GREP_MATCHES} matches; narrow the search]`);
       break;
     }
-    return { rawText: matches.join("\n") || "No matches found.", isError: false, path: target };
+    if (matches.length === 0) matches.push("No matches found.");
+    const skipped = [
+      ...(binaryFiles > 0 ? [plural(binaryFiles, "binary file")] : []),
+      ...(unreadableFiles > 0 ? [plural(unreadableFiles, "unreadable file")] : []),
+    ];
+    if (skipped.length > 0) matches.push(`[skipped ${skipped.join(" and ")}]`);
+    return { rawText: matches.join("\n"), isError: false, path: target };
   }
 
   private async glob(args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolExecution> {
