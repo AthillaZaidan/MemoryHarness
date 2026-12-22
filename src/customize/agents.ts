@@ -57,7 +57,7 @@ function readToolAccess({
   const value = attributes["tools"];
   const text = Array.isArray(value) ? value.join(", ") : String(value ?? "");
   const entries = [...text.matchAll(/([\w*.-]+)(?:\(([^)]*)\))?/g)].map(([, name, pattern]) => ({
-    tool: VENDOR_TOOLS[name!] ?? name!,
+    tool: VENDOR_TOOLS[name!] ?? name!.replace(/^mcp__(.+?)__/, "$1_"),
     pattern: pattern?.trim().replace(/:\*$/, " *"),
   }));
   if (entries.length === 0 || entries.some(({ tool }) => tool === "*")) return {};
