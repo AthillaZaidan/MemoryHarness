@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import {
   FileArtifactStore,
   formatJsonTokenPretty,
+  renderArtifactView,
   stripAnsiAndCr,
 } from "../src/core/artifact-store.js";
 import {
@@ -88,6 +89,29 @@ describe("formatJsonTokenPretty", () => {
     expect(formatJsonTokenPretty('{"a": 1} trailing')).toBeNull();
     expect(formatJsonTokenPretty("")).toBeNull();
     expect(formatJsonTokenPretty('{"a": "unterminated')).toBeNull();
+  });
+
+  test("falls back instantly on 60 KB of depth-30,000 JSON", () => {
+    const raw = "[".repeat(30_000) + "]".repeat(30_000);
+    const startedAt = performance.now();
+    expect(formatJsonTokenPretty(raw)).toBeNull();
+    expect(renderArtifactView(raw, "json_pretty")).toBe(raw);
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  test("accepts nesting depth 200 and rejects depth 201", () => {
+    const nested = (depth: number): string =>
+      `["${"x".repeat(50_000)}",${"[".repeat(depth - 1)}${"]".repeat(depth)}`;
+    expect(formatJsonTokenPretty(nested(200))).not.toBeNull();
+    expect(formatJsonTokenPretty(nested(201))).toBeNull();
+  });
+
+  test("rejects output larger than four times the input", () => {
+    const depth = 50;
+    const numbers = Array.from({ length: 5_000 }, () => "1").join(",");
+    const raw = `${"[".repeat(depth)}${numbers}${"]".repeat(depth)}`;
+    expect(formatJsonTokenPretty(raw)).toBeNull();
+    expect(formatJsonTokenPretty(`[${numbers}]`)?.split("\n").length).toBe(5_002);
   });
 });
 

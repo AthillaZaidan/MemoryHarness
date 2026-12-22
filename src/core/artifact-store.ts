@@ -20,6 +20,10 @@ import type {
   WriteArtifactOptions,
 } from "./types.js";
 
+export const MAX_JSON_DEPTH = 200;
+export const MAX_JSON_EXPANSION = 4;
+export const MAX_JSON_PRETTY_CHARS = 32 * 1024 * 1024;
+
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const ANSI_SINGLE_RE = /\x1b[@-Z\\-_]/g;
@@ -72,7 +76,8 @@ function isDigit(code: number): boolean {
 /**
  * Token-level JSON pretty-printer (RFC 8259) that never calls JSON.parse().
  * Preserves arbitrary-precision integers (e.g. 12345678901234567890), raw string
- * escapes, and duplicate object keys verbatim. Returns null on invalid JSON.
+ * escapes, and duplicate object keys verbatim. Returns null on invalid JSON or
+ * when nesting depth or formatted size exceeds the MAX_JSON_* limits.
  */
 export function formatJsonTokenPretty(raw: string): string | null {
   const len = raw.length;
@@ -194,6 +199,15 @@ export function formatJsonTokenPretty(raw: string): string | null {
 
   const out: string[] = [];
   const stack: Frame[] = [];
+  const maxChars = Math.min(len * MAX_JSON_EXPANSION, MAX_JSON_PRETTY_CHARS);
+  let emittedChars = 0;
+
+  const emit = (...parts: string[]): void => {
+    for (const part of parts) {
+      out.push(part);
+      emittedChars += part.length;
+    }
+  };
 
   const indent = (depth: number): string => "  ".repeat(depth);
 
@@ -201,6 +215,9 @@ export function formatJsonTokenPretty(raw: string): string | null {
   let expectRoot = true;
 
   while (true) {
+    if (emittedChars > maxChars || stack.length > MAX_JSON_DEPTH) {
+      return null;
+    }
     skipWs();
 
     if (stack.length === 0) {
@@ -219,7 +236,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
         if (top.state === "start") {
           if (ch === 0x7d) {
             pos += 1;
-            out.push("}");
+            emit("}");
             stack.pop();
             if (stack.length > 0) {
               stack[stack.length - 1]!.state = "after_value";
@@ -230,7 +247,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
           if (key === null) {
             return null;
           }
-          out.push("\n", indent(stack.length), key);
+          emit("\n", indent(stack.length), key);
           top.hasItems = true;
           top.state = "after_key";
           continue;
@@ -240,7 +257,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
             return null;
           }
           pos += 1;
-          out.push(": ");
+          emit(": ");
           top.state = "after_colon";
           continue;
         }
@@ -253,7 +270,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
           if (ch === 0x7d) {
             pos += 1;
             stack.pop();
-            out.push("\n", indent(stack.length), "}");
+            emit("\n", indent(stack.length), "}");
             if (stack.length > 0) {
               stack[stack.length - 1]!.state = "after_value";
             }
@@ -266,7 +283,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
           if (key === null) {
             return null;
           }
-          out.push(",\n", indent(stack.length), key);
+          emit(",\n", indent(stack.length), key);
           top.state = "after_key";
           continue;
         }
@@ -276,14 +293,14 @@ export function formatJsonTokenPretty(raw: string): string | null {
         if (top.state === "start") {
           if (ch === 0x5d) {
             pos += 1;
-            out.push("]");
+            emit("]");
             stack.pop();
             if (stack.length > 0) {
               stack[stack.length - 1]!.state = "after_value";
             }
             continue;
           }
-          out.push("\n", indent(stack.length));
+          emit("\n", indent(stack.length));
           top.hasItems = true;
           // fall through to parse value
         } else if (top.state === "after_value") {
@@ -295,7 +312,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
           if (ch === 0x5d) {
             pos += 1;
             stack.pop();
-            out.push("\n", indent(stack.length), "]");
+            emit("\n", indent(stack.length), "]");
             if (stack.length > 0) {
               stack[stack.length - 1]!.state = "after_value";
             }
@@ -303,7 +320,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
           }
           return null;
         } else if (top.state === "after_comma") {
-          out.push(",\n", indent(stack.length));
+          emit(",\n", indent(stack.length));
           // fall through to parse value
         }
       }
@@ -316,13 +333,13 @@ export function formatJsonTokenPretty(raw: string): string | null {
     const ch = raw.charCodeAt(pos);
     if (ch === 0x7b) {
       pos += 1;
-      out.push("{");
+      emit("{");
       stack.push({ kind: "obj", state: "start", hasItems: false });
       continue;
     }
     if (ch === 0x5b) {
       pos += 1;
-      out.push("[");
+      emit("[");
       stack.push({ kind: "arr", state: "start", hasItems: false });
       continue;
     }
@@ -348,7 +365,7 @@ export function formatJsonTokenPretty(raw: string): string | null {
     if (token === null) {
       return null;
     }
-    out.push(token);
+    emit(token);
     if (stack.length > 0) {
       stack[stack.length - 1]!.state = "after_value";
     }
