@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { isPathInside } from "../core/permissions.js";
+import { findGitRoot, listProjectDirectories } from "../customize/sources.js";
 import { sanitizeText } from "./ui/width.js";
 
 export const MAX_INSTRUCTION_BYTES = 32 * 1_024;
@@ -31,24 +32,6 @@ interface Candidate {
 interface Section {
   source: string;
   content: string;
-}
-
-export function findGitRoot(directory: string): string | undefined {
-  let current = path.resolve(directory);
-  for (;;) {
-    if (existsSync(path.join(current, ".git"))) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return undefined;
-    current = parent;
-  }
-}
-
-function listDirectories(root: string, workspace: string): string[] {
-  const directories = [root];
-  for (const name of path.relative(root, workspace).split(path.sep).filter(Boolean)) {
-    directories.push(path.join(directories.at(-1)!, name));
-  }
-  return directories;
 }
 
 function readFileHead(filePath: string, maxBytes: number): Buffer {
@@ -133,7 +116,7 @@ export function loadInstructions(options: LoadInstructionsOptions): WorkspaceIns
     readCandidate(candidate, maxBytes, warnings);
   const userPath = path.join(homeDir, ".memoryharness", "AGENTS.md");
   const sections = [read({ source: USER_SOURCE, filePath: userPath, boundary: undefined })];
-  for (const directory of listDirectories(root, workspace)) {
+  for (const directory of listProjectDirectories(workspace)) {
     const readLocal = (name: string): Section | undefined => {
       const filePath = path.join(directory, name);
       const source = path.relative(root, filePath).split(path.sep).join("/");
