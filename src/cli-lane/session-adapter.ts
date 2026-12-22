@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokensByLength, withTtft } from "../api-lane/adapters/shared.js";
 import { isImageType, loadAll, type LoadMedia } from "../core/media-store.js";
+import { recordsOfKind } from "../core/session-store.js";
 import { renderNodesAsBranchText } from "../core/summarizer.js";
 import type {
   AdapterDelta,
@@ -10,6 +11,7 @@ import type {
   MediaBlock,
   ProviderAdapter,
   ProviderProfile,
+  SessionStore,
   ToolCall,
 } from "../core/types.js";
 import { isJsonObject, readText } from "./cli-runner.js";
@@ -18,6 +20,7 @@ import {
   VendorCliError,
   type VendorDriver,
   type VendorPart,
+  type VendorResume,
   type VendorSession,
   type VendorStep,
 } from "./vendor-session.js";
@@ -25,11 +28,12 @@ import {
 const MARKER_TYPE = "vendor_session";
 const DEFAULT_IDLE_CLOSE_MS = 600_000;
 
-interface SessionMarker {
+export interface SessionMarker {
   type: typeof MARKER_TYPE;
   vendor: string;
   sessionId: string;
   stepId: string;
+  messageId?: string;
 }
 
 interface LiveSession {
@@ -49,18 +53,39 @@ export interface VendorSessionAdapterOptions {
   driver: VendorDriver;
   profile: ProviderProfile;
   idleCloseMs?: number;
+  isLatestStep?: (marker: SessionMarker) => boolean;
 }
 
 type DeltaListener = (delta: AdapterDelta) => void;
 
-function readMarker(node: ContextNode, vendor: string): SessionMarker | undefined {
-  for (const block of node.rawProviderBlocks) {
-    if (!isJsonObject(block) || block["type"] !== MARKER_TYPE || block["vendor"] !== vendor) continue;
+function readMarker(
+  { rawProviderBlocks }: Pick<ContextNode, "rawProviderBlocks">,
+  vendor?: string,
+): SessionMarker | undefined {
+  for (const block of rawProviderBlocks) {
+    if (!isJsonObject(block) || block["type"] !== MARKER_TYPE) continue;
+    const owner = readText(block["vendor"]);
     const sessionId = readText(block["sessionId"]);
     const stepId = readText(block["stepId"]);
-    if (sessionId && stepId) return { type: MARKER_TYPE, vendor, sessionId, stepId };
+    if (!owner || !sessionId || !stepId || (vendor !== undefined && owner !== vendor)) continue;
+    const messageId = readText(block["messageId"]);
+    return { type: MARKER_TYPE, vendor: owner, sessionId, stepId, messageId };
   }
   return undefined;
+}
+
+export function createLatestStepCheck(store: SessionStore): (marker: SessionMarker) => boolean {
+  return ({ sessionId, stepId }) => {
+    const latest = recordsOfKind(store, "node_append").findLast(
+      (record) => readMarker(record)?.sessionId === sessionId,
+    );
+    if (!latest) return true;
+    const hasUndoneTurn = recordsOfKind(store, "rewind").some(
+      ({ laneId, fromSeq, direction }) =>
+        direction === "undo" && laneId === latest.laneId && fromSeq > latest.seq,
+    );
+    return readMarker(latest)!.stepId === stepId && !hasUndoneTurn;
+  };
 }
 
 function findAnchor(nodes: readonly ContextNode[], vendor: string): Anchor | undefined {
@@ -160,14 +185,17 @@ export class VendorSessionAdapter implements ProviderAdapter {
   readonly profile: ProviderProfile;
   private readonly driver: VendorDriver;
   private readonly idleCloseMs: number;
+  private readonly isLatestStep: (marker: SessionMarker) => boolean;
   private live: LiveSession[] = [];
   private idleTimer: NodeJS.Timeout | undefined;
 
-  constructor({ driver, profile, idleCloseMs = DEFAULT_IDLE_CLOSE_MS }: VendorSessionAdapterOptions) {
+  constructor(options: VendorSessionAdapterOptions) {
+    const { driver, profile } = options;
     this.driver = driver;
     this.profile = profile;
     this.provider = profile.provider;
-    this.idleCloseMs = idleCloseMs;
+    this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
+    this.isLatestStep = options.isLatestStep ?? (() => true);
   }
 
   formatRequest(params: Parameters<ProviderAdapter["formatRequest"]>[0]): AdapterRequest {
@@ -233,13 +261,17 @@ export class VendorSessionAdapter implements ProviderAdapter {
     const calls = node.irView.toolCalls ?? [];
     const prompt = describeTail(calls, tail, request.loadMedia);
     const current = this.live.find(({ stepId }) => stepId === marker.stepId);
+    const { sessionId, messageId } = marker;
+    const isRewound = current === undefined && !this.isLatestStep(marker);
+    if (isRewound && messageId === undefined) return this.runFresh(request, signal, onDelta);
+    const rewind = isRewound ? { isFork: true, atMessageId: messageId } : {};
     const trunk = this.findTrunk(request);
 
     if (request.forkNodeId === node.nodeId) {
       this.retain(trunk ? [trunk] : []);
       return this.runStep(
         request,
-        () => this.open(request, { sessionId: marker.sessionId, isFork: true }),
+        () => this.open(request, { sessionId, isFork: true, ...rewind }),
         (session) => session.prompt(prompt),
         signal,
         onDelta,
@@ -255,7 +287,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
     if (!isReusable) {
       return this.runStep(
         request,
-        () => this.open(request, { sessionId: marker.sessionId, isFork: false }),
+        () => this.open(request, { sessionId, isFork: false, ...rewind }),
         (session) => session.prompt(prompt),
         signal,
         onDelta,
@@ -276,7 +308,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
 
   private open(
     { modelId, effort, systemPrompt, tools }: AdapterRequest,
-    resume?: { sessionId: string; isFork: boolean },
+    resume?: VendorResume,
   ): Promise<VendorSession> {
     return this.driver.open({ modelId, effort, systemPrompt, tools, resume });
   }
@@ -332,7 +364,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
   private accept(
     request: AdapterRequest,
     session: VendorSession,
-    { text, toolCalls, stopReason, usage }: VendorStep,
+    { text, toolCalls, stopReason, usage, messageId }: VendorStep,
   ): AdapterResponse {
     const { requestId, modelId } = request;
     const { sessionId } = session;
@@ -341,6 +373,7 @@ export class VendorSessionAdapter implements ProviderAdapter {
       vendor: this.driver.binaryName,
       sessionId,
       stepId: randomUUID(),
+      ...(messageId === undefined ? {} : { messageId }),
     };
     this.live = this.live.filter((entry) => entry.session !== session);
     this.live.push({
