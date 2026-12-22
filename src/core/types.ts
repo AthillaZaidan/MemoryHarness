@@ -407,6 +407,30 @@ export interface EpochCompactRecord extends SessionRecordBase {
   summary: string;
 }
 
+export interface TurnStartRecord extends SessionRecordBase {
+  kind: "turn_start";
+  laneId: string;
+  turn: string;
+  text: string;
+  snapshotId?: string;
+}
+
+export interface TurnFinishRecord extends SessionRecordBase {
+  kind: "turn_finish";
+  laneId: string;
+  turn: string;
+  snapshotId?: string;
+}
+
+export interface RewindRecord extends SessionRecordBase {
+  kind: "rewind";
+  laneId: string;
+  turn: string;
+  direction: "undo" | "redo";
+  fromSeq: number;
+  toSeq: number;
+}
+
 export type SessionRecord =
   | SessionInitRecord
   | LaneCreateRecord
@@ -421,7 +445,10 @@ export type SessionRecord =
   | SnapshotRecord
   | ArtifactRegisterRecord
   | UsageRecord
-  | EpochCompactRecord;
+  | EpochCompactRecord
+  | TurnStartRecord
+  | TurnFinishRecord
+  | RewindRecord;
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
@@ -569,6 +596,7 @@ export interface Lane {
   warmth(now?: number): Warmth;
   runTurn(input: LaneTurnInput, signal?: AbortSignal): AsyncIterable<LaneEvent>;
   supportsMedia?(mediaType: string): boolean | Promise<boolean>;
+  reload?(): void;
   compactNow?(focus?: string): Promise<{ epochArtifactRef: string; summary: string } | null>;
   close?(): void;
 }
