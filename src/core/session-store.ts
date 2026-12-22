@@ -516,8 +516,11 @@ export function visibleRecords(store: SessionStore): readonly SessionRecord[] {
 }
 
 export function recordsOfLane(store: SessionStore, laneId: string): readonly SessionRecord[] {
-  if (store instanceof FileSessionStore) return store.getRecordsByLane(laneId);
-  return store.getRecords().filter((record) => "laneId" in record && record.laneId === laneId);
+  const records =
+    store instanceof FileSessionStore
+      ? store.getRecordsByLane(laneId)
+      : store.getRecords().filter((record) => "laneId" in record && record.laneId === laneId);
+  return withoutUndoneTurns(records, recordsOfKind(store, "rewind"));
 }
 
 export interface RepairResult {
