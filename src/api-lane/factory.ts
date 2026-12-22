@@ -59,6 +59,8 @@ type LaneTuning = Pick<
   | "maxRetries"
   | "retryBaseMs"
   | "maxStepsPerTurn"
+  | "endpoint"
+  | "getSteering"
 >;
 
 type ToolTuning = Pick<
@@ -314,6 +316,8 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     maxRetries: options.maxRetries,
     retryBaseMs: options.retryBaseMs,
     maxStepsPerTurn: options.maxStepsPerTurn,
+    endpoint: options.endpoint,
+    getSteering: options.getSteering,
     clock,
     interceptOutputBatch: (outputs) => spool.intercept(outputs),
     unfold: (args) => executeUnfold(artifacts, args),

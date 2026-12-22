@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { AnthropicAdapter } from "../src/api-lane/adapters/anthropic.js";
 import { CacheSimAdapter, type ScriptedResponderResult } from "../src/api-lane/adapters/cache-sim.js";
 import { createWiredApiLane, getSessionServices, type WiredApiLane, type WiredApiLaneOptions } from "../src/api-lane/factory.js";
 import { AllowAllPermissionPolicy } from "../src/core/permissions.js";
@@ -274,6 +275,33 @@ describe("non-git workspace", () => {
     expect(requests[0]!.systemPrompt).toBe("base\n\nUse tabs.");
     wire([], { store: wired.store, laneId: "plain", systemPrompt: "base", instructions: "  " });
     expect(records("lane_create").at(-1)!.systemPrompt).toBe("base");
+  });
+
+  test("records the endpoint once and delivers steering with the tool results", async () => {
+    const endpoint = "http://127.0.0.1:11434/v1";
+    const queued = ["also check b.txt", "/stats"];
+    const options = { endpoint, getSteering: () => queued.splice(0) };
+    wire([uses(["read_file", { path: "a.txt" }]), says("ok")], options);
+    await run();
+    expect(wired.lane.endpoint).toBe(endpoint);
+    expect(records("lane_create")[0]!.endpoint).toBe(endpoint);
+    expect(requests[1]!.nodes.at(-1)!.irView.text).toBe("also check b.txt");
+    await wired.store.close();
+    wire([], { endpoint: "http://elsewhere/v1" });
+    expect(wired.lane.endpoint).toBe(endpoint);
+  });
+
+  test("applies the adapter's one hour cache retention to the lane", () => {
+    const { store } = wire([]);
+    const permissions = new AllowAllPermissionPolicy();
+    const { lane } = createWiredApiLane({
+      projectRoot: root,
+      store,
+      permissions,
+      laneId: "long",
+      adapter: new AnthropicAdapter({ apiKey: "test", cacheRetention: "1h" }),
+    });
+    expect(lane.ttlMs).toBe(3_600_000);
   });
 
   test("honors a pricing table given after the services already exist", () => {
