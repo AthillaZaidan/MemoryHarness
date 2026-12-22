@@ -42,6 +42,10 @@ const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_MS = 500;
 const DEFAULT_MAX_STEPS_PER_TURN = 200;
 
+const UNFOLD_TURN_CAP_BYTES = 32 * 1024;
+const UNFOLD_NOTICE_BYTES = 256;
+const MAX_NOTICE_REF_BYTES = 80;
+
 const TRANSIENT_CODES: ReadonlySet<string> = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -194,7 +198,43 @@ function formatUnfold(result: UnfoldResult): string {
     ...(result.nextStartLine === undefined ? [] : [`nextStartLine=${result.nextStartLine}`]),
     ...(result.nextCharOffset === undefined ? [] : [`nextCharOffset=${result.nextCharOffset}`]),
   ].join(" | ");
-  return [header, result.content, ...(result.outline ? [result.outline] : [])].join("\n");
+  const { content, outline } = result;
+  return [header, content, ...(outline && !content.includes(outline) ? [outline] : [])].join("\n");
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return bytes.toString("utf8", 0, end);
+}
+
+class UnfoldBudget {
+  private remainingBytes = UNFOLD_TURN_CAP_BYTES;
+  private pendingCalls: number;
+
+  constructor(calls: number) {
+    this.pendingCalls = calls;
+  }
+
+  fit(result: ToolResult, ref: unknown): ToolResult {
+    this.pendingCalls -= 1;
+    const available = this.remainingBytes - this.pendingCalls * UNFOLD_NOTICE_BYTES;
+    const content = this.fitContent(result.content, String(ref), available);
+    this.remainingBytes -= Buffer.byteLength(content);
+    return { ...result, content };
+  }
+
+  private fitContent(content: string, ref: string, available: number): string {
+    if (Buffer.byteLength(content) <= available) return content;
+    if (this.remainingBytes === UNFOLD_TURN_CAP_BYTES) {
+      const notice = "\n[truncated at the turn output cap; continue from the last line shown]";
+      return `${truncateUtf8(content, available - Buffer.byteLength(notice))}${notice}`;
+    }
+    const label = truncateUtf8(ref, MAX_NOTICE_REF_BYTES);
+    return `[${label}] not shown: this turn reached its ${UNFOLD_TURN_CAP_BYTES / 1024} KB unfold cap. Repeat this unfold in a later turn.`;
+  }
 }
 
 function nodeText(node: ContextNode): string {
@@ -505,6 +545,7 @@ export class ApiLane implements Lane {
 
     const results = new Map<string, ToolResult>();
     const outputs: RawToolOutput[] = [];
+    const unfoldBudget = new UnfoldBudget(calls.filter(({ name }) => name === "unfold").length);
     for (const [index, call] of calls.entries()) {
       const decision = decisions[index]!;
       if (decision.kind === "reject") {
@@ -516,7 +557,7 @@ export class ApiLane implements Lane {
           isError: true,
         });
       } else if (call.name === "unfold") {
-        results.set(call.id, await this.runUnfold(call));
+        results.set(call.id, unfoldBudget.fit(await this.runUnfold(call), call.args["ref"]));
       } else {
         const { rawText, ...details } = await this.executeTool(call, signal);
         outputs.push({ ...details, toolUseId: call.id, toolName: call.name, content: rawText });

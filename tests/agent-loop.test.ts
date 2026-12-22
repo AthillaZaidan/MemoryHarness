@@ -227,6 +227,63 @@ describe("basic turns", () => {
     );
   });
 
+  test("bounds parallel unfold results to one turn cap without losing a call", async () => {
+    const calls = Array.from({ length: 6 }, (_, i) => call(`u${i}`, "unfold", { ref: `out_${i}` }));
+    const { lane, adapter } = makeLane([uses(...calls), {}], {
+      unfold: async ({ ref }) => ({
+        ref,
+        view: "text",
+        totalLines: 1,
+        totalChars: 1,
+        matched: true,
+        content: "é".repeat(5_000),
+      }),
+    });
+    await collect(lane);
+    const results = adapter.requests[1]!.nodes.at(-1)!.irView.toolResults!;
+    const bytes = results.reduce((sum, r) => sum + Buffer.byteLength(r.content), 0);
+    expect(bytes).toBeLessThanOrEqual(32 * 1024);
+    expect(results.map((r) => r.content.includes("not shown"))).toEqual([
+      false, false, false, true, true, true,
+    ]);
+    expect(results[5]!.content).toStartWith("[out_5]");
+  });
+
+  test("truncates a single oversized unfold on a character boundary", async () => {
+    const { lane, adapter } = makeLane([uses(call("u", "unfold", { ref: "out_1" })), {}], {
+      unfold: async ({ ref }) => ({
+        ref,
+        view: "text",
+        totalLines: 1,
+        totalChars: 1,
+        matched: true,
+        content: "é".repeat(40_000),
+      }),
+    });
+    await collect(lane);
+    const { content } = adapter.requests[1]!.nodes.at(-1)!.irView.toolResults![0]!;
+    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(32 * 1024);
+    expect(content).toContain("truncated at the turn output cap");
+    expect(content).not.toContain("\ufffd");
+  });
+
+  test("shows the no-match outline once", async () => {
+    const { lane, adapter } = makeLane([uses(call("u", "unfold", { ref: "out_1" })), {}], {
+      unfold: async ({ ref }) => ({
+        ref,
+        view: "text",
+        totalLines: 1,
+        totalChars: 1,
+        matched: false,
+        outline: "OUTLINE",
+        content: "no match for 'x'\nOUTLINE",
+      }),
+    });
+    await collect(lane);
+    const { content } = adapter.requests[1]!.nodes.at(-1)!.irView.toolResults![0]!;
+    expect(content.split("OUTLINE")).toHaveLength(2);
+  });
+
   test("hands a whole turn to the batch interceptor and survives its failure", async () => {
     const sizes: number[] = [];
     const reads = uses(
@@ -373,15 +430,19 @@ describe("branching", () => {
     const { lane } = makeLane([
       openBranch,
       async () => {
-        snapshots.failNext = true;
+        artifacts.failKind = "branch";
         return uses(call("d1", "discard", { reason: "r" }));
+      },
+      async () => {
+        artifacts.failKind = undefined;
+        return uses(call("c1", "read_file", { path: "a.txt" }));
       },
       uses(call("d2", "discard", { reason: "r" })),
       {},
     ]);
     const events = await collect(lane);
     expect(
-      events.some((e) => e.type === "tool_result" && e.toolResult.content.includes("snapshot failed")),
+      events.some((e) => e.type === "tool_result" && e.toolResult.content.includes("cannot write branch")),
     ).toBe(true);
     expect(exits()).toEqual(["discard"]);
   });

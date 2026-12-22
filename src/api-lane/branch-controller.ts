@@ -2,8 +2,13 @@ import {
   branchEntryText,
   ensureArtifactRecorded,
   ensureSnapshotRecorded,
+  recordsOfLane,
 } from "../core/session-store.js";
-import { renderNodesAsBranchText, summarizeBranchDeterministic } from "../core/summarizer.js";
+import {
+  renderNodesAsBranchText,
+  summarizeBranchDeterministic,
+  truncateText,
+} from "../core/summarizer.js";
 import {
   RENDERER_VERSION,
   totalInputTokens,
@@ -16,6 +21,7 @@ import {
   type NormalizedUsage,
   type SessionStore,
   type SnapshotDiffResult,
+  type SnapshotEntry,
   type SnapshotService,
   type ToolCall,
   type ToolResult,
@@ -28,6 +34,7 @@ export const DEFAULT_BRANCH_BUDGET: Readonly<BranchBudget> = Object.freeze({
   maxTokens: 40_000,
 });
 
+const MAX_FAILURE_CHARS = 300;
 const CONTROL_TOOLS: ReadonlySet<string> = new Set(["branch", "fold", "discard"]);
 
 export interface BranchControllerOptions {
@@ -147,6 +154,11 @@ function parseFoldSummary(args: Record<string, unknown>): BranchFoldSummary | un
 
 function parseNonEmptyText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function describeFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return truncateText(message.replace(/\s+/g, " ").trim(), MAX_FAILURE_CHARS).replace(/\.$/, "");
 }
 
 export function requestTokens(usage: NormalizedUsage): number {
@@ -416,11 +428,47 @@ export class BranchController {
     });
   }
 
+  private async captureExit(
+    branch: BranchState,
+  ): Promise<{ exitSnapshot?: SnapshotEntry; diff: SnapshotDiffResult }> {
+    const { entrySnapshotId } = branch;
+    let exitSnapshot: SnapshotEntry | undefined;
+    try {
+      exitSnapshot = await this.snapshots.capture("branch_exit");
+      const diff = await this.snapshots.diff(entrySnapshotId, exitSnapshot.snapshotId);
+      return { exitSnapshot, diff: { ...diff, caveats: [...diff.caveats] } };
+    } catch (error) {
+      return {
+        exitSnapshot,
+        diff: {
+          entrySnapshotId,
+          exitSnapshotId: exitSnapshot?.snapshotId ?? entrySnapshotId,
+          isGitRepo: exitSnapshot?.isGitRepo ?? false,
+          changedFiles: exitSnapshot
+            ? await this.listChangedNames(entrySnapshotId, exitSnapshot.snapshotId)
+            : [],
+          unknownChanges: true,
+          unifiedDiff: "",
+          caveats: [`Workspace changes could not be compared: ${describeFailure(error)}.`],
+        },
+      };
+    }
+  }
+
+  private async listChangedNames(entryId: string, exitId: string): Promise<string[]> {
+    try {
+      const { changedFiles } = await this.snapshots.diff(entryId, exitId, { namesOnly: true });
+      return changedFiles;
+    } catch {
+      return [];
+    }
+  }
+
   private async close(plan: ClosePlan): Promise<BranchCloseOutcome> {
     const branch = this.requireBranch();
     const nodes = this.branchNodes(branch);
-    const exitSnapshot = await this.snapshots.capture("branch_exit");
-    const diff = await this.snapshots.diff(branch.entrySnapshotId, exitSnapshot.snapshotId);
+    const { exitSnapshot, diff } = await this.captureExit(branch);
+    const exitSnapshotId = exitSnapshot?.snapshotId ?? branch.entrySnapshotId;
 
     const rendered = await this.artifacts.writeArtifact({
       kind: "branch",
@@ -432,14 +480,18 @@ export class BranchController {
     ensureArtifactRecorded(this.store, rendered);
     let diffRef = diff.diffArtifactRef;
     if (plan.savePatch && !diffRef && diff.unifiedDiff) {
-      const patch = await this.artifacts.writeArtifact({
-        kind: "patch",
-        view: "text",
-        refPrefix: "out",
-        content: diff.unifiedDiff,
-      });
-      ensureArtifactRecorded(this.store, patch);
-      diffRef = patch.ref;
+      try {
+        const patch = await this.artifacts.writeArtifact({
+          kind: "patch",
+          view: "text",
+          refPrefix: "out",
+          content: diff.unifiedDiff,
+        });
+        ensureArtifactRecorded(this.store, patch);
+        diffRef = patch.ref;
+      } catch (error) {
+        diff.caveats.push(`The branch patch could not be saved: ${describeFailure(error)}.`);
+      }
     }
 
     const notes = describeNotes(diff, plan.exit === "inline" ? [] : nodes);
@@ -459,14 +511,14 @@ export class BranchController {
       artifactRefs: diffRef ? [rendered.ref, diffRef] : [rendered.ref],
     };
 
-    ensureSnapshotRecorded(this.store, exitSnapshot);
+    if (exitSnapshot) ensureSnapshotRecorded(this.store, exitSnapshot);
     const trunkNode = this.appendResult(plan.parentId, toolResult, branch.branchId);
     this.store.append({
       kind: "branch_close",
       branchId: branch.branchId,
       laneId: branch.laneId,
       exit: plan.exit,
-      exitSnapshotId: exitSnapshot.snapshotId,
+      exitSnapshotId,
       diffArtifactRef: diffRef,
       renderedRef: rendered.ref,
       rendererVersion: RENDERER_VERSION,
@@ -489,8 +541,7 @@ export class BranchController {
 
   private restoreOpenBranch(): BranchState | null {
     let restored: BranchState | null = null;
-    for (const record of this.store.getRecords()) {
-      if (!("laneId" in record) || record.laneId !== this.tree.laneId) continue;
+    for (const record of recordsOfLane(this.store, this.tree.laneId)) {
       if (record.kind === "branch_open") {
         const { branchId, laneId, forkNodeId, forkToolUseId, goal } = record;
         restored = {

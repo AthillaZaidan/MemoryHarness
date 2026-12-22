@@ -270,10 +270,46 @@ describe("durability", () => {
 
   test("a failed close leaves the branch open and retryable", async () => {
     await enterBranch();
-    snapshots.failNext = true;
-    await expect(branches.discard("no")).rejects.toThrow("snapshot failed");
+    artifacts.failKind = "branch";
+    await expect(branches.discard("no")).rejects.toThrow("cannot write branch");
     expect(branches.activeBranch?.branchId).toBe("br_1");
+    artifacts.failKind = undefined;
     expect((await branches.discard("no")).exit).toBe("discard");
+  });
+
+  test("closes with unknown changes when the exit snapshot cannot be captured", async () => {
+    await enterBranch();
+    snapshots.failNext = true;
+    const { toolResult } = await branches.discard("no");
+    expect(toolResult.content).toContain("could not be compared: snapshot failed.");
+    expect(toolResult.content).toContain("Other file changes are unknown.");
+    expect(branches.activeBranch).toBeNull();
+    expect(closeRecord().exitSnapshotId).toBe("snap_1");
+  });
+
+  test("falls back to file names, then to unknown, when the diff is too large", async () => {
+    snapshots.changedFiles = ["big.bin"];
+    snapshots.failFullDiff = true;
+    await enterBranch();
+    const named = await branches.autoFold("end_turn");
+    expect(named.filesChanged).toEqual(["big.bin"]);
+    expect(named.toolResult.content).toContain("maxBuffer");
+    expect(closeRecord().exitSnapshotId).toBe("snap_2");
+
+    snapshots.failNamesDiff = true;
+    await enterBranch();
+    const unknown = await branches.autoFold("end_turn");
+    expect(unknown.filesChanged).toEqual([]);
+    expect(unknown.toolResult.content).toContain("NOT reverted):\nunknown");
+  });
+
+  test("closes with a caveat when the patch cannot be stored", async () => {
+    await enterBranch();
+    snapshots.unifiedDiff = "patch";
+    artifacts.failKind = "patch";
+    const outcome = await branches.discard("no");
+    expect(outcome.diffArtifactRef).toBeUndefined();
+    expect(outcome.toolResult.content).toContain("could not be saved: cannot write patch.");
   });
 
   test("restores an open branch as paused after a restart", async () => {

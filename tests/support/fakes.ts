@@ -22,6 +22,7 @@ const PREFIX: Record<ArtifactKind, "out" | "br" | "cap" | "ep"> = {
 
 export class FakeArtifactStore implements ArtifactStore {
   readonly contents = new Map<string, string>();
+  failKind: ArtifactKind | undefined;
   private readonly entries = new Map<string, ArtifactEntry>();
   private readonly store: SessionStore | undefined;
 
@@ -35,6 +36,7 @@ export class FakeArtifactStore implements ArtifactStore {
   }
 
   async writeArtifact(options: WriteArtifactOptions): Promise<ArtifactEntry> {
+    if (options.kind === this.failKind) throw new Error(`cannot write ${options.kind}`);
     const prefix = options.refPrefix ?? PREFIX[options.kind];
     const count = [...this.entries.keys()].filter((ref) => ref.startsWith(`${prefix}_`)).length;
     const ref = `${prefix}_${count + 1}`;
@@ -85,6 +87,8 @@ export class FakeSnapshotService implements SnapshotService {
   unifiedDiff = "";
   unknownChanges = false;
   failNext = false;
+  failFullDiff = false;
+  failNamesDiff = false;
   private counter = 0;
 
   async capture(): Promise<SnapshotEntry> {
@@ -96,7 +100,14 @@ export class FakeSnapshotService implements SnapshotService {
     return { snapshotId: `snap_${this.counter}`, isGitRepo: true, treeSha: `tree${this.counter}` };
   }
 
-  async diff(entrySnapshotId: string, exitSnapshotId: string): Promise<SnapshotDiffResult> {
+  async diff(
+    entrySnapshotId: string,
+    exitSnapshotId: string,
+    options: { namesOnly?: boolean } = {},
+  ): Promise<SnapshotDiffResult> {
+    if (options.namesOnly ? this.failNamesDiff : this.failFullDiff) {
+      throw new Error("stdout maxBuffer length exceeded");
+    }
     return {
       entrySnapshotId,
       exitSnapshotId,
