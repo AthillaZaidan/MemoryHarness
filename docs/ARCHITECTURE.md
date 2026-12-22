@@ -388,10 +388,8 @@ export interface Lane {
 
 - **Shared `turn_event` logging:** Both `ApiLane` and `CliLane` emit `turn_event` records into `session.jsonl` on every user prompt, assistant text, tool call, tool result, and turn end, ensuring cross-CLI switches have complete context.
 - **`ApiLane`:** Implements `Lane` and composes `NodeTree`, `OutputInterceptor`, `BranchController`, and one provider adapter (`anthropic`, `gemini`, `openai-compat`, or `cache-sim`).
-- **`CliLane`:** Implements `Lane` using official CLI subprocesses resolved via `PATH` (with optional config/env binary override):
-  - **`ClaudeCliLane`:** Invokes `claude` with `-p --output-format stream-json --resume <id> --model <model> --settings <json>` and an explicit permission mode (never `--dangerously-skip-permissions` by default).
-  - **`AgyCliLane`:** Invokes `agy` with `-p --output-format stream-json --resume <id> --model <model> --settings <json>` and an explicit permission mode (never `--dangerously-skip-permissions` by default). (Google retired AI Pro/Ultra/free tiers from `gemini` CLI on June 18, 2026 in favor of `agy` CLI.)
-  - **CLI artifact access:** Passes `--add-dir <sessionDir>/outputs --add-dir <sessionDir>/branches` (strictly those two directories, never `session.jsonl` or `git-objects/`). Neither CLI lane parses or rewrites vendor private transcript files. Optional CLI-side offload hooks (`PostToolUse.updatedToolOutput` / `overwriteResult`) and an `unfold` MCP server bridge are documented in `src/cli-lane/hooks-mcp.md`.
+- **CLI lanes:** `claude-cli` and `agy-cli` are `ApiLane`s whose adapter is a `VendorSessionAdapter`. It drives a persistent vendor process (`claude -p` with bidirectional `stream-json`, or `agy acp`) and serves the harness tools to it over a local, token-protected MCP server. Each vendor step becomes one `AdapterResponse`; tool calls stay open until `ApiLane` returns their results. Branches are vendor session forks. Assistant nodes carry a `vendor_session` marker in `rawProviderBlocks`, which decides between continuing a live session, resuming, forking, or starting over from a rendered transcript. See [CLI_INTEGRATION.md](CLI_INTEGRATION.md).
+- **Legacy `CliLane`:** `ClaudeCliLane` and `AgyCliLane` run one vendor process per turn with the vendor's own tools. They only serve sessions whose `lane_create` record has `laneKind: "cli"`.
 
 ### Deterministic `CapsuleCompiler` & `compileDelta(sinceSeq)`
 
