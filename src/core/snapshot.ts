@@ -204,6 +204,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
         changedFiles: rec.changedFiles,
         nonGitBackups: rec.nonGitBackups,
       };
+      if (rec.unknownChanges) this.unknownSnapshots.add(rec.snapshotId);
       if (!this.snapshots.has(entry.snapshotId)) {
         this.snapshotOrder.push(entry.snapshotId);
       }
@@ -516,11 +517,34 @@ export class WorkspaceSnapshotService implements SnapshotService {
     return entry;
   }
 
-  /**
-   * Marks a non-git snapshot window as having unknown changes (e.g. after a CLI turn).
-   */
-  markUnknownChanges(snapshotId: string): void {
-    this.unknownSnapshots.add(snapshotId);
+  markUnknownChanges(snapshotId?: string): void {
+    if (this.isGitRepo) return;
+    const latestId = this.snapshotOrder.at(-1);
+    const markedId = snapshotId ?? latestId ?? this.appendNonGitSnapshot().snapshotId;
+    if (!this.snapshots.has(markedId)) throw new Error(`Unknown snapshotId: "${markedId}"`);
+    if (this.unknownSnapshots.has(markedId)) return;
+    this.unknownSnapshots.add(markedId);
+    this.persistNonGitSnapshot(markedId);
+    if (latestId !== undefined && latestId !== markedId) this.persistNonGitSnapshot(latestId);
+  }
+
+  private appendNonGitSnapshot(): SnapshotEntry {
+    const snapshotId = this.nextSnapshotId();
+    this.snapshotOrder.push(snapshotId);
+    return this.persistNonGitSnapshot(snapshotId);
+  }
+
+  private persistNonGitSnapshot(snapshotId: string): SnapshotEntry {
+    const backups = this.getNonGitBackups(snapshotId);
+    const entry: SnapshotEntry = {
+      snapshotId,
+      isGitRepo: false,
+      ...(backups.length > 0 ? { nonGitBackups: backups } : {}),
+      ...(this.unknownSnapshots.has(snapshotId) ? { unknownChanges: true } : {}),
+    };
+    this.store.append({ kind: "snapshot_record", ...entry });
+    this.snapshots.set(snapshotId, entry);
+    return entry;
   }
 
   getNonGitBackups(snapshotId: string): SnapshotNonGitEntry[] {
@@ -532,9 +556,8 @@ export class WorkspaceSnapshotService implements SnapshotService {
   }
 
   async capture(_label: string): Promise<SnapshotEntry> {
-    const snapshotId = this.nextSnapshotId();
-
     if (this.isGitRepo) {
+      const snapshotId = this.nextSnapshotId();
       const { treeSha, caveats } = this.captureGitTree();
       const rec = this.store.append({
         kind: "snapshot_record",
@@ -553,22 +576,7 @@ export class WorkspaceSnapshotService implements SnapshotService {
       return entry;
     }
 
-    // Non-git fallback: persist snapshot marker (backups attach to their window snapshotId).
-    const backups = this.getNonGitBackups(snapshotId);
-    const rec = this.store.append({
-      kind: "snapshot_record",
-      snapshotId,
-      isGitRepo: false,
-      ...(backups.length > 0 ? { nonGitBackups: backups } : {}),
-    });
-    const entry: SnapshotEntry = {
-      snapshotId: rec.snapshotId,
-      isGitRepo: false,
-      ...(rec.nonGitBackups !== undefined ? { nonGitBackups: rec.nonGitBackups } : {}),
-    };
-    this.snapshots.set(snapshotId, entry);
-    this.snapshotOrder.push(snapshotId);
-    return entry;
+    return this.appendNonGitSnapshot();
   }
 
   private collectNonGitChanges(entrySnapshotId: string, exitSnapshotId: string): {

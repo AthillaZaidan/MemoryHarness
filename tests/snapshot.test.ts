@@ -409,4 +409,48 @@ describe("WorkspaceSnapshotService (non-git)", () => {
     snapshots.markUnknownChanges(s3.snapshotId);
     expect(await snapshots.listChangedFiles(s3.snapshotId)).toBe("unknown");
   });
+
+  test("persists the unknown changes flag across restarts", async () => {
+    const workDir = createTempDir("mh-unknown-work-");
+    const store = createMockStore(createTempDir("mh-unknown-sess-"), workDir);
+    const service = new WorkspaceSnapshotService({ store });
+    const entry = await service.capture("entry");
+    service.recordNonGitBeforeEdit(entry.snapshotId, "a.txt");
+    service.markUnknownChanges();
+    service.markUnknownChanges();
+    expect(store.getRecords()).toHaveLength(2);
+    expect(store.getRecords().at(-1)).toMatchObject({
+      kind: "snapshot_record",
+      snapshotId: entry.snapshotId,
+      unknownChanges: true,
+      nonGitBackups: [{ relPath: "a.txt", status: "absent" }],
+    });
+    store.append({ kind: "snapshot_record", snapshotId: entry.snapshotId, isGitRepo: false });
+
+    const restarted = new WorkspaceSnapshotService({ store });
+    expect(await restarted.listChangedFiles(entry.snapshotId)).toBe("unknown");
+    const exit = await restarted.capture("exit");
+    const ids = [entry.snapshotId, exit.snapshotId] as const;
+    expect((await restarted.diff(...ids)).unknownChanges).toBe(true);
+    expect((await restarted.diff(...ids, { namesOnly: true })).unknownChanges).toBe(true);
+    expect(await restarted.listChangedFiles(exit.snapshotId)).toEqual([]);
+
+    restarted.markUnknownChanges(exit.snapshotId);
+    const last = await restarted.capture("last");
+    expect(await restarted.listChangedFiles(last.snapshotId)).toEqual([]);
+  });
+
+  test("marks without a prior capture and keeps the latest window last", async () => {
+    const store = createMockStore(createTempDir("mh-mark-sess-"), createTempDir("mh-mark-work-"));
+    const service = new WorkspaceSnapshotService({ store });
+    service.markUnknownChanges();
+    expect(store.getRecords().at(-1)).toMatchObject({ snapshotId: "snap_1", unknownChanges: true });
+    await service.capture("second");
+    const third = await service.capture("third");
+    service.markUnknownChanges("snap_2");
+    expect(store.getRecords().at(-1)).toMatchObject({ snapshotId: third.snapshotId });
+    expect(await service.listChangedFiles("snap_2")).toBe("unknown");
+    expect(await service.listChangedFiles(third.snapshotId)).toEqual([]);
+    expect(() => service.markUnknownChanges("snap_99")).toThrow("Unknown snapshotId");
+  });
 });
