@@ -22,6 +22,7 @@ export interface NormalizedUsage {
   cacheWrite: number;
   cacheRead: number;
   outputTokens: number;
+  contextTokens?: number;
   ttftMs?: number;
   raw?: unknown;
 }
@@ -365,6 +366,7 @@ export interface UsageRecord extends SessionRecordBase {
   cacheWrite: number;
   cacheRead: number;
   outputTokens: number;
+  contextTokens?: number;
   ttftMs: number;
   costUsd: number;
   avoidableMissTokens: number;
