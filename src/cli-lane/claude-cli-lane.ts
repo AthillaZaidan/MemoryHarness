@@ -92,7 +92,7 @@ export class ClaudeStreamParser implements CliStreamParser {
     }
     this.summary.usage = usage;
     if (typeof message["total_cost_usd"] === "number") {
-      this.summary.costUsd = message["total_cost_usd"];
+      this.summary.cumulativeCostUsd = message["total_cost_usd"];
     }
     const subtype = readText(message["subtype"]) ?? "success";
     const ok = message["is_error"] !== true && subtype === "success";

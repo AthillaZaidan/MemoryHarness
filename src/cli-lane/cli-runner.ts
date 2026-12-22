@@ -17,6 +17,7 @@ import {
   type ToolCall,
   type ToolResult,
   type TurnEventRecord,
+  type UsageRecord,
   type Warmth,
 } from "../core/types.js";
 
@@ -267,7 +268,7 @@ export interface CliTurnSummary {
   sessionId?: string;
   usage?: NormalizedUsage;
   contextTokens?: number;
-  costUsd?: number;
+  cumulativeCostUsd?: number;
   result?: { ok: true } | { ok: false; message: string };
 }
 
@@ -317,6 +318,7 @@ export abstract class CliLane implements Lane {
   private readonly store: SessionStore;
   private readonly clock: Clock;
   private readonly telemetry: TelemetryTracker;
+  private readonly cumulativeCostBySession = new Map<string, number>();
   private running = false;
 
   protected constructor(options: CliLaneOptions, binaryName: string, provider: string) {
@@ -332,6 +334,7 @@ export abstract class CliLane implements Lane {
     this.ttlMs = config.ttlMs;
     this.contextBudgetTokens = config.contextBudgetTokens;
     for (const record of this.store.getRecords()) {
+      if (record.kind === "usage_record") this.restoreCumulativeCost(record);
       if (record.kind !== "lane_update" || record.laneId !== this.id) continue;
       this.vendorSessionId = record.vendorSessionId;
       this.lastSeenSeq = record.lastSeenSeq;
@@ -367,7 +370,7 @@ export abstract class CliLane implements Lane {
         };
       }
       const summary = parser.finish();
-      if (summary.usage) yield this.recordUsage(summary.usage, summary.costUsd);
+      if (summary.usage) yield this.recordUsage(summary.usage, summary);
       yield* this.reportTampering();
       if (failure) yield { type: "error", retryable: false, ...failure };
 
@@ -582,8 +585,29 @@ export abstract class CliLane implements Lane {
     return this.store.append({ kind: "turn_event", laneId: this.id, turnId, ...event });
   }
 
-  private recordUsage(usage: NormalizedUsage, reportedCostUsd: number | undefined): LaneEvent {
+  private restoreCumulativeCost(record: UsageRecord & { raw?: unknown }): void {
+    if (!isJsonObject(record.raw)) return;
+    const sessionId = readText(record.raw["session_id"]);
+    const total = readCount(record.raw["total_cost_usd"]);
+    if (sessionId && total > 0) this.cumulativeCostBySession.set(sessionId, total);
+  }
+
+  private takeMarginalCost(sessionId: string, currentTotal: number): number {
+    const previousTotal = this.cumulativeCostBySession.get(sessionId) ?? 0;
+    if (currentTotal > 0) this.cumulativeCostBySession.set(sessionId, currentTotal);
+    return currentTotal < previousTotal ? currentTotal : currentTotal - previousTotal;
+  }
+
+  private recordUsage(
+    usage: NormalizedUsage,
+    { sessionId, cumulativeCostUsd }: CliTurnSummary,
+  ): LaneEvent {
     const { provider, modelId } = this;
+    const vendorSessionId = sessionId ?? this.vendorSessionId;
+    const reportedCostUsd =
+      cumulativeCostUsd === undefined || vendorSessionId === undefined
+        ? cumulativeCostUsd
+        : this.takeMarginalCost(vendorSessionId, cumulativeCostUsd);
     const priced = this.telemetry.getPricingEntry(modelId, provider) !== undefined;
     const costUsd =
       reportedCostUsd ?? (priced ? this.telemetry.computeCostUsd(modelId, usage, { provider }) : 0);
@@ -600,6 +624,15 @@ export abstract class CliLane implements Lane {
       ttftMs: usage.ttftMs ?? 0,
       costUsd,
       avoidableMissTokens: 0,
+      ...(cumulativeCostUsd === undefined
+        ? {}
+        : {
+            raw: {
+              ...(isJsonObject(usage.raw) ? usage.raw : {}),
+              session_id: vendorSessionId,
+              total_cost_usd: cumulativeCostUsd,
+            },
+          }),
     });
     return { type: "usage", usage, costUsd, avoidableMissTokens: 0 };
   }

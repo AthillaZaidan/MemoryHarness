@@ -632,3 +632,55 @@ test("unauthenticated cli output terminates immediately with cli_auth_required",
   expect(calls[0]!.killed.length).toBeGreaterThan(0);
   expect(records("lane_update")).toHaveLength(0);
 });
+
+const claudeCostTurn = (totalCostUsd: number, sessionId = "sess-claude"): JsonObject[] => {
+  const messages = claudeTurn(sessionId);
+  return [...messages.slice(0, -1), { ...messages.at(-1)!, total_cost_usd: totalCostUsd }];
+};
+
+describe("claude marginal cost", () => {
+  const costs = () => records("usage_record").map((record) => record.costUsd);
+
+  test("records only the delta of the cumulative vendor total", async () => {
+    const { lane } = makeLane("claude", [
+      { messages: claudeCostTurn(0.1276) },
+      { messages: claudeCostTurn(0.1325) },
+    ]);
+    await collect(lane);
+    const events = await collect(lane);
+    expect(costs()[0]).toBeCloseTo(0.1276, 9);
+    expect(costs()[1]).toBeCloseTo(0.0049, 9);
+    const usage = events.find((event) => event.type === "usage");
+    expect(usage?.type === "usage" && usage.costUsd).toBeCloseTo(0.0049, 9);
+  });
+
+  test("restores the cumulative baseline after a restart", async () => {
+    await collect(makeLane("claude", [{ messages: claudeCostTurn(0.1276) }]).lane);
+    await store.close();
+    store = openStore();
+    artifacts = new FileArtifactStore(store);
+    await collect(makeLane("claude", [{ messages: claudeCostTurn(0.1325) }]).lane);
+    expect(costs()[1]).toBeCloseTo(0.0049, 9);
+  });
+
+  test("treats a smaller total or a different session as a new baseline", async () => {
+    const { lane } = makeLane("claude", [
+      { messages: claudeCostTurn(0.5) },
+      { messages: claudeCostTurn(0.2) },
+      { messages: claudeCostTurn(0.3) },
+      { messages: claudeCostTurn(0.4, "sess-other") },
+    ]);
+    for (let turn = 0; turn < 4; turn += 1) await collect(lane);
+    [0.5, 0.2, 0.1, 0.4].forEach((cost, index) => expect(costs()[index]).toBeCloseTo(cost, 9));
+  });
+
+  test("a zero-cost startup failure does not reset the baseline", async () => {
+    const { lane } = makeLane("claude", [
+      { messages: claudeCostTurn(0.5) },
+      { messages: claudeCostTurn(0) },
+      { messages: claudeCostTurn(0.6) },
+    ]);
+    for (let turn = 0; turn < 3; turn += 1) await collect(lane);
+    [0.5, 0, 0.1].forEach((cost, index) => expect(costs()[index]).toBeCloseTo(cost, 9));
+  });
+});
