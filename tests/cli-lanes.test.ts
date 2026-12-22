@@ -635,17 +635,48 @@ test("claude captures ttft_ms from result events", async () => {
   expect(usageEvent?.type === "usage" ? usageEvent.usage.ttftMs : undefined).toBe(1162);
 });
 
-test("unauthenticated cli output terminates immediately with cli_auth_required", async () => {
-  const { lane, calls } = makeLane("agy", [
-    {
-      messages: ["Authentication required. Please visit the URL to log in:"],
-      hang: true,
-    },
-  ]);
-  const events = await collect(lane, { text: "halo" });
-  expect(errorCodes(events)).toContain("cli_auth_required");
-  expect(calls[0]!.killed.length).toBeGreaterThan(0);
-  expect(records("lane_update")).toHaveLength(0);
+describe("authentication detection", () => {
+  const notice = "Authentication required. Please visit the URL to log in:";
+
+  test.each([
+    ["stdout", { messages: [notice] }],
+    ["stderr", { stderr: notice }],
+  ] as const)("a silent sign-in prompt on %s stops the process", async (_, output) => {
+    const { lane, calls } = makeLane("agy", [{ ...output, hang: true } as Script], {
+      authSilenceMs: 20,
+    });
+    const events = await collect(lane, { text: "halo" });
+    expect(errorCodes(events)).toEqual(["cli_auth_required"]);
+    expect(calls[0]!.killed.length).toBeGreaterThan(0);
+    expect(records("lane_update")).toHaveLength(0);
+  });
+
+  test("a non-zero exit after a sign-in notice asks for authentication", async () => {
+    const { lane } = makeLane("claude", [{ stderr: notice, exitCode: 1 }]);
+    expect(errorCodes(await collect(lane))).toEqual(["cli_auth_required"]);
+  });
+
+  test("a healthy turn survives the same notice from an mcp server", async () => {
+    const { spawnImpl, calls } = scriptSpawn([{ hang: true }]);
+    const { lane } = makeLane("claude", [], {
+      authSilenceMs: 20,
+      spawnImpl: ((command, args, options) => {
+        const child = spawnImpl(command, args, options) as FakeChild;
+        const [init, ...rest] = claudeTurn();
+        child.stderr.write("mcp server linear: Authentication required\n");
+        child.stdout.write(`${JSON.stringify(init)}\n`);
+        setTimeout(() => {
+          for (const message of rest) child.stdout.write(`${JSON.stringify(message)}\n`);
+          child.exit(0, null);
+        }, 60);
+        return child;
+      }) satisfies SpawnImpl,
+    });
+    const events = await collect(lane);
+    expect(errorCodes(events)).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ stopReason: "end_turn" });
+    expect(calls[0]!.killed).toEqual([]);
+  });
 });
 
 const claudeCostTurn = (totalCostUsd: number, sessionId = "sess-claude"): JsonObject[] => {

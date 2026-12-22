@@ -26,6 +26,7 @@ const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
 const STDERR_TAIL_CHARS = 2_000;
 const EXIT_DRAIN_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
+const DEFAULT_AUTH_SILENCE_MS = 20_000;
 const AUTH_REQUIRED_RE = /Authentication required/i;
 
 export type JsonObject = Record<string, unknown>;
@@ -149,6 +150,7 @@ export interface CliProcessOptions {
   stdinText: string;
   signal?: AbortSignal;
   spawnImpl?: SpawnImpl;
+  authSilenceMs?: number;
 }
 
 export interface CliProcessOutcome {
@@ -173,13 +175,17 @@ export async function* streamCliProcess(
   let pending = "";
   let stderrTail = "";
   let ignoredLines = 0;
-  let authRequired = false;
+  let jsonLines = 0;
+  let authMentioned = false;
+  let authStalled = false;
+  let authTimer: NodeJS.Timeout | undefined;
   let ended: Pick<CliProcessOutcome, "exitCode" | "signal" | "spawnError"> | undefined;
   let wake = (): void => {};
   let drainTimer: NodeJS.Timeout | undefined;
 
   const end = (outcome: NonNullable<typeof ended>): void => {
     clearTimeout(drainTimer);
+    clearTimeout(authTimer);
     if (ended) return;
     ended = outcome;
     if (pending) lines.push(pending);
@@ -201,6 +207,20 @@ export async function* streamCliProcess(
     }, KILL_GRACE_MS).unref();
   };
 
+  const watchAuthSilence = (): void => {
+    authTimer = setTimeout(() => {
+      if (ended || jsonLines > 0) return;
+      if (lines.length > 0) return watchAuthSilence();
+      authStalled = true;
+      terminate();
+    }, options.authSilenceMs ?? DEFAULT_AUTH_SILENCE_MS);
+  };
+  const noteAuthMention = (text: string): void => {
+    if (authMentioned || !AUTH_REQUIRED_RE.test(text)) return;
+    authMentioned = true;
+    if (jsonLines === 0) watchAuthSilence();
+  };
+
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
     if (ended) return;
@@ -212,10 +232,7 @@ export async function* streamCliProcess(
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
     stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
-    if (!authRequired && AUTH_REQUIRED_RE.test(stderrTail)) {
-      authRequired = true;
-      terminate();
-    }
+    noteAuthMention(stderrTail);
   });
   child.on("error", (spawnError) => end({ exitCode: null, signal: null, spawnError }));
   child.on("exit", (exitCode, signal) => {
@@ -232,16 +249,16 @@ export async function* streamCliProcess(
       for (let line = lines.shift(); line !== undefined; line = lines.shift()) {
         if (!line.trim()) continue;
         const message = parseNdjsonLine(line);
-        if (message) yield message;
-        else {
+        if (message) {
+          jsonLines += 1;
+          yield message;
+        } else {
           ignoredLines += 1;
-          if (!authRequired && AUTH_REQUIRED_RE.test(line)) {
-            authRequired = true;
-            terminate();
-          }
+          noteAuthMention(line);
         }
       }
       if (ended) {
+        const authRequired = authStalled || (authMentioned && ended.exitCode !== 0);
         return {
           ...ended,
           stderrTail: stderrTail.trim(),
@@ -254,6 +271,7 @@ export async function* streamCliProcess(
       });
     }
   } finally {
+    clearTimeout(authTimer);
     options.signal?.removeEventListener("abort", terminate);
     terminate();
   }
@@ -294,6 +312,7 @@ export interface CliLaneOptions {
   env?: NodeJS.ProcessEnv;
   clock?: Clock;
   spawnImpl?: SpawnImpl;
+  authSilenceMs?: number;
 }
 
 interface TurnFailure {
@@ -458,6 +477,7 @@ export abstract class CliLane implements Lane {
       env: this.options.env ?? process.env,
       signal,
       spawnImpl: this.options.spawnImpl,
+      authSilenceMs: this.options.authSilenceMs,
     });
     try {
       for (;;) {
@@ -499,13 +519,13 @@ export abstract class CliLane implements Lane {
   ): TurnFailure | undefined {
     const { binaryName } = this;
     const detail = outcome.stderrTail ? `: ${outcome.stderrTail}` : "";
+    if (signal?.aborted) return { message: `${binaryName} was interrupted`, code: "aborted" };
     if (outcome.authRequired) {
       return {
-        message: `${binaryName} requires authentication. Run "${binaryName}" once interactively to sign in.`,
+        message: `${binaryName} requires authentication. Run "${binaryName}" once interactively to sign in${detail}`,
         code: "cli_auth_required",
       };
     }
-    if (signal?.aborted) return { message: `${binaryName} was interrupted`, code: "aborted" };
     if (outcome.spawnError) {
       return {
         message: `Could not start ${binaryName}: ${outcome.spawnError.message}`,
