@@ -50,6 +50,10 @@ function findActiveLane(records: readonly SessionRecord[]) {
   return created.find(({ laneId }) => laneId === activeId) ?? created[0];
 }
 
+function isAgentSession([first]: readonly SessionRecord[]): boolean {
+  return first?.kind === "session_init" && first.parentSessionId !== undefined;
+}
+
 export function summarizeSession(
   sessionId: string,
   all: readonly SessionRecord[],
@@ -84,7 +88,8 @@ export function listSessions({ projectRoot, baseDir }: SessionScanOptions): Sess
   return names
     .flatMap((name) => {
       try {
-        return [summarizeSession(name, readSessionRecords(path.join(projectDir, name)))];
+        const records = readSessionRecords(path.join(projectDir, name));
+        return isAgentSession(records) ? [] : [summarizeSession(name, records)];
       } catch {
         return [];
       }
