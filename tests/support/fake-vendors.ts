@@ -91,6 +91,7 @@ export abstract class FakeVendor {
   readonly spawns: string[][] = [];
   readonly environments: NodeJS.ProcessEnv[] = [];
   readonly sessions = new Set<string>();
+  readonly messageIds = new Set<string>();
   readonly spawnImpl: SpawnImpl = (_command, args, options) => {
     this.spawns.push(args);
     this.environments.push(options.env);
@@ -125,7 +126,7 @@ class FakeClaudeChild extends FakeChild {
   private readonly server: { url: string; authorization: string };
   private readonly queued: string[] = [];
   private isBusy = false;
-  private readonly isRejected: boolean = false;
+  private isRejected = false;
 
   constructor(vendor: FakeClaude, args: string[], env: NodeJS.ProcessEnv) {
     super();
@@ -144,10 +145,11 @@ class FakeClaudeChild extends FakeChild {
         env["MH_MCP_TOKEN"]!,
       ),
     };
+    const resumeAt = this.option("--resume-session-at");
     if (resumed && !vendor.sessions.has(resumed)) {
-      this.isRejected = true;
-      this.stderr.write(`No conversation found with session ID: ${resumed}\n`);
-      setTimeout(() => this.exit(1), 1);
+      this.reject(`No conversation found with session ID: ${resumed}`);
+    } else if (resumeAt && !vendor.messageIds.has(resumeAt)) {
+      this.reject(`No message found with message.uuid of: ${resumeAt}`);
     }
   }
 
@@ -157,9 +159,21 @@ class FakeClaudeChild extends FakeChild {
     if (!this.isBusy && !this.isRejected) void this.runTurn();
   }
 
+  private reject(reason: string): void {
+    this.isRejected = true;
+    this.stderr.write(`${reason}\n`);
+    setTimeout(() => this.exit(1), 1);
+  }
+
   private option(name: string): string | undefined {
     const index = this.args.indexOf(name);
     return index === -1 ? undefined : this.args[index + 1];
+  }
+
+  private emitAssistant(block: JsonObject): void {
+    const uuid = randomUUID();
+    this.vendor.messageIds.add(uuid);
+    this.emitMessage({ type: "assistant", uuid, message: { content: [block] } });
   }
 
   private emitMessage(message: JsonObject): void {
@@ -221,11 +235,10 @@ class FakeClaudeChild extends FakeChild {
     event({ type: "message_start", message: { id: "msg", usage } });
     if (text) {
       event({ type: "content_block_delta", delta: { type: "text_delta", text } });
-      this.emitMessage({ type: "assistant", message: { content: [{ type: "text", text }] } });
+      this.emitAssistant({ type: "text", text });
     }
     for (const { id, name, args } of calls) {
-      const block = { type: "tool_use", id, name: `mcp__mh__${name}`, input: args };
-      this.emitMessage({ type: "assistant", message: { content: [block] } });
+      this.emitAssistant({ type: "tool_use", id, name: `mcp__mh__${name}`, input: args });
     }
     event({
       type: "message_delta",
