@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { parsePermissionRules, type PermissionRule } from "../core/permission-rules.js";
 import type { PermissionMode, PricingEntry } from "../core/types.js";
 import { isLaneKind, type LaneKind } from "./repl.js";
 import type { Theme } from "./ui/caps.js";
@@ -14,6 +15,7 @@ export interface WorkspaceConfig {
   effort?: string;
   contextBudgetTokens?: number;
   theme?: Theme;
+  permissionRules?: Record<string, unknown>;
 }
 
 export interface UserConfig extends WorkspaceConfig {
@@ -40,7 +42,7 @@ interface Rule {
 }
 
 const THEMES: readonly Theme[] = ["auto", "dark", "light", "none"];
-const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
+export const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MODEL_ID = /^[A-Za-z0-9][\w./:@-]{0,127}$/;
 const SECRET_KEY = /api_?-?key|token$|secret|password|credential/i;
@@ -91,10 +93,19 @@ const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
       Number.isInteger(value) && (value as number) >= 1_000 && (value as number) <= 10_000_000,
   },
   theme: oneOf(THEMES),
+  permissionRules: {
+    expected: "tools mapped to ask or deny, or to patterns that map to ask or deny",
+    accepts: (value) =>
+      parsePermissionRules(value)?.every(({ action }) => action !== "allow") ?? false,
+  },
 };
 
 const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
   ...WORKSPACE_RULES,
+  permissionRules: {
+    expected: "tools mapped to allow, ask or deny, or to patterns that map to one of them",
+    accepts: (value) => parsePermissionRules(value) !== undefined,
+  },
   permission: oneOf(PERMISSION_MODES),
   pricing: {
     expected: "an object of complete pricing entries keyed by model id",
@@ -159,6 +170,10 @@ function readLayer<T extends object>(
     }
   }
   return { config: accepted as T, warnings, hasErrors };
+}
+
+export function readPermissionRules({ permissionRules }: WorkspaceConfig): PermissionRule[] {
+  return parsePermissionRules(permissionRules ?? {}) ?? [];
 }
 
 export function userConfigPath(homeDir: string = homedir()): string {
