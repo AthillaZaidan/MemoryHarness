@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureArtifactRecorded, recordsOfKind } from "../core/session-store.js";
+import { ensureArtifactRecorded, recordsOfKind, recordsOfLane } from "../core/session-store.js";
 import { renderNodesAsBranchText, summarizeEpochDeterministic } from "../core/summarizer.js";
 import {
   RENDERER_VERSION,
@@ -41,10 +41,15 @@ const DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_MS = 500;
 const DEFAULT_MAX_STEPS_PER_TURN = 200;
+const MAX_RETRY_DELAY_MS = 60_000;
+const RETRY_JITTER = 0.25;
+const WAITING_STATUS_DELAY_MS = 50;
 
 const UNFOLD_TURN_CAP_BYTES = 32 * 1024;
 const UNFOLD_NOTICE_BYTES = 256;
 const MAX_NOTICE_REF_BYTES = 80;
+
+const ACCOUNT_STATUSES: ReadonlySet<number> = new Set([401, 402, 403, 429]);
 
 const TRANSIENT_CODES: ReadonlySet<string> = new Set([
   "ECONNRESET",
@@ -117,12 +122,15 @@ export interface ApiLaneOptions {
   maxRetries?: number;
   retryBaseMs?: number;
   maxStepsPerTurn?: number;
+  random?: () => number;
+  endpoint?: string;
+  getSteering?: () => string[];
 }
 
 type SendOutcome =
   | { kind: "ok"; request: AdapterRequest; response: AdapterResponse }
   | { kind: "aborted" }
-  | { kind: "failed"; message: string; code?: string };
+  | { kind: "failed"; message: string; code?: string; pausesBranch: boolean };
 
 type EventStream<T> = AsyncGenerator<LaneEvent, T, undefined>;
 
@@ -131,6 +139,7 @@ interface ErrorShape {
   statusCode?: unknown;
   code?: unknown;
   retryable?: unknown;
+  retryAfterMs?: unknown;
   cause?: unknown;
 }
 
@@ -153,6 +162,12 @@ export function isTransientError(error: unknown): boolean {
   return shape.cause !== undefined && shape.cause !== error && isTransientError(shape.cause);
 }
 
+function isAccountError(error: unknown): boolean {
+  const shape = asErrorShape(error);
+  const status = readStatus(shape);
+  return (status !== undefined && ACCOUNT_STATUSES.has(status)) || shape.code === "missing_api_key";
+}
+
 function errorCode(error: unknown): string | undefined {
   const shape = asErrorShape(error);
   const status = readStatus(shape);
@@ -166,6 +181,33 @@ function errorMessage(error: unknown): string {
 
 async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   await delay(ms, undefined, { signal });
+}
+
+class AsyncEventQueue<T> {
+  private readonly pending: T[] = [];
+  private closed = false;
+  private wake: (() => void) | undefined;
+
+  push(item: T): void {
+    if (this.closed) return;
+    this.pending.push(item);
+    this.wake?.();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.wake?.();
+  }
+
+  async *drain(): AsyncGenerator<T, void, undefined> {
+    for (;;) {
+      while (this.pending.length > 0) yield this.pending.shift()!;
+      if (this.closed) return;
+      await new Promise<void>((resolve) => {
+        this.wake = resolve;
+      });
+    }
+  }
 }
 
 function parseUnfoldArgs(args: Record<string, unknown>): UnfoldArgs {
@@ -253,6 +295,7 @@ export class ApiLane implements Lane {
   readonly modelId: string;
   readonly ttlMs: number;
   readonly contextBudgetTokens: number;
+  readonly endpoint: string | undefined;
   readonly tree: ContextNodeTree;
   lastSeenSeq = 0;
   lastActiveAt = 0;
@@ -280,6 +323,7 @@ export class ApiLane implements Lane {
     this.provider = config.provider;
     this.modelId = config.modelId;
     this.effort = config.effort;
+    this.endpoint = config.endpoint ?? options.endpoint;
     this.systemPrompt = config.systemPrompt;
     this.tools = JSON.parse(config.toolsJson) as ToolDefinition[];
     this.ttlMs = config.ttlMs;
@@ -354,12 +398,9 @@ export class ApiLane implements Lane {
 
   private loadOrCreateConfig(): LaneCreateRecord {
     const { adapter, options } = this;
-    const existing = this.store
-      .getRecords()
-      .find(
-        (record): record is LaneCreateRecord =>
-          record.kind === "lane_create" && record.laneId === this.id,
-      );
+    const existing = recordsOfKind(this.store, "lane_create").find(
+      (record) => record.laneId === this.id,
+    );
     if (!existing) {
       return this.store.append({
         kind: "lane_create",
@@ -372,6 +413,7 @@ export class ApiLane implements Lane {
         toolsJson: JSON.stringify(CORE_TOOL_DEFINITIONS),
         ttlMs: options.ttlMs ?? adapter.profile.defaultTtlMs,
         contextBudgetTokens: options.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
+        endpoint: options.endpoint,
       });
     }
     if (
@@ -386,12 +428,31 @@ export class ApiLane implements Lane {
   }
 
   private restoreProgress(): void {
-    for (const record of this.store.getRecords()) {
-      if (record.kind !== "lane_update" || record.laneId !== this.id) continue;
-      this.lastSeenSeq = record.lastSeenSeq;
-      this.lastActiveAt = record.lastActiveAt;
+    let pendingUsage: NormalizedUsage | undefined;
+    let recordedEstimate = 0;
+    for (const record of recordsOfLane(this.store, this.id)) {
+      switch (record.kind) {
+        case "usage_record":
+          pendingUsage = record;
+          break;
+        case "node_append":
+          if (pendingUsage && record.role === "assistant") {
+            this.contextTokensAt.set(record.nodeId, requestTokens(pendingUsage));
+          }
+          pendingUsage = undefined;
+          recordedEstimate = 0;
+          break;
+        case "lane_update":
+          this.lastSeenSeq = record.lastSeenSeq;
+          this.lastActiveAt = record.lastActiveAt;
+          recordedEstimate = record.estimatedTokens;
+          break;
+      }
     }
-    if (this.tree.size > 0) this.estimatedTokens = this.estimateContextTokens();
+    const headId = this.tree.activeHeadId;
+    if (headId === null) return;
+    if (recordedEstimate > 0) this.contextTokensAt.set(headId, recordedEstimate);
+    this.estimatedTokens = this.estimateContextTokens();
   }
 
   private async composeUserText(input: LaneTurnInput): Promise<string> {
@@ -421,6 +482,10 @@ export class ApiLane implements Lane {
       if (sent.kind === "failed") {
         yield { type: "error", message: sent.message, retryable: false, code: sent.code };
         if (!this.branches.activeBranch) return "error";
+        if (sent.pausesBranch) {
+          yield* this.pauseBranch();
+          return "error";
+        }
         yield* this.autoFold(turnId, "api_error");
         continue;
       }
@@ -428,8 +493,19 @@ export class ApiLane implements Lane {
       const { response } = sent;
       yield this.recordUsage(sent.request, response);
       this.branches.recordStep(response.usage);
+      const branch = this.branches.activeBranch;
+      if (branch) {
+        yield {
+          type: "branch_progress",
+          branchId: branch.branchId,
+          step: branch.stepsUsed,
+          maxSteps: branch.budget.maxSteps,
+        };
+      }
       this.acceptResponse(turnId, response);
-      if (response.text) yield { type: "text", text: response.text };
+      if (response.text) {
+        yield { type: "text", text: response.text, messageId: sent.request.requestId };
+      }
 
       const calls = response.toolCalls;
       if (calls.length === 0) {
@@ -488,32 +564,93 @@ export class ApiLane implements Lane {
     });
     const maxRetries = this.options.maxRetries ?? DEFAULT_MAX_RETRIES;
     const sleep = this.options.sleep ?? defaultSleep;
+    const reset: LaneEvent = { type: "message_reset", messageId: request.requestId };
     for (let attempt = 0; ; attempt += 1) {
+      const progress = { streamed: false };
+      let retryInMs: number;
       try {
-        const response = await this.adapter.send(request, signal);
+        const response = yield* this.streamResponse(request, progress, signal);
         if (response.stopReason !== "error") return { kind: "ok", request, response };
+        if (progress.streamed) yield reset;
         yield this.recordUsage(request, response);
         return {
           kind: "failed",
           message: response.text || "Provider returned an error response",
           code: "provider_error",
+          pausesBranch: false,
         };
       } catch (error) {
         if (signal?.aborted) return { kind: "aborted" };
+        if (progress.streamed) yield reset;
         const message = errorMessage(error);
         const code = errorCode(error);
-        if (!isTransientError(error) || attempt >= maxRetries) {
-          return { kind: "failed", message, code };
+        const transient = isTransientError(error);
+        if (!transient || attempt >= maxRetries) {
+          return { kind: "failed", message, code, pausesBranch: transient || isAccountError(error) };
         }
+        retryInMs = this.retryDelayMs(error, attempt);
         yield { type: "error", message, retryable: true, code };
       }
+      yield { type: "status", phase: "retrying", retryInMs };
       try {
-        await sleep((this.options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS) * 2 ** attempt, signal);
+        await sleep(retryInMs, signal);
       } catch (error) {
         if (!signal?.aborted) throw error;
       }
       if (signal?.aborted) return { kind: "aborted" };
     }
+  }
+
+  private async *streamResponse(
+    request: AdapterRequest,
+    progress: { streamed: boolean },
+    signal?: AbortSignal,
+  ): EventStream<AdapterResponse> {
+    const messageId = request.requestId;
+    const queue = new AsyncEventQueue<LaneEvent>();
+    const consumer = new AbortController();
+    const linked = signal ? AbortSignal.any([signal, consumer.signal]) : consumer.signal;
+    let settled = false;
+    let phase: "waiting" | "thinking" | "responding" | undefined;
+    const enter = (next: NonNullable<typeof phase>): void => {
+      if (phase === next) return;
+      phase = next;
+      queue.push({ type: "status", phase: next });
+    };
+    const waiting = setTimeout(() => {
+      if (!phase) enter("waiting");
+    }, WAITING_STATUS_DELAY_MS);
+    const work = (async () => {
+      try {
+        return await this.adapter.send(request, linked, ({ type, text }) => {
+          enter(type === "text" ? "responding" : "thinking");
+          if (!text) return;
+          progress.streamed = true;
+          queue.push({ type: `${type}_delta`, messageId, text });
+        });
+      } finally {
+        settled = true;
+        queue.close();
+      }
+    })();
+    work.catch(() => undefined);
+    try {
+      yield* queue.drain();
+      return await work;
+    } finally {
+      clearTimeout(waiting);
+      if (!settled) consumer.abort();
+    }
+  }
+
+  private retryDelayMs(error: unknown, attempt: number): number {
+    const { retryAfterMs } = asErrorShape(error);
+    const base =
+      typeof retryAfterMs === "number"
+        ? retryAfterMs
+        : (this.options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS) * 2 ** attempt;
+    const jitter = 1 + RETRY_JITTER * (this.options.random ?? Math.random)();
+    return Math.min(MAX_RETRY_DELAY_MS, Math.round(base * jitter));
   }
 
   private async *handleToolCalls(
@@ -556,11 +693,26 @@ export class ApiLane implements Lane {
           content: "Not executed: interrupted by user.",
           isError: true,
         });
-      } else if (call.name === "unfold") {
-        results.set(call.id, unfoldBudget.fit(await this.runUnfold(call), call.args["ref"]));
       } else {
-        const { rawText, ...details } = await this.executeTool(call, signal);
-        outputs.push({ ...details, toolUseId: call.id, toolName: call.name, content: rawText });
+        yield { type: "tool_start", toolCallId: call.id, toolName: call.name };
+        const startedAt = this.clock.now();
+        let outcome: { isError: boolean; exitCode?: number };
+        if (call.name === "unfold") {
+          const result = unfoldBudget.fit(await this.runUnfold(call), call.args["ref"]);
+          results.set(call.id, result);
+          outcome = result;
+        } else {
+          const { rawText, ...details } = await this.executeTool(call, signal);
+          outputs.push({ ...details, toolUseId: call.id, toolName: call.name, content: rawText });
+          outcome = details;
+        }
+        yield {
+          type: "tool_end",
+          toolCallId: call.id,
+          durationMs: this.clock.now() - startedAt,
+          isError: outcome.isError,
+          exitCode: outcome.exitCode,
+        };
       }
     }
     for (const result of await this.interceptOutputs(turnId, outputs, calls)) {
@@ -569,7 +721,13 @@ export class ApiLane implements Lane {
     yield* this.commitResults(
       turnId,
       calls.map((call) => results.get(call.id)!),
+      signal?.aborted ? [] : this.takeSteering(),
     );
+  }
+
+  private takeSteering(): string[] {
+    const messages = this.options.getSteering?.() ?? [];
+    return messages.map((message) => message.trim()).filter((message) => /^[^/]/.test(message));
   }
 
   private async *runControl(
@@ -610,13 +768,22 @@ export class ApiLane implements Lane {
   }
 
   private async *pauseForAbort(): EventStream<string> {
-    const paused = this.branches.pauseActiveBranch();
-    if (paused) yield { type: "branch_event", branchId: paused.branchId, action: "pause" };
+    yield* this.pauseBranch();
     return "aborted";
   }
 
-  private async *commitResults(turnId: string, toolResults: ToolResult[]): EventStream<void> {
-    this.appendNode({ role: "user", text: "", toolResults });
+  private async *pauseBranch(): EventStream<void> {
+    const paused = this.branches.pauseActiveBranch();
+    if (paused) yield { type: "branch_event", branchId: paused.branchId, action: "pause" };
+  }
+
+  private async *commitResults(
+    turnId: string,
+    toolResults: ToolResult[],
+    steering: readonly string[] = [],
+  ): EventStream<void> {
+    this.appendNode({ role: "user", text: steering.join("\n\n"), toolResults });
+    for (const text of steering) this.recordEvent(turnId, { type: "user", text });
     for (const toolResult of toolResults) {
       this.recordToolResult(turnId, toolResult);
       yield { type: "tool_result", toolResult };

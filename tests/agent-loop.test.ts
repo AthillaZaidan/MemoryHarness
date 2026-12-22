@@ -7,6 +7,7 @@ import { CORE_TOOL_DEFINITIONS, CodingTools } from "../src/api-lane/tools.js";
 import { AllowAllPermissionPolicy } from "../src/core/permissions.js";
 import { FileSessionStore } from "../src/core/session-store.js";
 import type {
+  AdapterDelta,
   AdapterRequest,
   AdapterResponse,
   BranchCloseRecord,
@@ -18,7 +19,14 @@ import type {
 import { FakeArtifactStore, FakeSnapshotService, findPairingErrors } from "./support/fakes.js";
 
 type Reply = Partial<Omit<AdapterResponse, "usage">> & { input?: number; output?: number };
-type Step = Reply | Error | ((request: AdapterRequest, signal?: AbortSignal) => Promise<Reply>);
+type Step =
+  | Reply
+  | Error
+  | ((
+      request: AdapterRequest,
+      signal: AbortSignal | undefined,
+      onDelta: (delta: AdapterDelta) => void,
+    ) => Promise<Reply>);
 
 class ScriptedAdapter implements ProviderAdapter {
   readonly provider = "sim";
@@ -49,14 +57,18 @@ class ScriptedAdapter implements ProviderAdapter {
     return { ...params, serializedPayload };
   }
 
-  async send(request: AdapterRequest, signal?: AbortSignal): Promise<AdapterResponse> {
+  async send(
+    request: AdapterRequest,
+    signal?: AbortSignal,
+    onDelta: (delta: AdapterDelta) => void = () => undefined,
+  ): Promise<AdapterResponse> {
     expect(findPairingErrors(request.nodes)).toEqual([]);
     expect(request.nodes.at(-1)!.role).toBe("user");
     this.requests.push(request);
     const step = this.steps.shift();
     if (!step) throw new Error("Script exhausted");
     if (step instanceof Error) throw step;
-    const reply = typeof step === "function" ? await step(request, signal) : step;
+    const reply = typeof step === "function" ? await step(request, signal, onDelta) : step;
     const toolCalls = reply.toolCalls ?? [];
     return {
       requestId: request.requestId,
@@ -111,6 +123,7 @@ function makeLane(steps: Step[], options: Partial<ApiLaneOptions> = {}) {
     systemPrompt: "system",
     sleep: async (ms) => void sleeps.push(ms),
     clock: { now: () => 1_000 },
+    random: () => 0,
     ...options,
   });
   return { lane, adapter };
@@ -169,6 +182,8 @@ describe("basic turns", () => {
       "usage",
       "text",
       "tool_call",
+      "tool_start",
+      "tool_end",
       "tool_result",
       "usage",
       "text",
@@ -412,7 +427,7 @@ describe("branching", () => {
     const { lane } = makeLane([openBranch, { text: "forgot to fold" }, { text: "final" }]);
     const events = await collect(lane);
     expect(exits()).toEqual(["auto_folded"]);
-    expect(events.filter((e) => e.type === "text").at(-1)).toEqual({ type: "text", text: "final" });
+    expect(events.filter((e) => e.type === "text").at(-1)).toMatchObject({ text: "final" });
     expect(records("branch_close")[0]!.summary).toContain("forgot to fold");
   });
 
@@ -466,15 +481,44 @@ describe("retries", () => {
     expect(adapter.requests[1]).toBe(adapter.requests[4]!);
   });
 
-  test("auto-folds a branch after retries are exhausted", async () => {
-    const { lane } = makeLane([
+  test("pauses a branch when a transient outage outlasts the retries", async () => {
+    const { lane, adapter } = makeLane([
       openBranch,
       ...Array.from({ length: 4 }, () => httpError(500)),
-      { text: "recovered" },
     ]);
     const events = await collect(lane);
+    expect(events.at(-2)).toEqual({ type: "branch_event", branchId: "br_1", action: "pause" });
+    expect(stopReason(events)).toBe("error");
+    expect(exits()).toEqual([]);
+    expect(lane.activeBranch?.paused).toBe(true);
+    adapter.steps.push(uses(call("d1", "discard", { reason: "r" })), { text: "back" });
+    expect(stopReason(await collect(lane, "retry"))).toBe("end_turn");
+    expect(exits()).toEqual(["discard"]);
+  });
+
+  test("auto-folds a branch when the request itself is rejected", async () => {
+    const { lane } = makeLane([openBranch, httpError(400), { text: "recovered" }]);
+    expect(stopReason(await collect(lane))).toBe("end_turn");
     expect(records("branch_close")[0]).toMatchObject({ exit: "auto_folded", reason: "api_error" });
-    expect(stopReason(events)).toBe("end_turn");
+  });
+
+  test("honors retry-after up to a minute and adds jitter", async () => {
+    const limited = (retryAfterMs: number) => Object.assign(httpError(429), { retryAfterMs });
+    const { lane } = makeLane([limited(7_000), limited(600_000), httpError(429), {}], {
+      random: () => 1,
+    });
+    const events = await collect(lane);
+    expect(sleeps).toEqual([8_750, 60_000, 2_500]);
+    expect(events.flatMap((e) => (e.type === "status" ? [e.retryInMs] : []))).toEqual(sleeps);
+  });
+
+  test("fails fast on billing errors and keeps an open branch", async () => {
+    const billing = Object.assign(httpError(429), { retryable: false });
+    const { lane } = makeLane([openBranch, billing]);
+    const events = await collect(lane);
+    expect(sleeps).toEqual([]);
+    expect(stopReason(events)).toBe("error");
+    expect(lane.activeBranch?.paused).toBe(true);
   });
 
   test("does not retry permanent errors on trunk", async () => {
@@ -494,6 +538,178 @@ describe("retries", () => {
     expect(isTransientError(new Error("x", { cause: { code: "ETIMEDOUT" } }))).toBe(true);
     expect(isTransientError(new Error("bug"))).toBe(false);
     expect(isTransientError(undefined)).toBe(false);
+  });
+});
+
+describe("streaming", () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 1));
+
+  test("yields deltas while the request is in flight, then the final text", async () => {
+    let finished = false;
+    const { lane } = makeLane([
+      async (_request, _signal, onDelta) => {
+        onDelta({ type: "thinking", text: "" });
+        onDelta({ type: "thinking", text: "hm" });
+        onDelta({ type: "text", text: "he" });
+        await tick();
+        onDelta({ type: "text", text: "y" });
+        await tick();
+        finished = true;
+        return { text: "hey" };
+      },
+    ]);
+    const events: LaneEvent[] = [];
+    for await (const event of lane.runTurn({ text: "go" })) {
+      if (event.type === "text_delta") expect(finished).toBe(false);
+      events.push(event);
+    }
+    const [usage] = records("usage_record");
+    const messageId = usage!.requestId;
+    expect(events.filter((e) => e.type !== "usage" && e.type !== "turn_end")).toEqual([
+      { type: "status", phase: "thinking" },
+      { type: "thinking_delta", messageId, text: "hm" },
+      { type: "status", phase: "responding" },
+      { type: "text_delta", messageId, text: "he" },
+      { type: "text_delta", messageId, text: "y" },
+      { type: "text", text: "hey", messageId },
+    ]);
+  });
+
+  test("reports waiting only when the provider is slow to answer", async () => {
+    const { lane } = makeLane([
+      async () => {
+        await Bun.sleep(120);
+        return { text: "late" };
+      },
+    ]);
+    expect((await collect(lane))[0]).toEqual({ type: "status", phase: "waiting" });
+  });
+
+  test("resets a partial message before retrying it", async () => {
+    const { lane } = makeLane([
+      async (_request, _signal, onDelta) => {
+        onDelta({ type: "text", text: "par" });
+        throw httpError(503);
+      },
+      { text: "whole" },
+    ]);
+    const types = (await collect(lane)).map((e) => e.type);
+    expect(types).toEqual([
+      "status",
+      "text_delta",
+      "message_reset",
+      "error",
+      "status",
+      "usage",
+      "text",
+      "turn_end",
+    ]);
+  });
+
+  test("cancels the request when the consumer stops reading", async () => {
+    let cancelled = false;
+    const { lane, adapter } = makeLane([
+      (_request, signal, onDelta) =>
+        new Promise((_, reject) => {
+          onDelta({ type: "text", text: "a" });
+          signal!.addEventListener("abort", () => {
+            cancelled = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    ]);
+    for await (const event of lane.runTurn({ text: "go" })) {
+      if (event.type === "text_delta") break;
+    }
+    expect(cancelled).toBe(true);
+    adapter.steps.push({ text: "fine" });
+    expect(stopReason(await collect(lane, "again"))).toBe("end_turn");
+  });
+
+  test("reports tool timing, exit codes, and branch progress", async () => {
+    let now = 0;
+    const { lane } = makeLane(
+      [
+        openBranch,
+        uses(call("c1", "run_shell", { command: "exit 3" })),
+        uses(call("d1", "discard", { reason: "r" })),
+        {},
+      ],
+      { clock: { now: () => (now += 5) }, branchBudget: { maxSteps: 9 } },
+    );
+    const events = await collect(lane);
+    const end = events.find((e) => e.type === "tool_end");
+    expect(end).toMatchObject({ toolCallId: "c1", exitCode: 3 });
+    expect(end!.type === "tool_end" && end!.durationMs).toBeGreaterThan(0);
+    expect(events.filter((e) => e.type === "branch_progress")).toEqual([
+      { type: "branch_progress", branchId: "br_1", step: 1, maxSteps: 9 },
+      { type: "branch_progress", branchId: "br_1", step: 2, maxSteps: 9 },
+    ]);
+  });
+});
+
+describe("steering", () => {
+  test("adds queued messages to the next tool-result node only", async () => {
+    const queue = ["use tabs", " ", "/status", "and run the tests"];
+    const { lane, adapter } = makeLane(
+      [uses(call("c1", "read_file", { path: "a.txt" })), { text: "ok" }],
+      { getSteering: () => queue.splice(0) },
+    );
+    await collect(lane);
+    const node = adapter.requests[1]!.nodes.at(-1)!;
+    expect(node.irView.text).toBe("use tabs\n\nand run the tests");
+    expect(node.toolCallIds).toEqual(["c1"]);
+    expect(records("turn_event").flatMap((r) => (r.type === "user" ? [r.text] : []))).toEqual([
+      "do the task",
+      "use tabs",
+      "and run the tests",
+    ]);
+  });
+
+  test("leaves the queue alone when no tool runs", async () => {
+    let drained = 0;
+    const { lane } = makeLane([{ text: "done" }], { getSteering: () => [`${(drained += 1)}`] });
+    await collect(lane);
+    expect(drained).toBe(0);
+  });
+});
+
+describe("resume", () => {
+  const reopen = async () => {
+    await store.close();
+    store = openStore();
+  };
+
+  test("restores measured context sizes instead of re-estimating them", async () => {
+    const first = makeLane([
+      { ...uses(call("c1", "read_file", { path: "a.txt" })), input: 9_000 },
+      { text: "done", input: 12_000, output: 34 },
+    ]);
+    await collect(first.lane);
+    expect(first.lane.estimatedTokens).toBe(12_034);
+    await reopen();
+    expect(makeLane([]).lane.estimatedTokens).toBe(12_034);
+  });
+
+  test("restores usage even when the turn never finished", async () => {
+    const first = makeLane([{ text: "x", input: 7_000 }, httpError(400)]);
+    await collect(first.lane);
+    await collect(first.lane, "again");
+    const expected = first.lane.estimatedTokens;
+    expect(expected).toBeGreaterThan(7_000);
+    await reopen();
+    expect(makeLane([]).lane.estimatedTokens).toBe(expected);
+  });
+
+  test("persists the endpoint across a resume", async () => {
+    makeLane([], { endpoint: "https://proxy.test/v1" });
+    expect(records("lane_create")[0]!.endpoint).toBe("https://proxy.test/v1");
+    await reopen();
+    const { lane, adapter } = makeLane([{}]);
+    expect(lane.endpoint).toBe("https://proxy.test/v1");
+    await collect(lane);
+    expect(adapter.requests[0]!.effort).toBe("medium");
+    expect(() => makeLane([], { modelId: "other" })).toThrow("different provider, model, or effort");
   });
 });
 
@@ -570,7 +786,6 @@ describe("interruption", () => {
     expect(second.lane.tree.getActivePath()).toEqual(before);
     await collect(second.lane, "resume");
     expect(second.adapter.requests[0]!.systemPrompt).toBe("system");
-    expect(() => makeLane([], { effort: "high" })).toThrow("different provider, model, or effort");
   });
 });
 
