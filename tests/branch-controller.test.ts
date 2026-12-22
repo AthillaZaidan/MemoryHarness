@@ -236,7 +236,10 @@ describe("branch exits", () => {
     });
     tree.moveHead("active", message.nodeId, "user");
     const outcome = await branches.discard("x");
-    expect(outcome.toolResult.content).toContain("also keep the API stable");
+    expect(outcome.toolResult.content).not.toContain("also keep the API stable");
+    expect(tree.requireNode(outcome.trunkResultNodeId).irView.text).toBe(
+      "I sent this while br_1 was open:\n\nalso keep the API stable",
+    );
   });
 
   test("discloses unknown changes", async () => {

@@ -108,14 +108,16 @@ function describeFold(summary: BranchFoldSummary): string {
   ].join("\n");
 }
 
-function describeNotes(diff: SnapshotDiffResult, droppedNodes: readonly ContextNode[]): string[] {
-  const userMessages = droppedNodes
+function carryUserMessages(branchId: string, droppedNodes: readonly ContextNode[]): string {
+  const messages = droppedNodes
     .filter((node) => node.role === "user" && node.irView.text.trim())
     .map((node) => node.irView.text.trim());
+  if (messages.length === 0) return "";
+  return [`I sent this while ${branchId} was open:`, ...messages].join("\n\n");
+}
+
+function describeNotes(diff: SnapshotDiffResult): string[] {
   return [
-    ...(userMessages.length > 0
-      ? [bulletList("User messages during the branch", userMessages)]
-      : []),
     ...(diff.unknownChanges ? ["Other file changes are unknown."] : []),
     ...(diff.caveats.length > 0 ? [`Caveats: ${diff.caveats.join(" ")}`] : []),
   ];
@@ -418,10 +420,11 @@ export class BranchController {
     parentId: string,
     toolResult: ToolResult,
     linkedBranchId: string,
+    text = "",
   ): ContextNode {
     return this.tree.appendNode({
       parentId,
-      irView: { role: "user", text: "", toolResults: [toolResult] },
+      irView: { role: "user", text, toolResults: [toolResult] },
       provider: this.provider,
       modelId: this.modelId,
       linkedBranchId,
@@ -494,7 +497,7 @@ export class BranchController {
       }
     }
 
-    const notes = describeNotes(diff, plan.exit === "inline" ? [] : nodes);
+    const notes = describeNotes(diff);
     const { text, summary } = plan.compose({
       branchRef: rendered.ref,
       diffRef,
@@ -512,7 +515,8 @@ export class BranchController {
     };
 
     if (exitSnapshot) ensureSnapshotRecorded(this.store, exitSnapshot);
-    const trunkNode = this.appendResult(plan.parentId, toolResult, branch.branchId);
+    const carried = plan.exit === "inline" ? "" : carryUserMessages(branch.branchId, nodes);
+    const trunkNode = this.appendResult(plan.parentId, toolResult, branch.branchId, carried);
     this.store.append({
       kind: "branch_close",
       branchId: branch.branchId,
