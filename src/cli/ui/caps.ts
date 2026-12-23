@@ -51,10 +51,15 @@ const SGR = {
   brightMagenta: [95, 39],
   brightCyan: [96, 39],
   brightWhite: [97, 39],
-} as const satisfies Record<string, readonly [number, number]>;
+  ember: ["38;5;208", 39],
+  frost: ["38;5;74", 39],
+  bough: ["38;5;141", 39],
+  selected: ["48;5;236", 49],
+  selectedLight: ["48;5;254", 49],
+} as const satisfies Record<string, readonly [number | string, number]>;
 
 type AnsiName = keyof typeof SGR;
-type RoleName = "accent" | "muted" | "success" | "warning" | "error" | "code";
+type RoleName = "accent" | "muted" | "success" | "warning" | "error" | "code" | "highlight";
 export type StyleName = AnsiName | RoleName;
 
 const DARK_ROLES: Readonly<Record<RoleName, AnsiName>> = {
@@ -64,6 +69,7 @@ const DARK_ROLES: Readonly<Record<RoleName, AnsiName>> = {
   warning: "yellow",
   error: "red",
   code: "yellow",
+  highlight: "selected",
 };
 
 const LIGHT_ROLES: Readonly<Record<RoleName, AnsiName>> = {
@@ -71,6 +77,7 @@ const LIGHT_ROLES: Readonly<Record<RoleName, AnsiName>> = {
   accent: "blue",
   warning: "magenta",
   code: "magenta",
+  highlight: "selectedLight",
 };
 
 function readPositive(value: number | undefined, fallback: number): number {
@@ -110,6 +117,10 @@ export function detectTermCaps(options: DetectTermCapsOptions): TermCaps {
       return readPositive(stream.rows, DEFAULT_ROWS);
     },
   };
+}
+
+export function isRich({ isTTY, color, cursor, unicode }: TermCaps): boolean {
+  return isTTY && color && cursor && unicode;
 }
 
 export function layoutWidth(caps: TermCaps): number {
