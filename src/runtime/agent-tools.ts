@@ -48,12 +48,12 @@ export function createAgentTools<R extends AgentRuntime>({
     isConcurrencySafe: true,
     definition: {
       name: "agent_send",
-      description: `Send a message to an agent. A finished agent continues with its context intact and reports back; a running agent sees the message at its next step.${isMain ? "" : ` Use "${MAIN_AGENT_ID}" as the id for something the main agent should know before you finish; your final report goes there by itself.`} Set wait to block until the agent reports.`,
+      description: `Send a message to a running or finished agent. It keeps its context and reports back.${isMain ? "" : ` Use "${MAIN_AGENT_ID}" as the id for something the main agent should know before you finish; your final report goes there by itself.`}`,
       inputSchema: objectSchema(
         {
-          id: { type: "string", description: `Agent id such as ag_1, or "${MAIN_AGENT_ID}".` },
-          message: { type: "string", description: "The question or instruction." },
-          wait: { type: "boolean", description: "Wait for the agent's next report." },
+          id: { type: "string", description: `Such as ag_1, or "${MAIN_AGENT_ID}".` },
+          message: { type: "string" },
+          wait: { type: "boolean", description: "Block until it reports." },
         },
         ["id", "message"],
       ),
@@ -84,21 +84,21 @@ export function createAgentTools<R extends AgentRuntime>({
     definition: {
       name: "agent",
       description:
-        "Start another agent with its own context for a self-contained task. It runs in the background and you are told when it finishes; set background to false to wait for its report instead. Several agents can run at once.",
+        "Start another agent with its own context. You get only its final report. Several agents can run at once.",
       inputSchema: objectSchema(
         {
-          description: { type: "string", description: "The task in three to eight words." },
+          description: { type: "string", description: "Three to eight words." },
           prompt: {
             type: "string",
             description:
-              "The complete brief: goal, relevant paths, constraints, and what to report. The agent sees nothing else of this conversation.",
+              "Complete brief: goal, relevant paths, constraints, and what to report. The agent sees nothing else of this conversation.",
           },
-          agent: { type: "string", description: `Agent type, general by default. Types: ${types}.` },
+          agent: { type: "string", description: `Defaults to general. Types: ${types}.` },
           lane: {
             type: "string",
-            description: `Provider that runs the agent, as <lane> or <lane>:<model>. Defaults to yours.${lanes}`,
+            description: `Provider, as <lane> or <lane>:<model>. Defaults to yours. Use another for a second opinion or when the user names one.${lanes}`,
           },
-          background: { type: "boolean", description: "Defaults to true." },
+          background: { type: "boolean", description: "Defaults to true. False waits for the report." },
         },
         ["description", "prompt"],
       ),
@@ -143,14 +143,14 @@ export function createAgentTools<R extends AgentRuntime>({
     definition: {
       name: "agent_wait",
       description:
-        "Block until agents finish and return their reports. Use it only when you can do nothing useful without them. Returns early when a message arrives for you. Without ids, waits for all agents that you started.",
+        "Block until agents finish. Use it only when you can do nothing useful without their reports. Returns early when a message arrives for you.",
       inputSchema: objectSchema({
-        ids: { type: "array", items: { type: "string" }, description: "Agent ids such as ag_1." },
+        ids: { type: "array", items: { type: "string" }, description: "Defaults to all that you started." },
         timeoutMs: {
           type: "integer",
           minimum: 1,
           maximum: MAX_WAIT_MS,
-          description: `Longest wait in milliseconds. Defaults to ${DEFAULT_WAIT_MS}.`,
+          description: `Defaults to ${DEFAULT_WAIT_MS}.`,
         },
       }),
     },
@@ -170,7 +170,7 @@ export function createAgentTools<R extends AgentRuntime>({
       name: "agent_stop",
       description: "Stop a running agent and the agents it started.",
       inputSchema: objectSchema(
-        { id: { type: "string", description: "Agent id such as ag_1." } },
+        { id: { type: "string" } },
         ["id"],
       ),
     },
