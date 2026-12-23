@@ -2617,7 +2617,7 @@ export class ReplSession {
         label: title,
         detail: [
           formatAge(updatedAt, this.clock.now()),
-          snippet ?? [plural(turns, "turn"), modelId && friendlyModel(modelId)].filter(Boolean).join("  "),
+          snippet && snippet !== title ? snippet : [plural(turns, "turn"), modelId && friendlyModel(modelId)].filter(Boolean).join("  "),
         ].join("  "),
       }));
   }
