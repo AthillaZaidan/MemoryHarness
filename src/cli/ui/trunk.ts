@@ -100,7 +100,6 @@ export interface TrunkFrame {
 }
 
 export class Trunk {
-  steps = 0;
   private readonly options: TrunkOptions;
   private last: LastShown = "prompt";
   private isInBranch: boolean;
@@ -161,7 +160,6 @@ export class Trunk {
   }
 
   step(card: ToolResultCard): string {
-    this.steps += 1;
     const { toolCall, toolResult, durationMs = 0 } = card;
     const name = toolCall?.name ?? "tool";
     const verb = VERBS[name] ?? { text: sanitizeLine(name), color: "accent" as const };
@@ -349,7 +347,6 @@ function countEdit({ args }: ToolCall) {
 }
 
 export interface TrunkFooterState extends FooterState {
-  steps: number;
   elapsedMs: number;
 }
 
@@ -373,17 +370,15 @@ function describeWarmth({ warmth, warmRemainingMs }: FooterState): string | unde
 }
 
 export function renderTrunkFooter(state: TrunkFooterState, caps: TermCaps): string {
-  const { steps, elapsedMs, cacheHitRate, pausedBranchId, runningAgents = 0 } = state;
+  const { elapsedMs, pausedBranchId, runningAgents = 0 } = state;
   const heat = heatStyle(state.warmth);
   const muted = (text: string): string => style(caps, "muted", text);
   const warmth = describeWarmth(state);
   const parts = [
     renderMeter(caps, state.contextTokens, state.contextBudgetTokens, heat),
     warmth && style(caps, heat, warmth),
-    cacheHitRate === undefined ? undefined : muted(`${Math.round(cacheHitRate * 100)}% cached`),
     state.costUsd === undefined ? undefined : muted(formatCost(state.costUsd, state.laneKind)),
     muted(formatDuration(elapsedMs)),
-    steps > 0 ? muted(`${steps} step${steps === 1 ? "" : "s"}`) : undefined,
   ].filter((part): part is string => Boolean(part));
   const alerts = [
     pausedBranchId && style(caps, "warning", `‖ ${sanitizeLine(pausedBranchId)} paused`),

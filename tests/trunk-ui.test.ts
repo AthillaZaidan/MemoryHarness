@@ -82,6 +82,7 @@ function terminal(options: { caps?: TermCaps; paths?: readonly string[] } = {}) 
     },
     write: (text: string) => void output.write(text),
     text: () => stripAnsi(written),
+    raw: () => written,
   };
 }
 
@@ -98,16 +99,14 @@ describe("the trunk", () => {
     expect(failed).toMatch(/^├─ shell {2}make +✗ exit 2\n│ +┆ boom$/);
     expect(stripAnsi(trunk.beginText())).toBe("│");
     expect(step(trunk, "run_shell", { command: "true" })).toStartWith("│\n├─ shell");
-    expect(trunk.steps).toBe(3);
   });
 
-  test("counts an edit, and shows it only when nobody was asked", () => {
+  test("shows an edit with its size and only the changed lines", () => {
     const args = { path: "a.ts", oldString: "keep\nold", newString: "keep\nnew\nmore" };
-    const asked = step(new Trunk({ caps, heat: "ember" }), "edit_file", args);
-    expect(asked).toMatch(/edit {3}a\.ts +\+2 -1$/);
-    const unasked = step(new Trunk({ caps, heat: "ember", showsDiffs: true }), "edit_file", args);
-    expect(unasked).toContain("┆ - old\n");
-    expect(unasked).not.toContain("keep");
+    const edit = step(new Trunk({ caps, heat: "ember" }), "edit_file", args);
+    expect(edit).toMatch(/edit {3}a\.ts +\+2 -1\n/);
+    expect(edit).toContain("┆ - old\n");
+    expect(edit).not.toContain("keep");
   });
 
   test("forks for a branch and rejoins after it", () => {
@@ -157,7 +156,7 @@ describe("the trunk", () => {
         {
           lane: "sim", modelId: "m", laneKind: "api", contextTokens: 10, contextBudgetTokens: 100,
           warmth: "likely_warm", warmRemainingMs: 60_000, cacheHitRate: 0.5, costUsd: 1,
-          steps: 3, elapsedMs: 5_000, pausedBranchId: "br_1", runningAgents: 2,
+          elapsedMs: 5_000, pausedBranchId: "br_1", runningAgents: 2,
         },
         narrow,
       ),
@@ -212,20 +211,21 @@ describe("the permission prompt", () => {
   const grants = [{ tool: "run_shell", pattern: "npm test *", action: "allow" as const }];
 
   async function answer(key: string, options: Partial<Parameters<typeof promptPermission>[1]> = {}, asked = request) {
-    const { controller, type, write, text } = terminal();
+    const { controller, type, write, text, raw } = terminal();
     const trunk = new Trunk({ caps, heat: "ember" });
     const decision = promptPermission(asked, { input: controller, write, caps, frame: trunk.frame(), ...options });
     await Bun.sleep(30);
     const before = text();
+    const styled = raw();
     await type(key);
-    return { decision: await decision, before, after: text().slice(before.length) };
+    return { decision: await decision, before, styled, after: text().slice(before.length) };
   }
 
-  test("hangs from the trunk and folds the choices into the outcome", async () => {
+  test("hangs from the trunk and folds into one line", async () => {
     const { decision, before, after } = await answer("p", { grants });
     expect(decision).toBe("allow_project");
     expect(before).toContain("├─◆ May I run?\n│  ┃ npm test\n│  ╹ y yes  s this session  p always here npm test *  n no ❯ ");
-    expect(after).toContain("│  ╹ always allowed in this project");
+    expect(after).toContain("├─◆ always allowed in this project  npm test *\n");
   });
 
   test("offers no project choice without a pattern, and shows other reasons", async () => {
@@ -242,6 +242,13 @@ describe("the permission prompt", () => {
     const shown = before.replace(/\n│ {2}┃ /g, " ");
     expect(shown).toContain(`p would always allow here: ${pattern}`);
     for (const line of before.split("\n")) expect(displayWidth(line)).toBeLessThan(80);
+  });
+
+  test("keeps the rail plain next to a command that wraps", async () => {
+    const { styled } = await answer("y", {}, { ...request, target: `echo ${"word ".repeat(30)}`.trim() });
+    const rows = styled.split("\n").filter((line) => line.includes("┃"));
+    expect(rows.length).toBeGreaterThan(1);
+    for (const row of rows) expect(row).toMatch(/\x1b\[39m \x1b\[1m[^\x1b]+\x1b\[22m$/);
   });
 
   test("shows an edit once, with its size", async () => {
