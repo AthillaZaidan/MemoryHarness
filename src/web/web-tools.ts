@@ -52,14 +52,14 @@ export function createWebTools({
     definition: {
       name: "webfetch",
       description:
-        "Fetch a web page or file over HTTP and return it as markdown. Also reads images, PDFs, JSON, and plain text. Use it for a URL that you already know; use websearch to find one. Never put secrets or private data in the URL.",
+        "Read a web page, image, PDF, or text file by URL. Never put secrets or private data in the URL.",
       inputSchema: objectSchema(
         {
-          url: { type: "string", description: "The http or https URL." },
+          url: { type: "string" },
           format: {
             type: "string",
             enum: [...FETCH_FORMATS],
-            description: "How to return HTML pages. Defaults to markdown.",
+            description: "For HTML pages. Defaults to markdown.",
           },
           timeoutMs: {
             type: "integer",
@@ -105,15 +105,15 @@ export function createWebTools({
     definition: {
       name: "websearch",
       description:
-        "Search the web for current information, such as library documentation, error messages, or recent releases. Returns titles, URLs, and excerpts; read a page in full with webfetch. Never put secrets or private code in the query.",
+        "Search the web. Returns titles, URLs, and excerpts. Never put secrets or private code in the query.",
       inputSchema: objectSchema(
         {
-          query: { type: "string", description: "What to search for, in natural language." },
+          query: { type: "string", description: "In natural language." },
           limit: {
             type: "integer",
             minimum: 1,
             maximum: MAX_RESULTS,
-            description: `How many results to return. Defaults to ${DEFAULT_RESULTS}.`,
+            description: `Defaults to ${DEFAULT_RESULTS}.`,
           },
         },
         ["query"],
