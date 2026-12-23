@@ -1,4 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  CONVERSATION_TOOL,
+  countTools,
+  extractRequest,
+  HARNESS_TEXT_PREFIX,
+  listExchanges,
+  renderConversation,
+  type Exchange,
+  type LineRange,
+} from "./conversation.js";
 import { ensureArtifactRecorded, visibleRecords } from "./session-store.js";
 import { truncateText } from "./summarizer.js";
 import type {
@@ -12,9 +22,6 @@ import type {
   SnapshotService,
   TurnEventRecord,
 } from "./types.js";
-
-export const HARNESS_TEXT_PREFIX = "[Harness] ";
-export const SETTLED_SWITCH_TEXT = `${HARNESS_TEXT_PREFIX}You take over this session from another model. Every request in the handoff above is finished, so do not repeat or continue that work and do not call tools. Reply with one short sentence that you are ready, then wait for the user's next message.`;
 
 const DEFAULT_ENRICHMENT_TIMEOUT_MS = 10_000;
 const MAX_CONSTRAINT_CHARS = 8_000;
@@ -30,17 +37,19 @@ const MAX_FILES = 60;
 const MAX_ASSISTANT_CHARS = 1_500;
 const MAX_CONCLUSIONS_CHARS = 12_000;
 const MAX_CONCLUSION_CHARS = 1_500;
+const MAX_TITLES_CHARS = 6_000;
 const MAX_REQUEST_ECHO_CHARS = 120;
+const PREVIEW_REF = "out_0";
 const MAX_DELTA_MESSAGES = 12;
 const MAX_MODEL_ITEM_CHARS = 400;
 const MAX_MODEL_ITEMS = 8;
 
 const CONSTRAINT_RE =
   /\b(?:must|never|always|only|don'?t|do not|avoid|without|required?|keep|ensure|constraint|jangan|harus|wajib)\b/i;
-const BRANCH_PROMPT_RE =
-  /^Explore this in a separate branch\b[\s\S]*\bCall branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 const LEDGER_REF_RE =
   /(?<![\w/\\])((?:out|br|cap|ep)_\d+)(?!\w|\.\w)(\s*[:,(]?\s*(?:#?L|lines?\s+)\d+(?:\s*[-–]\s*L?\d+)?\)?|:\d+(?:-\d+)?)?/gi;
+
+export { HARNESS_TEXT_PREFIX, SETTLED_SWITCH_TEXT } from "./conversation.js";
 
 export type CapsuleTarget = "api" | "cli";
 export type ModelSection = NonNullable<Capsule["modelSection"]>;
@@ -90,16 +99,6 @@ function keepLatest(items: readonly string[], limit: number): string[] {
   return omitted > 0 ? [`(${omitted} earlier omitted)`, ...items.slice(-limit)] : [...items];
 }
 
-function extractRequest(text: string): string {
-  const quotedGoal = BRANCH_PROMPT_RE.exec(text)?.[1];
-  if (quotedGoal === undefined) return text;
-  try {
-    return String(JSON.parse(quotedGoal)).trim() || text;
-  } catch {
-    return text;
-  }
-}
-
 function listUserMessages(records: readonly SessionRecord[]): string[] {
   return records
     .filter(isKind("turn_event"))
@@ -130,53 +129,50 @@ function selectConstraints(messages: readonly string[]): string[] {
   ];
 }
 
-interface Exchange {
-  request: string;
-  answer: string;
+interface Archive {
+  ref: string;
+  ranges: ReadonlyMap<number, LineRange>;
 }
 
-function listExchanges(records: readonly SessionRecord[]): Exchange[] {
-  const exchanges: Exchange[] = [];
-  let isGreeting = false;
-  for (const event of records.filter(isKind("turn_event"))) {
-    const text = event.text?.trim() ?? "";
-    if (event.type === "user") {
-      isGreeting = text === SETTLED_SWITCH_TEXT;
-      if (!isGreeting) exchanges.push({ request: extractRequest(text), answer: "" });
-    } else if (event.type === "assistant_text" && text && !isGreeting) {
-      if (exchanges.length === 0) exchanges.push({ request: "", answer: "" });
-      exchanges.at(-1)!.answer = text;
-    }
-  }
-  return exchanges.filter(({ answer }) => answer);
+function cite({ ref, ranges }: Archive, exchanges: readonly Exchange[]): string {
+  const found = exchanges.flatMap(({ seq }) => ranges.get(seq) ?? []);
+  return found.length === 0 ? ref : `${ref}:${found[0]!.start}-${found.at(-1)!.end}`;
 }
 
-function describeConclusions(exchanges: readonly Exchange[]): { items: string[]; isComplete: boolean } {
+function describeTurn(exchange: Exchange, archive: Archive): string {
+  const request = exchange.request.replace(HARNESS_TEXT_PREFIX, "");
+  const title = JSON.stringify(truncateLine(request, MAX_REQUEST_ECHO_CHARS));
+  const tools = countTools(exchange);
+  return `${title} (${cite(archive, [exchange])}${tools && `; ${tools}`})`;
+}
+
+function describeConclusions(exchanges: readonly Exchange[], archive: Archive): string[] {
   const items: string[] = [];
-  let remaining = MAX_CONCLUSIONS_CHARS;
-  let isComplete = true;
-  for (const { request, answer } of exchanges.toReversed()) {
-    const echo = truncateLine(request.replace(HARNESS_TEXT_PREFIX, ""), MAX_REQUEST_ECHO_CHARS);
-    const item = `${JSON.stringify(echo)} -> ${truncateText(answer, MAX_CONCLUSION_CHARS)}`;
-    if (item.length > remaining) {
-      isComplete = false;
-      break;
+  let answerBudget = MAX_CONCLUSIONS_CHARS;
+  let titleBudget = MAX_TITLES_CHARS;
+  for (const exchange of exchanges.toReversed()) {
+    const title = describeTurn(exchange, archive);
+    const answer = truncateText(exchange.answer || "(no answer)", MAX_CONCLUSION_CHARS);
+    const item = `${title} -> ${answer}`;
+    if (item.length <= answerBudget) {
+      answerBudget -= item.length;
+      items.unshift(item);
+      continue;
     }
-    if (answer.length > MAX_CONCLUSION_CHARS) isComplete = false;
-    remaining -= item.length;
-    items.unshift(item);
+    answerBudget = 0;
+    if (title.length > titleBudget) break;
+    titleBudget -= title.length;
+    items.unshift(title);
   }
-  const omitted = exchanges.length - items.length;
-  return { items: [...(omitted > 0 ? [`(${omitted} earlier omitted)`] : []), ...items], isComplete };
+  const omitted = exchanges.slice(0, exchanges.length - items.length);
+  return omitted.length === 0
+    ? items
+    : [`(${omitted.length} earlier turns omitted, see ${cite(archive, omitted)})`, ...items];
 }
 
 function truncateLine(text: string, maxChars: number): string {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length <= maxChars ? line : `${line.slice(0, maxChars).trimEnd()}…`;
-}
-
-function renderConversation(exchanges: readonly Exchange[]): string {
-  return exchanges.map(({ request, answer }) => `user: ${request}\n\nassistant: ${answer}\n`).join("\n");
 }
 
 function describeFolds(closes: readonly BranchCloseRecord[]): string[] {
@@ -256,7 +252,7 @@ function describeArtifact(entry: ArtifactRegisterRecord, targetKind: CapsuleTarg
 
 function listRecallRefs(registered: ReadonlyMap<string, ArtifactRegisterRecord>): string[] {
   return [...registered.values()]
-    .filter((entry) => entry.artifactKind !== "capsule")
+    .filter((entry) => entry.artifactKind !== "capsule" && entry.tool !== CONVERSATION_TOOL)
     .slice(-MAX_REFS)
     .map((entry) => entry.ref);
 }
@@ -415,8 +411,9 @@ export class CapsuleCompiler {
     const compiledAtSeq = store.getLastSeq();
     const modelSection = await enrich(options);
     const workspace = await inspectWorkspace(options, 0, true);
-    await this.keepConversation(options);
-    const { facts, text } = this.renderCapsule(options, workspace, modelSection);
+    const exchanges = listExchanges(visibleRecords(store));
+    const archive = await this.keepConversation(options, exchanges);
+    const { facts, text } = this.renderCapsule(options, workspace, archive, modelSection);
     const entry = await artifacts.writeArtifact({
       kind: "capsule",
       view: "text",
@@ -433,39 +430,78 @@ export class CapsuleCompiler {
     };
   }
 
-  private async keepConversation({ store, artifacts }: CompileSources): Promise<void> {
-    const exchanges = listExchanges(visibleRecords(store));
-    const last = exchanges.at(-1);
-    const isLastWhole = !last || last.answer.length <= MAX_ASSISTANT_CHARS;
-    if (isLastWhole && describeConclusions(exchanges.slice(0, -1)).isComplete) return;
-    const entry = await artifacts.writeArtifact({
-      kind: "output",
-      view: "text",
-      refPrefix: "out",
-      tool: "conversation",
-      content: renderConversation(exchanges),
-    });
-    ensureArtifactRecorded(store, entry);
-  }
-
   async compileDelta(options: CompileDeltaOptions): Promise<DeltaPayload> {
     const toSeq = options.store.getLastSeq();
     const workspace = await inspectWorkspace(options, options.sinceSeq, true);
-    return this.renderDelta(options, workspace, toSeq);
+    const hasNews = this.listNews(options).length > 0;
+    const exchanges = hasNews ? listExchanges(visibleRecords(options.store)) : [];
+    const archive = await this.keepConversation(options, exchanges);
+    return this.renderDelta(options, workspace, toSeq, archive);
   }
 
   async previewCapsuleText(options: CompileSources): Promise<string> {
-    return this.renderCapsule(options, await inspectWorkspace(options, 0, false)).text;
+    const workspace = await inspectWorkspace(options, 0, false);
+    return this.renderCapsule(options, workspace, this.previewArchive(options)).text;
   }
 
   async previewDeltaText(options: CompileDeltaOptions): Promise<string> {
     const workspace = await inspectWorkspace(options, options.sinceSeq, false);
-    return this.renderDelta(options, workspace, options.store.getLastSeq()).text;
+    const toSeq = options.store.getLastSeq();
+    return this.renderDelta(options, workspace, toSeq, this.previewArchive(options)).text;
+  }
+
+  private async keepConversation(
+    { store, artifacts }: CompileSources,
+    exchanges: readonly Exchange[],
+  ): Promise<Archive | undefined> {
+    if (exchanges.length === 0) return undefined;
+    const { text, ranges } = renderConversation(exchanges);
+    const latest = visibleRecords(store)
+      .filter(isKind("artifact_register"))
+      .findLast(({ tool }) => tool === CONVERSATION_TOOL);
+    const latestText = latest && (await artifacts.readViewText(latest.ref).catch(() => undefined));
+    if (latest && latestText === text) return { ref: latest.ref, ranges };
+    const entry = await artifacts.writeArtifact({
+      kind: "output",
+      view: "text",
+      refPrefix: "out",
+      tool: CONVERSATION_TOOL,
+      content: text,
+    });
+    ensureArtifactRecorded(store, entry);
+    return { ref: entry.ref, ranges };
+  }
+
+  private previewArchive({ store }: CompileSources): Archive {
+    const { ranges } = renderConversation(listExchanges(visibleRecords(store)));
+    return { ref: PREVIEW_REF, ranges };
+  }
+
+  private listNews({ store, sinceSeq, excludeLaneIds = [] }: CompileDeltaOptions): Exchange[] {
+    return listExchanges(visibleRecords(store)).filter(
+      ({ seq, laneId }) => seq > sinceSeq && !excludeLaneIds.includes(laneId),
+    );
+  }
+
+  private renderArchiveHint(
+    archive: Archive,
+    exchanges: readonly Exchange[],
+    targetKind: CapsuleTarget,
+  ): string[] {
+    const { start, end } = archive.ranges.get(exchanges.at(-1)?.seq ?? -1) ?? { start: 1, end: 1 };
+    const how =
+      targetKind === "api"
+        ? `for example unfold({ ref: "${archive.ref}", startLine: ${start}, endLine: ${end} }) for the last turn`
+        : "straight from that file";
+    return [
+      `Everything said and every tool call is stored in ${archive.ref}. Each turn is listed with its lines there. When you need a detail that is not written here, read only those lines, ${how}, before you guess, ask, or redo the work.`,
+    ];
   }
 
   private renderCapsule(
     { store, artifacts, targetKind }: CompileSources,
     workspace: WorkspaceState,
+    archive: Archive | undefined,
     modelSection?: ModelSection,
   ): { facts: CapsuleFacts; text: string } {
     const records = visibleRecords(store);
@@ -473,8 +509,8 @@ export class CapsuleCompiler {
     const closes = records.filter(isKind("branch_close"));
     const messages = listUserMessages(records);
     const exchanges = listExchanges(records);
-    const lastAnswer = exchanges.at(-1)?.answer;
-    const conclusions = describeConclusions(exchanges.slice(0, -1)).items;
+    const last = exchanges.findLast(({ answer }) => answer);
+    const earlier = exchanges.filter((exchange) => exchange !== last);
     const objective = truncateText(messages.at(-1) ?? "", MAX_OBJECTIVE_CHARS);
     const facts: CapsuleFacts = {
       constraints: selectConstraints(messages.slice(0, -1)),
@@ -495,22 +531,37 @@ export class CapsuleCompiler {
       ...section("Active objective (latest user message)", [objective || "(none recorded)"]),
       ...section("Earlier user messages and constraints (verbatim)", bullets(facts.constraints)),
       ...section("Notes from the previous model", linked(describeModelSection(modelSection))),
-      ...section("Earlier requests and how they were answered", linked(bullets(conclusions))),
+      ...section(
+        "Full conversation",
+        archive ? linked(this.renderArchiveHint(archive, exchanges, targetKind)) : [],
+      ),
+      ...section(
+        "Earlier turns and how they ended",
+        archive ? linked(bullets(describeConclusions(earlier, archive))) : [],
+      ),
       ...section("Branch findings", linked(bullets(facts.foldSummaries))),
       ...section("Rejected approaches (do not retry)", linked(bullets(facts.negativeMemory))),
       ...section("Workspace", linked(describeWorkspace(workspace))),
       ...section("Recent commands", linked(bullets(facts.recentCommands))),
-      ...section("Last assistant message", linked(lastAnswer ? [truncateText(lastAnswer, MAX_ASSISTANT_CHARS)] : [])),
+      ...section(
+        "Last assistant message",
+        last && archive
+          ? linked([truncateText(last.answer, MAX_ASSISTANT_CHARS), `(turn: ${cite(archive, [last])})`])
+          : [],
+      ),
       ...this.renderRecall(facts.recallRefs, registered, artifacts, targetKind),
     ].join("\n");
     return { facts, text };
   }
 
   private renderDelta(
-    { store, artifacts, targetKind, sinceSeq, excludeLaneIds = [] }: CompileDeltaOptions,
+    options: CompileDeltaOptions,
     workspace: WorkspaceState,
     toSeq: number,
+    archive: Archive | undefined,
   ): DeltaPayload {
+    const { store, artifacts, targetKind, sinceSeq, excludeLaneIds = [] } = options;
+    const news = this.listNews(options);
     const all = visibleRecords(store);
     const recent = all.filter(
       (record) =>
@@ -535,6 +586,19 @@ export class CapsuleCompiler {
         keepLatest(conversation, MAX_DELTA_MESSAGES).flatMap((item) =>
           item.startsWith("user: ") ? bullets([item]) : linked([item]),
         ),
+      ),
+      ...section(
+        "Full conversation",
+        archive && news.length > 0
+          ? [
+              ...this.renderArchiveHint(archive, news, targetKind).map((item) =>
+                renderRefs(item, artifacts, targetKind),
+              ),
+              ...linked(
+                news.slice(-MAX_DELTA_MESSAGES).map((exchange) => describeTurn(exchange, archive)),
+              ),
+            ]
+          : [],
       ),
       ...section("Closed branches", linked(branchCloses)),
       ...section(
