@@ -2,6 +2,7 @@ import type { PermissionRule } from "../core/permission-rules.js";
 import type { PermissionDecision, PermissionRequest } from "../core/types.js";
 import type { InputController } from "./input.js";
 import { isRich, style, type TermCaps } from "./ui/caps.js";
+import { breathe, FRAME_MS, glow } from "./ui/motion.js";
 import { renderDiff } from "./ui/diff-view.js";
 import type { TrunkFrame } from "./ui/trunk.js";
 import { displayWidth, escapeControls, stripAnsi, truncateWidth, wrapProse } from "./ui/width.js";
@@ -87,7 +88,7 @@ function hang(text: string, bar: string, caps: TermCaps): string[] {
   const [, open = "", content = "", close = ""] = STYLED_LINE.exec(text)!;
   return wrapProse(content, room)
     .split("\n")
-    .map((line) => `${bar}${line}`);
+    .map((line) => `${bar}${open}${line}${close}`);
 }
 
 function askPolitely(toolName: string): string {
@@ -138,7 +139,7 @@ async function withPulse<T>(
 
 async function readDecision(
   question: string,
-  { input, write, signal, grants = [] }: PermissionPromptOptions,
+  { input, write, caps, signal, grants = [] }: PermissionPromptOptions,
 ): Promise<PermissionDecision> {
   const parse = (answer: string): PermissionDecision | undefined => {
     const decision = parsePermissionAnswer(answer);
@@ -146,12 +147,14 @@ async function readDecision(
   };
   if (!input.isInteractive) return parse((await input.ask(question, signal)) ?? "") ?? "deny";
   write(question);
-  for (;;) {
-    const key = await input.readKey(signal);
-    if (key === undefined || CANCEL_KEYS.has(key)) return "deny";
-    const decision = parse(key);
-    if (decision) return decision;
-  }
+  return withPulse(question, { write, caps }, async () => {
+    for (;;) {
+      const key = await input.readKey(signal);
+      if (key === undefined || CANCEL_KEYS.has(key)) return "deny";
+      const decision = parse(key);
+      if (decision) return decision;
+    }
+  });
 }
 
 function describeGrants(grants: readonly PermissionRule[]): string[] {
@@ -222,11 +225,8 @@ export async function promptPermission(
   const choices = isFramed
     ? renderRichChoices(grants, caps, frame)
     : { notes: "", question: describeChoices(request, grants, caps) };
-  write(
-    isFramed
-      ? `${frame.spacer}${renderRichRequest(request, caps, frame)}\n${choices.notes}`
-      : `${renderPermissionRequest(request, caps)}\n`,
-  );
+  const block = isFramed ? `${renderRichRequest(request, caps, frame)}\n${choices.notes}` : "";
+  write(isFramed ? `${frame.spacer}${block}` : `${renderPermissionRequest(request, caps)}\n`);
   await input.drain();
   if (signal?.aborted) return "deny";
   const answer = await readDecision(choices.question, options);
