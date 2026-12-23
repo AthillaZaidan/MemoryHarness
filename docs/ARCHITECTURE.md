@@ -432,7 +432,8 @@ A switch must succeed even when the outgoing model is unavailable or rate-limite
 - **Between-turn boundary only:** Switching or borrowing is rejected while a `tool_use` is pending.
 - **Switch Cost Guard:** Before switching, `LaneManager` prints a single-line estimate comparing raw transcript tokens vs capsule/delta tokens, `targetLane.warmth()`, and chosen return strategy, allowing user override.
 - **Interactive borrow:** In a terminal, `/borrow` does not change lanes. It starts a user-led agent with a capsule, so the primary lane stays free and its cache stays untouched. The `A → B → A` transfer below serves piped sessions and the SDK.
-- **Settled sessions:** When the last turn ended normally, `/model` tells the new model that the work is finished and that it must wait. Only an interrupted or failed turn is continued.
+- **Settled sessions:** When the last turn ended normally, `/model` calls `switchBeforeNextTurn`. It records a `lane_switch` with `isDeferred` and sends no request. `runTurn` finds from the ledger that a handoff is owed: the lane has no user message since that switch, and other lanes have messages it has not seen. It then adds the capsule or delta, with a note that the earlier requests are finished, to the user's message. Because nothing is kept in memory, this also holds after `/undo`, `/compact` and a restart.
+- **Unsettled sessions:** After an interrupted or failed turn, `switchTo` runs a turn at once and the new model continues the work. Vendor-managed CLI lanes from older sessions always use `switchTo`, and are told to wait when the session is settled.
 - **`lastSeenSeq` safety:** `targetLane.lastSeenSeq` updates (via persisted `lane_update`) **only after** `targetLane` accepts the turn and emits `turn_end`.
 - **Return policy** (configurable thresholds, user-overridable):
 
