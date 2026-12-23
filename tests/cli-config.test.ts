@@ -81,6 +81,16 @@ describe("config", () => {
     expect(hasErrors).toBe(false);
   });
 
+  test("a repository keeps its denials when it also tries to allow", () => {
+    const permissionRules = { run_shell: { "echo *": "allow", "git push *": "deny" } };
+    writeWorkspace({ permissionRules });
+    const { workspace, warnings, hasErrors } = load();
+    expect(workspace.permissionRules).toEqual(permissionRules);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("allow grants nothing here");
+    expect(hasErrors).toBe(false);
+  });
+
   test("a workspace lane does not inherit the user's model", () => {
     writeUser({ lane: "anthropic", model: "claude-opus-5-6", theme: "light" });
     writeWorkspace({ lane: "gemini" });
@@ -93,7 +103,7 @@ describe("config", () => {
     expect(loaded.config).toEqual({});
     expect(loaded.warnings).toHaveLength(2);
     expect(JSON.stringify(loaded)).not.toContain("private");
-    expect(loaded.warnings[0]).toContain("environment variables");
+    expect(loaded.warnings[0]).toContain("mh login");
   });
 
   test("reports invalid values and invalid JSON", () => {

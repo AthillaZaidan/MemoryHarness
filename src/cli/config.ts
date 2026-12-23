@@ -51,6 +51,7 @@ export interface LoadConfigOptions {
 interface Rule {
   expected: string;
   accepts(value: unknown): boolean;
+  describeLimit?(value: unknown): string | undefined;
 }
 
 const THEMES: readonly Theme[] = ["auto", "dark", "light", "none"];
@@ -117,8 +118,11 @@ const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
   theme: oneOf(THEMES),
   permissionRules: {
     expected: "tools mapped to ask or deny, or to patterns that map to ask or deny",
-    accepts: (value) =>
-      parsePermissionRules(value)?.every(({ action }) => action !== "allow") ?? false,
+    accepts: (value) => parsePermissionRules(value) !== undefined,
+    describeLimit: (value) =>
+      parsePermissionRules(value)?.some(({ action }) => action === "allow")
+        ? "allow grants nothing here; put it in ~/.memoryharness/config.json"
+        : undefined,
   },
   mcpServers: { expected: "an object that maps names to MCP servers", accepts: isObject },
 };
@@ -184,7 +188,7 @@ function readLayer<T extends object>(
     const shown = truncateWidth(sanitizeLine(key), 40);
     if (!Object.hasOwn(rules, key)) {
       if (SECRET_KEY.test(key)) {
-        warnings.push(`${label}: ignored "${shown}"; keep credentials in environment variables`);
+        warnings.push(`${label}: ignored "${shown}"; run mh login to save a key`);
       } else if (Object.hasOwn(USER_RULES, key)) {
         warnings.push(`${label}: ignored "${shown}"; only the user config may set it`);
       } else {
@@ -195,6 +199,8 @@ function readLayer<T extends object>(
     const rule = rules[key]!;
     if (rule.accepts(value)) {
       accepted[key] = value;
+      const limit = rule.describeLimit?.(value);
+      if (limit) warnings.push(`${label}: "${shown}": ${limit}`);
     } else {
       warnings.push(`${label}: ignored "${shown}"; expected ${rule.expected}`);
       hasErrors = true;
