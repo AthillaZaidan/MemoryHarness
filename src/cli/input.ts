@@ -3,6 +3,8 @@ import { Transform, type TransformCallback } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { Completer } from "./complete.js";
 import { createMemoryHistory, MAX_HISTORY_ENTRIES, type InputHistory } from "./history.js";
+import { SuggestionList, type Suggest } from "./suggest.js";
+import type { TermCaps } from "./ui/caps.js";
 import { stripAnsi } from "./ui/width.js";
 
 export const ENABLE_BRACKETED_PASTE = "\x1b[?2004h";
@@ -19,6 +21,16 @@ const LINE_BREAK = /\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\r\n|\r|\n/g;
 const TYPED_AHEAD =
   /\x1b\[200~([\s\S]*?)\x1b\[201~|(\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\n)|(\r\n?)|([\x7f\b])|([^\x1b\r\n\x7f\b]+|\x1b)/g;
 const PLACEHOLDER = /\[(?:paste|history) #\d+ \+\d+ lines?\]/g;
+const EDIT_KEYS = /^(?:[^\x00-\x1f\x7f]+|[\x7f\b])$/;
+const SUGGESTION_STEPS: Readonly<Record<string, 1 | -1>> = {
+  "\x1b[A": -1,
+  "\x1bOA": -1,
+  "\x10": -1,
+  "\x1b[Z": -1,
+  "\x1b[B": 1,
+  "\x1bOB": 1,
+  "\x0e": 1,
+};
 const UNSAFE_PASTED = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 
 export type InputSource = NodeJS.ReadableStream & {
@@ -34,6 +46,8 @@ export interface InputControllerOptions {
   completer?: Completer;
   onInterrupt?: () => void;
   quietMs?: number;
+  suggest?: Suggest;
+  caps?: TermCaps;
 }
 
 export interface ReadOptions {
@@ -47,6 +61,7 @@ export interface InputController {
   read(prompt: string, options?: ReadOptions): Promise<string | undefined>;
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
   readKey(signal?: AbortSignal): Promise<string | undefined>;
+  readKeys(signal?: AbortSignal): Promise<string | undefined>;
   drain(): Promise<void>;
   takeQueuedLines(): string[];
   prefill(text: string): void;
@@ -60,6 +75,7 @@ export interface InputController {
 type FilterMode = "line" | "key" | "idle";
 
 interface FilterHandlers {
+  onEdit(text: string): string;
   onKey(key: string): void;
   onInterrupt(): void;
   onPaste(text: string): string;
@@ -195,8 +211,10 @@ class TerminalInputFilter extends Transform {
   private route(text: string): void {
     if (!text) return;
     if (this.mode === "line") {
+      const edit = this.handlers.onEdit(text);
+      if (!edit) return;
       this.push(
-        text.replace(LINE_BREAK, (sequence) => {
+        edit.replace(LINE_BREAK, (sequence) => {
           this.continuations.push(sequence !== "\r" && sequence !== "\r\n");
           return "\r";
         }),
@@ -220,6 +238,7 @@ class TerminalInputFilter extends Transform {
 
 interface Waiter {
   kind: "prompt" | "answer" | "key";
+  acceptsSequences?: boolean;
   prompt: string;
   continuationPrompt: string;
   parts: string[];
@@ -257,6 +276,9 @@ class ReadlineInputController implements InputController {
   private waiter: Waiter | undefined;
   private isClosed = false;
   private isReleased = false;
+  private suggestions: SuggestionList | undefined;
+  private canSuggest = false;
+  private isSuggestionDue = false;
   private readonly restoreTerminal = (): void => this.restore();
 
   constructor(options: InputControllerOptions) {
@@ -281,6 +303,7 @@ class ReadlineInputController implements InputController {
         historySize: MAX_HISTORY_ENTRIES,
         escapeCodeTimeout: PARTIAL_ESCAPE_MS,
       });
+      this.filter.on("keypress", () => this.scheduleSuggestions());
       output.write(ENABLE_BRACKETED_PASTE);
       process.once("exit", this.restoreTerminal);
       input.pipe(this.filter);
@@ -342,6 +365,13 @@ class ReadlineInputController implements InputController {
 
   readKey(signal?: AbortSignal): Promise<string | undefined> {
     return this.isInteractive ? this.wait("key", "", "", signal) : Promise.resolve(undefined);
+  }
+
+  async readKeys(signal?: AbortSignal): Promise<string | undefined> {
+    if (!this.isInteractive) return undefined;
+    const keys = this.wait("key", "", "", signal);
+    if (this.waiter?.kind === "key") this.waiter.acceptsSequences = true;
+    return keys;
   }
 
   async drain(): Promise<void> {
@@ -406,6 +436,7 @@ class ReadlineInputController implements InputController {
 
   private createFilter(): TerminalInputFilter {
     return new TerminalInputFilter({
+      onEdit: (text) => this.steerSuggestions(text),
       onKey: (key) => this.acceptKey(key),
       onInterrupt: () => this.interruptKey(),
       onPaste: (text) => this.collapsePaste(text),
@@ -503,6 +534,8 @@ class ReadlineInputController implements InputController {
   private stashDraft(waiter: Waiter): void {
     const { rl, filter } = this;
     if (!this.isInteractive) return;
+    this.hideSuggestions();
+    this.canSuggest = false;
     const draft = [...waiter.parts, rl.line].join("\n");
     waiter.parts = [];
     rl.write(null, { ctrl: true, name: "e" });
@@ -539,7 +572,66 @@ class ReadlineInputController implements InputController {
   }
 
   private acceptKey(key: string): void {
-    if (this.waiter?.kind === "key" && [...key].length === 1) this.waiter.settle(key);
+    if (this.waiter?.kind !== "key") return;
+    if (this.waiter.acceptsSequences || [...key].length === 1) this.waiter.settle(key);
+  }
+
+  private steerSuggestions(text: string): string {
+    const { suggestions } = this;
+    if (!suggestions) {
+      this.canSuggest = EDIT_KEYS.test(text);
+      return text;
+    }
+    const step = SUGGESTION_STEPS[text];
+    if (step) {
+      suggestions.move(step);
+      this.drawSuggestions();
+      return "";
+    }
+    this.hideSuggestions();
+    this.canSuggest = EDIT_KEYS.test(text);
+    if (text === "\x1b") return "";
+    if (text === "\t") {
+      this.canSuggest = suggestions.isDirectory;
+      return `${suggestions.completion()}${suggestions.kind === "command" ? " " : ""}`;
+    }
+    if (text !== "\r" || suggestions.isExact) return text;
+    if (suggestions.kind === "command") return `${suggestions.completion()}\r`;
+    this.canSuggest = suggestions.isDirectory;
+    return suggestions.completion();
+  }
+
+  private scheduleSuggestions(): void {
+    if (this.isSuggestionDue || !this.options.suggest) return;
+    this.isSuggestionDue = true;
+    setImmediate(() => {
+      this.isSuggestionDue = false;
+      this.updateSuggestions();
+    });
+  }
+
+  private updateSuggestions(): void {
+    const { waiter, rl } = this;
+    const { suggest, caps } = this.options;
+    const isReading = !this.isClosed && !this.isReleased && waiter?.kind === "prompt";
+    if (!isReading || !this.canSuggest || waiter.parts.length > 0 || rl.cursor !== rl.line.length) {
+      return this.hideSuggestions();
+    }
+    const found = suggest?.(rl.line);
+    if (!found || !caps?.cursor) return this.hideSuggestions();
+    this.suggestions = new SuggestionList(found, caps);
+    this.drawSuggestions();
+  }
+
+  private drawSuggestions(): void {
+    const { cols } = this.rl.getCursorPos();
+    this.options.output.write(this.suggestions!.render(cols));
+  }
+
+  private hideSuggestions(): void {
+    if (!this.suggestions) return;
+    this.suggestions = undefined;
+    this.options.output.write("\x1b[J");
   }
 
   private interruptKey(): void {
