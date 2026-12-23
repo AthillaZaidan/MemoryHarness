@@ -279,6 +279,15 @@ lane: agy-cli
 Review the change that you are given. Report only real problems, worst first.
 ```
 
+### Which model an agent uses
+
+An agent runs on the model of the agent that starts it, with one exception: when you use Claude, `explore` runs on Haiku 5.5 with low effort. Searching reads a lot and needs little thought, so it is where a small model saves the most. In one test, the same search of this repository cost $0.02 at API prices instead of $2.17 on Sonnet, and took one minute instead of five. The Sonnet report was more precise, so name a stronger model when details matter:
+
+- **Once:** ask for it, for example "explore this with an agent on `claude-cli:claude-sonnet-5-6`".
+- **Always:** add your own `explore.md` with a `lane`. It replaces the built-in type.
+
+In an agent file, `lane` names a provider and optionally a model. `model: haiku`, `sonnet` or `opus` picks that model when the agent runs on Claude, and `model: inherit` keeps the model of the agent that starts it.
+
 ## Web search and pages
 
 `webfetch` reads a page as Markdown. `websearch` uses Exa without a key by default, so your queries go to Exa. With a key from `mh login`, it uses that service: Exa, then Brave, then Tavily. To choose one, set `search` in your user configuration:

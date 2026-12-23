@@ -94,7 +94,8 @@ Without a choice, `mh` uses the lane in your [configuration](#configuration), th
 
 - **Ollama:** `mh` looks on `127.0.0.1:11434`; set `OLLAMA_HOST` for another address. The context budget is 32,768 tokens by default. It does not change the context size of the Ollama server, so set that to match.
 - **Other OpenAI-compatible servers:** set `OPENAI_BASE_URL` and use the `openai` lane. OpenRouter reads `OPENROUTER_API_KEY`.
-- **Longer cache lifetime:** `--cache-retention 1h` keeps the Anthropic prompt cache for an hour instead of 5 minutes.
+- **Cache lifetime:** `--cache-retention 5m` or `1h` sets how long the Claude prompt cache lives. Writing the 1-hour cache costs more. By default, `anthropic` uses 5 minutes, `claude-cli` uses an hour with a subscription, and agents use 5 minutes on both.
+- **Haiku 5.5:** a prompt above 100,000 tokens costs five times as much per token, so the context budget is 90,000 tokens there unless you set another.
 
 ## Everyday use
 
