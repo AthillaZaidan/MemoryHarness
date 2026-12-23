@@ -2626,6 +2626,11 @@ export class ReplSession {
     if (key === undefined) return;
     if (forceStrategy) this.print(`Override: ${[...flags][0]}`);
     const isSettled = this.isLastTurnSettled();
+    const deferred = isSettled ? await this.manager.switchBeforeNextTurn(key, { forceStrategy }) : undefined;
+    if (deferred) {
+      this.print(this.describeArrival(deferred));
+      return;
+    }
     await this.withTurn(async (signal, view) => {
       const result = await this.manager.switchTo(key, {
         signal,
@@ -2643,7 +2648,11 @@ export class ReplSession {
     });
   }
 
-  private describeArrival({ laneId, returnStrategy, capsuleRef }: TransferResult): string {
+  private describeArrival({
+    laneId,
+    returnStrategy,
+    capsuleRef,
+  }: Pick<TransferResult, "laneId" | "returnStrategy" | "capsuleRef">): string {
     const { caps } = this.screen;
     if (!isRich(caps)) {
       return `Now on ${laneId} (${returnStrategy}${capsuleRef ? `, ${capsuleRef}` : ""}).`;
@@ -2651,15 +2660,18 @@ export class ReplSession {
     const carried =
       returnStrategy === "resume_delta"
         ? "picked up its own session, plus what changed since"
-        : `started from a summary${capsuleRef ? ` you can read with /unfold ${capsuleRef}` : ""}`;
+        : capsuleRef
+          ? `started from a summary you can read with /unfold ${capsuleRef}`
+          : visibleRecords(this.store).some(({ kind }) => kind === "turn_event")
+            ? "gets a summary with your next message"
+            : "ready for your first message";
     return `${style(caps, "bough", "⇄")} now on ${style(caps, "bold", friendlyModel(this.activeLane.modelId))}  ${style(caps, "muted", carried)}`;
   }
 
   private isLastTurnSettled(): boolean {
-    const last = recordsOf(this.store, "turn_event").findLast(
-      ({ laneId }) => laneId === this.activeLane.id,
-    );
-    return last?.type === "turn_end" && last.text === "end_turn";
+    const last = visibleRecords(this.store).findLast((record) => record.kind === "turn_event");
+    if (last?.kind !== "turn_event") return true;
+    return last.type === "turn_end" && last.text === "end_turn";
   }
 
   private async lend(name: string, task: string): Promise<void> {
