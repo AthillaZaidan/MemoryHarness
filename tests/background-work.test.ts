@@ -400,3 +400,31 @@ describe("drawing the helpers", () => {
     expect(board.isEmpty).toBe(true);
   });
 });
+
+test("/model changes the model at once, and the next message brings the conversation", async () => {
+  let isDown = false;
+  scripts["main"] = () => {
+    if (isDown) throw new Error("no credit left");
+    return "ok";
+  };
+  await start();
+  send("the code word is heron\r");
+  await waitFor("╰─ ");
+  let from = written.length;
+  isDown = true;
+  send("/model sim:gpt-5-6\r");
+  await waitFor("gets a summary with your next message", from);
+  await waitFor("gpt 5.6 yolo ❯", from);
+  expect(seen["main"]).toHaveLength(1);
+  from = written.length;
+  send("are you there?\r");
+  await waitFor("gpt-5-6 has not answered yet. /model sim goes back.", from);
+  expect(seen["main"]!.at(-1)).toContain("the code word is heron");
+  await waitFor("gpt 5.6 yolo ❯", from);
+  from = written.length;
+  isDown = false;
+  send("/model sim\r");
+  await waitFor("⇄ now on sonnet 5.6", from);
+  expect(seen["main"]).toHaveLength(3);
+  expect(seen["main"]!.at(-1)).toContain("are you there?");
+});
