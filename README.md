@@ -121,6 +121,8 @@ To return later, use `mh --continue` for the latest session of the project, or `
 Long work does not hold the prompt.
 
 - **Get a second opinion without a command.** Write "ask Gemini if this plan is sound", and your model asks it. With two providers signed in, it can also do this by itself: before a decision that is costly to reverse, when its fixes keep failing, or before it finishes a risky change. More in the guide: [when it asks another model](docs/GUIDE.md#when-it-asks-another-model).
+- **Skip the commands.** Write "take that back", "switch to Gemini and finish the tests" or "what did this cost?", and the model [runs the right feature](docs/GUIDE.md#say-it-in-plain-words).
+- **Keep going when a limit is reached.** `mh` offers to continue the unfinished work with another provider that is ready.
 - **Borrow a second model.** `/borrow gemini check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
 - **See and talk to everyone in one window.** Ctrl-T opens the [agent window](docs/GUIDE.md#the-agent-window): a timeline of the main model and every agent, with the conversation of the one you select. You can send any of them a message, answer its permission questions or stop it, and the work goes on behind it.
 - **Let go of a slow command.** Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.

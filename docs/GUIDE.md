@@ -57,6 +57,26 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 - Ctrl-T opens the [agent window](#the-agent-window). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
+### Say it in plain words
+
+You do not have to know the commands. In an interactive session the model runs these when you ask in your own words, in any language:
+
+| You write | What happens |
+| :--- | :--- |
+| "Take that back" | `/undo`, also for several turns. The message that asked for it leaves no trace |
+| "Bring it back after all" | `/redo` |
+| "Switch to Gemini and finish the tests" | `/model gemini`, then Gemini does the rest of your message |
+| "What did this cost?" | The model reads `/stats` and answers |
+| "Open the session about the login bug" | It looks through your sessions and opens the one that fits |
+| "Start over", "save this conversation", "make the context smaller" | `/clear`, `/export`, `/compact` |
+| "What is wrong with my setup?", "What can you do?" | It reads `/doctor` or `/help` and answers |
+
+A change runs when the turn ends, and the command appears at the prompt, so you see what ran. If you stop the turn with Ctrl-C, nothing runs. Undo, redo and export touch files, so they follow the same [permissions](#permission-rules) as an edit; the tool is named `session`. The model cannot change the permission mode, sign in or out, or approve MCP servers and plugins. Those stay with you.
+
+### When a limit is reached
+
+If your plan or credit runs out, or an account is signed out, `mh` asks what to do instead of only showing the error. You can continue with another provider that is ready, sign in, or leave it. The other model gets a summary and goes on with the unfinished work. `mh` never moves the conversation to another provider without asking.
+
 ## Sign in
 
 `/login` in a session, or `mh login` in a shell, shows every account with its status and lets you pick one. Give a name to skip the menu.
