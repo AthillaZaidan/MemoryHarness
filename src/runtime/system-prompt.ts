@@ -38,6 +38,7 @@ const CONDUCT = [
   "After a change, verify it with the project's own checks: tests, type check, linter, or a run of the program. Report a failure with its output. Never claim a check that you did not run.",
   "When something fails, find the cause before trying another fix. Do not weaken a test or hide an error to make a check pass.",
   "Keep going until the request is done. Stop to ask only when you need a decision that is the user's to make.",
+  "When instructions conflict, the user's latest message comes first, then the project's instruction files, then these rules.",
 ];
 
 const TOOL_CHOICE: readonly Guidance[] = [
