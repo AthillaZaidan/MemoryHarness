@@ -72,6 +72,26 @@ const TOOL_CHOICE: readonly Guidance[] = [
   },
 ];
 
+const SCALE_CHOICE: readonly Guidance[] = [
+  { tools: [], text: "A few calls: make them directly." },
+  {
+    tools: ["execute"],
+    text: "Many similar calls, and you need only a filtered or combined result: execute.",
+  },
+  {
+    tools: ["branch", "fold"],
+    text: "Several steps of your own thinking whose details you will not need later: branch, then fold.",
+  },
+  {
+    tools: ["agent"],
+    text: "A self-contained task that can run while you do something else, needs a fresh view, or belongs on another provider: agent.",
+  },
+  {
+    tools: ["run_shell", "shell_output"],
+    text: "A command that runs for more than about a minute or does not end: run_shell in the background.",
+  },
+];
+
 const PARALLEL_CALLS =
   "Make independent read-only calls in one step so that they run at the same time.";
 
@@ -117,13 +137,18 @@ export function buildSystemPrompt({
   role = LEAD_ROLE,
 }: SystemPromptOptions): string {
   const has = (...names: readonly string[]): boolean => names.every((name) => toolNames.has(name));
-  const choices = TOOL_CHOICE.filter(({ tools }) => has(...tools)).map(({ text }) => text);
+  const pick = (guidance: readonly Guidance[]): string[] =>
+    guidance.filter(({ tools }) => has(...tools)).map(({ text }) => text);
+  const scales = pick(SCALE_CHOICE);
   const skillList = has(SKILL_TOOL_NAME) ? describeSkills(skills) : "";
   const { workspace, platform, today, isGitRepo } = environment;
   return [
     role,
     renderList("Working", CONDUCT),
-    renderList("Choosing tools", [...choices, PARALLEL_CALLS]),
+    renderList("Choosing tools", [...pick(TOOL_CHOICE), PARALLEL_CALLS]),
+    ...(scales.length > 1
+      ? [renderList("Choosing how to run the work", scales)]
+      : []),
     ...(has("branch", "unfold") ? [renderList("Context", CONTEXT_GUIDANCE)] : []),
     ...(has("agent") ? [renderList("Agents", AGENT_GUIDANCE)] : []),
     ...(role !== LEAD_ROLE && has("agent_send") ? [renderList("Other agents", [PEER_GUIDANCE])] : []),

@@ -314,5 +314,8 @@ describe("system prompt", () => {
     expect(full).toContain("Use websearch");
     expect(full).toContain("# Agents");
     expect(full).toContain("Workspace: /w (git repository)");
+    expect(small).not.toContain("Choosing how to run the work");
+    expect(full).toMatch(/A few calls[^]*fresh view/);
+    expect(full).not.toContain("filtered or combined result");
   });
 });
