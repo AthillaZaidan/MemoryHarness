@@ -12,6 +12,7 @@ export interface TermCaps {
   readonly cursor: boolean;
   readonly plain: boolean;
   readonly unicode: boolean;
+  readonly motion: boolean;
   readonly theme: Theme;
   readonly columns: number;
   readonly rows: number;
@@ -22,6 +23,7 @@ export interface DetectTermCapsOptions {
   env?: NodeJS.ProcessEnv;
   noColor?: boolean;
   plain?: boolean;
+  motion?: boolean;
   theme?: Theme;
   platform?: NodeJS.Platform;
 }
@@ -103,12 +105,15 @@ export function detectTermCaps(options: DetectTermCapsOptions): TermCaps {
   const isColorDefault = isCapable && theme !== "none";
   const color = !isColorDenied && (isColorForced || (!isColorForcedOff && isColorDefault));
   const cursor = isCapable && !isColorDenied;
+  const unicode = detectUnicode(env, platform);
+  const isStill = options.motion === false || Boolean(env["MH_NO_MOTION"]);
   return {
     isTTY,
     color,
     cursor,
     plain: !color && !cursor,
-    unicode: detectUnicode(env, platform),
+    unicode,
+    motion: isTTY && color && cursor && unicode && !isStill,
     theme,
     get columns() {
       return readPositive(stream.columns, DEFAULT_COLUMNS);
