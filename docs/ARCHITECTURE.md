@@ -42,7 +42,7 @@ The shared core owns persistence, artifacts, snapshots, deterministic summarizat
 ```text
                        ┌──────────────────────────────────────────┐
                        │         src/cli/ (REPL: `mh`)            │
-                       │ /switch /borrow /branch /fold /discard   │
+                       │ /model /borrow /branch /fold /discard    │
                        │ /tree /unfold /stats /bench /help /exit  │
                        └────────────────────┬─────────────────────┘
                                             ▼
@@ -411,6 +411,7 @@ A switch must succeed even when the outgoing model is unavailable or rate-limite
 
 - **Between-turn boundary only:** Switching or borrowing is rejected while a `tool_use` is pending.
 - **Switch Cost Guard:** Before switching, `LaneManager` prints a single-line estimate comparing raw transcript tokens vs capsule/delta tokens, `targetLane.warmth()`, and chosen return strategy, allowing user override.
+- **Settled sessions:** When the last turn ended normally, `/model` tells the new model that the work is finished and that it must wait. Only an interrupted or failed turn is continued.
 - **`lastSeenSeq` safety:** `targetLane.lastSeenSeq` updates (via persisted `lane_update`) **only after** `targetLane` accepts the turn and emits `turn_end`.
 - **Return policy** (configurable thresholds, user-overridable):
 
@@ -505,7 +506,7 @@ Build `src/cli/index.ts` exposing interactive REPL commands:
 - `/branch <goal>` (sends user prompt asking the model to invoke `branch({ goal })`)
 - `/fold` (exits as `auto_folded`), `/discard <reason>` (exits as `discard`) — close a branch paused via Ctrl-C at harness level
 - `/tree`, `/unfold <ref> [query]`
-- `/switch <model|lane>`, `/borrow <model|lane> <task>`
+- `/model <model|lane>` (alias `/switch`), `/borrow <model|lane> <task>`
 - `/stats` (live cache hit %, effective cost USD, avoidable misses, `lane.warmth()`)
 - `/bench [suite]`, `/help`, `/exit`
 
@@ -542,3 +543,6 @@ runRepl / runHeadless / createHarness        one per process: McpHub, PluginHost
 | MCP | `mcp/` | One hub per process. A workspace server starts only when its fingerprint is approved in `core/project-trust.ts`. OAuth tokens are stored per server URL, readable only by the user |
 | Plugins | `plugins/` | Same approval, with a hash of the whole folder. A failing hook is reported and does not end the session |
 | Credentials | `core/credentials.ts`, `cli/login.ts` | Environment first, then `auth.json`. Saved keys are never written to `process.env`, so child processes do not receive them |
+| Terminal drawing | `cli/ui/trunk.ts`, `cli/ui/stats.ts` | Used only when `isRich(caps)`: a terminal with colour, cursor movement and Unicode. Every other output keeps the plain layout, and answers always start at column 0 |
+| Menus and suggestions | `cli/menu.ts`, `cli/suggest.ts` | Without cursor movement a menu becomes a numbered list. A command without its argument opens a menu only in an interactive session; elsewhere it keeps its usage error |
+| Model lists | `cli/models.ts` | They come from the accounts themselves, cost no model request, and are kept for five minutes. A source that fails is reduced to the default model |
