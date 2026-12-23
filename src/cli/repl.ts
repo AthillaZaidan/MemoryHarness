@@ -112,7 +112,7 @@ import { createSuggest } from "./suggest.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { BONSAI_MIN_COLUMNS, growBonsai, type Leaf } from "./ui/bonsai.js";
 import { growLogo } from "./ui/logo.js";
-import { playSplash } from "./ui/splash.js";
+import { CLOSING, OPENING, playSplash } from "./ui/splash.js";
 import { LiveScreen } from "./ui/live-screen.js";
 import { cascade, easeOut, type Hue, play, type Reveal, wipe } from "./ui/motion.js";
 import { InlineScreen, SAP_FRAMES, type Screen } from "./ui/screen.js";
@@ -2840,6 +2840,8 @@ export async function runRepl(
   let session: ReplSession | undefined;
   let interruptedOnce = false;
   let exitCode = 0;
+  let isLeaving = false;
+  let isRushed = false;
   let held: string[] | undefined;
   const write = (text: string): void => void (held ? held.push(text) : output.write(text));
   const quitNow = (): void => {
@@ -2849,6 +2851,10 @@ export async function runRepl(
   };
   const onInterrupt = (): void => {
     if (input.isHandedOver) return;
+    if (isLeaving) {
+      isRushed = true;
+      return;
+    }
     const outcome = session?.interrupt() ?? "idle";
     if (outcome === "aborted") {
       interruptedOnce = true;
@@ -2936,7 +2942,7 @@ export async function runRepl(
     const [opened, isIntroduced] = await Promise.allSettled([
       opening,
       isInteractive &&
-        playSplash({
+        playSplash(OPENING, {
           write: (text) => void output.write(text),
           caps,
           isSkipped: () => input.lastInputAt > 0 || exitCode !== 0 || hasFailed,
@@ -2970,7 +2976,13 @@ export async function runRepl(
         write(`error: ${describeError(error)}\n`);
       }
     }
-    await session.sayGoodbye(() => exitCode !== 0);
+    isLeaving = true;
+    const { lastInputAt } = input;
+    const isSkipped = (): boolean => isRushed || exitCode !== 0 || input.lastInputAt !== lastInputAt;
+    const isShown =
+      isInteractive &&
+      (await playSplash(CLOSING, { write: (text) => void output.write(text), caps, isSkipped }));
+    await session.sayGoodbye(() => isShown || isSkipped());
     return exitCode;
   } finally {
     process.off("SIGINT", onInterrupt);
