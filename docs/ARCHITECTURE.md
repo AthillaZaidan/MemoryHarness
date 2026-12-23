@@ -104,6 +104,7 @@ src/
     snapshot.ts           # Git side-index tree snapshots (rev-parse --git-path) + per-snapshot non-git fallback
     summarizer.ts         # Shared deterministic summarizer for auto_folded, epoch_compact, and capsules (Phase 1)
     permissions.ts        # Default PermissionPolicy, realpath workspace check, safe shell env stripping
+    conversation.ts       # Full conversation file for handoffs, with the line range of each turn
     capsule.ts            # Deterministic CapsuleCompiler + compileDelta(sinceSeq) + optional model enrichment
     lane-manager.ts       # Model-pinned lanes, warmth(now) TTL-aware return policy, Switch Cost Guard
     telemetry.ts          # Per-request usage, effective USD cost, avoidable-miss detector
@@ -417,14 +418,14 @@ export interface Lane {
 A switch must succeed even when the outgoing model is unavailable or rate-limited. `CapsuleCompiler` compiles strictly from `turn_event`, `branch_close`, `artifact_register`, and `snapshot_record`:
 
 - **`compileCapsule()`** (~2k–4k tokens, saved as `outputs/cap_N.txt` with `kind: "capsule"`):
-  1. Verbatim user constraints & active objective. Then the final answer of each earlier turn, newest first within 12,000 characters. When some do not fit, the whole conversation is stored as an artifact and listed for recall. The greeting after a handoff is left out, so a chain of switches still carries the last real answer.
+  1. Verbatim user constraints & active objective. Then a table of contents of the conversation. Every handoff stores the full conversation, with tool calls and results, as an `out_N` artifact. Each earlier turn is listed with its line range in that file, the tools it used and its final answer, for example `"Why did the jobs fail?" (out_7:12-48; read_file x2) -> ...`. Answers fill 12,000 characters, newest first. Older turns keep only their title and lines, and the oldest share one range. The next model reads those lines with `unfold` when it needs a detail. An unchanged conversation is not stored twice. The greeting after a handoff is left out, so a chain of switches still carries the last real answer.
   2. Recent fold summaries (`findings`, `rejected`, `evidence`, `openQuestions`).
   3. Negative memory ledger (`discard` reasons).
   4. Workspace state (files changed since target lane's `lastSeenSeq` + diff ref).
   5. Recent shell commands with exit codes and recall refs.
   6. **Ref rendering by target:** For `ApiLane` targets, render ledger IDs (`out_12`, `br_1`); for `CliLane` targets, render **absolute paths** inside `outputs/` and `branches/` so the CLI can read them directly via `--add-dir`.
   7. **Optional enrichment:** When the outgoing lane is available and `warmth() === "likely_warm"`, it may supply a concise model-written section (`goal`, `decisions`, `rejected`, `nextStep`). Failure or timeout falls back silently to the deterministic base capsule.
-- **`compileDelta(sinceSeq)`:** Summarizes `turn_event`, `branch_close`, `artifact_register`, and `snapshot_record` entries with `seq > sinceSeq` plus changed files (or `"unknown"` in non-git CLI sessions).
+- **`compileDelta(sinceSeq)`:** Summarizes `turn_event`, `branch_close`, `artifact_register`, and `snapshot_record` entries with `seq > sinceSeq` plus changed files (or `"unknown"` in non-git CLI sessions). When there were new turns, it also stores the full conversation and lists the line range of each new turn.
 
 ### Switch (`A → B`), Borrow (`A → B → A`), and TTL-Aware Return Policy
 
