@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { statSync } from "node:fs";
 import path from "node:path";
 import { AnthropicAdapter } from "../api-lane/adapters/anthropic.js";
@@ -319,7 +320,7 @@ function simulatedReply(request: AdapterRequest): ScriptedResponderResult {
   }
   return {
     stopReason: "end_turn",
-    text: "Simulated reply: no model is connected. Use /switch <lane|model> to reach a real one.",
+    text: "Simulated reply: no model is connected. Use /model <lane|model> to reach a real one.",
   };
 }
 
@@ -750,6 +751,7 @@ export class ReplSession {
                 write,
                 caps,
                 signal: signal ?? this.turn?.signal,
+                frame: () => this.view?.frame(),
               });
             }),
     });
@@ -953,7 +955,7 @@ export class ReplSession {
       if (input.text.trim()) await this.runPrompt(input);
       return "continue";
     } catch (error) {
-      this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
+      this.printError(error);
       return "continue";
     } finally {
       this.busy = false;
@@ -978,7 +980,7 @@ export class ReplSession {
     try {
       await this.runPrompt({ text: this.takeNotices().join("\n\n") });
     } catch (error) {
-      this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
+      this.printError(error);
     } finally {
       this.busy = false;
     }
@@ -1033,7 +1035,7 @@ export class ReplSession {
     this.notices.push(`Resumed on lane ${plan.activeKey}.`);
     if (requested && laneKey(requested) !== plan.activeKey) {
       this.declinedLane = laneKey(requested);
-      this.notices.push(`To move to ${laneKey(requested)}, use /switch ${laneKey(requested)}.`);
+      this.notices.push(`To move to ${laneKey(requested)}, use /model ${laneKey(requested)}.`);
     }
   }
 
@@ -1343,6 +1345,7 @@ export class ReplSession {
         caps: screen.caps,
         signal: request.signal ?? this.turn?.signal,
         grants,
+        frame: this.view?.frame(),
       }),
     );
   }
@@ -1649,7 +1652,7 @@ export class ReplSession {
     const active = this.targets.get(this.manager.activeKey!)?.kind;
     if (!account?.lane || account.lane === active) return;
     if (active === "sim") await this.switchLane(account.lane);
-    else this.print(`Move this session there with /switch ${account.lane}.`);
+    else this.print(`Move this session there with /model ${account.lane}.`);
   }
 
   private async managePlugins(rest: string): Promise<void> {
@@ -1694,7 +1697,7 @@ export class ReplSession {
     }
   }
 
-  private managePermissions(rest: string): void {
+  private async managePermissions(rest: string): Promise<void> {
     const [action, value] = rest.trim().split(/\s+/);
     if (action === "mode") {
       if (!PERMISSION_MODES.includes(value as PermissionMode)) {
@@ -1737,8 +1740,7 @@ export class ReplSession {
     return { sessionId: undefined, lane: kind, modelId, endpoint };
   }
 
-  private openSession(rest: string): SessionChange | void {
-    const sessionId = rest.trim();
+  private async openSession(rest: string): Promise<SessionChange | void> {
     const { projectRoot, baseDir } = this.options;
     const others = (): MenuItem<string>[] =>
       listSessions({ projectRoot, baseDir })
@@ -1753,6 +1755,7 @@ export class ReplSession {
     const items = rest.trim() || !this.isInteractive ? [] : others();
     const sessionId = rest.trim() || (await this.pick("Continue a session", items));
     if (!sessionId) {
+      if (items.length > 0) return;
       const sessions = listSessions({ projectRoot, baseDir });
       this.print(renderSessionList(sessions, { caps: this.screen.caps, now: this.clock.now() }));
       return;
@@ -1807,6 +1810,7 @@ export class ReplSession {
     } finally {
       this.turn = undefined;
       view.finish();
+      this.view = undefined;
       const branch = this.findOpenBranch();
       if (turn.signal.aborted) this.print("Interrupted.");
       if (branch) {
@@ -1824,27 +1828,24 @@ export class ReplSession {
     }
   }
 
-  private renderStatusFooter(pausedBranchId: string | undefined): string {
+  private footerState(pausedBranchId: string | undefined): FooterState {
     const lane = this.activeLane;
     const now = this.clock.now();
     const { requestCount, cacheHitRate, totalCostUsd } = this.services.telemetry.getSummary();
     const isUnpriced = this.countUnpricedRequests() > 0 && totalCostUsd === 0;
-    return renderFooter(
-      {
-        lane: this.manager.activeKey!,
-        modelId: lane.modelId,
-        laneKind: isCliLaneKind(this.targets.get(this.manager.activeKey!)!.kind) ? "cli" : "api",
-        contextTokens: lane.estimatedTokens,
-        contextBudgetTokens: lane.contextBudgetTokens,
-        cacheHitRate: requestCount > 0 ? cacheHitRate : undefined,
-        warmth: lane.warmth(now),
-        warmRemainingMs: lane.lastActiveAt + lane.ttlMs - now,
-        costUsd: isUnpriced ? undefined : totalCostUsd + this.agents.usage.costUsd,
-        pausedBranchId,
-        runningAgents: this.agents.list().filter(({ status }) => status === "running").length,
-      },
-      { caps: this.screen.caps },
-    );
+    return {
+      lane: this.manager.activeKey!,
+      modelId: lane.modelId,
+      laneKind: isCliLaneKind(this.targets.get(this.manager.activeKey!)!.kind) ? "cli" : "api",
+      contextTokens: lane.estimatedTokens,
+      contextBudgetTokens: lane.contextBudgetTokens,
+      cacheHitRate: requestCount > 0 ? cacheHitRate : undefined,
+      warmth: lane.warmth(now),
+      warmRemainingMs: lane.lastActiveAt + lane.ttlMs - now,
+      costUsd: isUnpriced ? undefined : totalCostUsd + this.agents.usage.costUsd,
+      pausedBranchId,
+      runningAgents: this.agents.list().filter(({ status }) => status === "running").length,
+    };
   }
 
   private findCommand(name: string): Command | undefined {
@@ -2074,9 +2075,10 @@ export class ReplSession {
   }
 
   private async closeBranch(exit: "fold" | "discard", rest = ""): Promise<void> {
-    const reason = rest.trim();
-    if (exit === "discard" && !reason) throw new Error("Usage: /discard <reason>");
     const open = this.findOpenBranch();
+    if (exit === "discard" && !rest.trim() && !this.isInteractive) {
+      throw new Error("Usage: /discard <reason>");
+    }
     if (!open) throw new Error("No branch is paused. Press Ctrl-C inside a branch to pause it.");
     const reason =
       rest.trim() ||
@@ -2140,7 +2142,6 @@ export class ReplSession {
       targetLaneId: key,
       mode,
     });
-    this.print(`Switch Cost Guard: ${estimate.summary}`);
     const { returnStrategy, warmth, capsuleTokens, deltaTokens, targetEstimatedTokens } = estimate;
     const heldTokens = warmth === "likely_warm" ? 0 : targetEstimatedTokens;
     const tokens = returnStrategy === "resume_delta" ? deltaTokens + heldTokens : capsuleTokens;
@@ -2170,7 +2171,7 @@ export class ReplSession {
       names.length === 1 &&
       flags.size <= 1 &&
       [...flags].every((flag) => flag === "--fresh" || flag === "--resume");
-    if (!isValid) throw new Error("Usage: /switch <lane|model> [--fresh|--resume]");
+    if (!isValid) throw new Error("Usage: /model <lane|model> [--fresh|--resume]");
     const forceStrategy: ReturnStrategy | undefined = flags.has("--fresh")
       ? "fresh_capsule"
       : flags.has("--resume")
@@ -2273,7 +2274,7 @@ export class ReplSession {
     }
   }
 
-  private listSkills(): void {
+  private async listSkills(): Promise<void> {
     const { skills } = this.customizations;
     if (this.isInteractive && skills.length > 0) {
       const name = await this.pick(
@@ -2638,7 +2639,11 @@ async function readLineOrNotice(
   const wake = new AbortController();
   const stopListening = session.onNotice(() => wake.abort());
   try {
-    const line = await input.read(session.prompt, { signal: wake.signal, keepDraft: true });
+    const line = await input.read(session.prompt, {
+      signal: wake.signal,
+      keepDraft: true,
+      continuationPrompt: session.continuationPrompt,
+    });
     return line === undefined && wake.signal.aborted ? null : line;
   } finally {
     stopListening();
@@ -2699,6 +2704,11 @@ export async function runRepl(
     input: source,
     output,
     onInterrupt,
+    caps,
+    suggest: createSuggest({
+      commands: () => session?.commandList ?? [],
+      paths: createPathLister(projectRoot),
+    }),
     history: isInteractive ? openHistory({ filePath: defaultHistoryPath(homeDir) }) : undefined,
     completer: createCompleter({
       get commands() {
