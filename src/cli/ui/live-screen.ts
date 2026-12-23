@@ -51,6 +51,7 @@ export class LiveScreen implements Screen {
   private readonly now: () => number;
   private readonly every: NonNullable<LiveScreenOptions["every"]>;
   private live: LiveView | undefined;
+  private pinned: LiveView | undefined;
   private statusText: string | undefined;
   private showing: Showing | undefined;
   private tail = "";
@@ -143,6 +144,10 @@ export class LiveScreen implements Screen {
     this.paint();
   }
 
+  setPinned(view: LiveView | undefined): void {
+    this.pinned = view;
+  }
+
   flush(): void {
     this.paint();
   }
@@ -164,6 +169,7 @@ export class LiveScreen implements Screen {
     if (this.isClosed) return;
     this.held = undefined;
     this.live = undefined;
+    this.pinned = undefined;
     this.paint(this.settle());
     this.isClosed = true;
   }
@@ -189,6 +195,12 @@ export class LiveScreen implements Screen {
   }
 
   private region(): string[] {
+    const { caps, live, pinned, frame } = this;
+    const fixed = live && pinned ? pinned(frame).map((line) => truncateWidth(line, caps.columns - 1)) : [];
+    return [...this.moving(), ...fixed];
+  }
+
+  private moving(): string[] {
     const { caps, showing, live, tail } = this;
     if (tail) return [this.drawTail(tail)];
     const lines = showing

@@ -12,6 +12,7 @@ export interface Screen {
   hold(): () => void;
   close(): void;
   setLive?(view: LiveView | undefined): void;
+  setPinned?(view: LiveView | undefined): void;
   reveal?(reveal: Reveal, durationMs: number): void;
   settled?(): Promise<void>;
 }
