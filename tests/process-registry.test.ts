@@ -31,11 +31,12 @@ function waitForExit(child: ReturnType<typeof spawn>, timeoutMs = 2000): Promise
 
 describe("process registry", () => {
   test("tracks valid pids and ignores invalid ones", () => {
+    const before = listTrackedPids();
     registerChildProcess(undefined);
     registerChildProcess(0);
     registerChildProcess(-5);
     registerChildProcess(1.5);
-    expect(listTrackedPids()).toEqual([]);
+    expect(listTrackedPids()).toEqual(before);
 
     registerChildProcess(999_999);
     expect(listTrackedPids()).toContain(999_999);
