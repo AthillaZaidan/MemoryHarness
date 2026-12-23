@@ -6,7 +6,7 @@ import { createMemoryHistory, MAX_HISTORY_ENTRIES, type InputHistory } from "./h
 import { SuggestionList, type Suggest } from "./suggest.js";
 import type { TermCaps } from "./ui/caps.js";
 import { FRAME_MS, SHOW_CURSOR } from "./ui/motion.js";
-import { stripAnsi } from "./ui/width.js";
+import { displayWidth, stripAnsi } from "./ui/width.js";
 
 export const ENABLE_BRACKETED_PASTE = "\x1b[?2004h";
 export const DISABLE_BRACKETED_PASTE = "\x1b[?2004l";
@@ -18,6 +18,13 @@ const QUIET_INPUT_MS = 150;
 const MAX_DRAIN_MS = 1_500;
 const MAX_TYPE_AHEAD = 1 << 20;
 const INTERRUPT = "\x03";
+export const WATCH_KEY = "\x14";
+export const BACKGROUND_KEY = "\x02";
+const SHORTCUTS: Readonly<Record<FilterMode, readonly string[]>> = {
+  line: [WATCH_KEY],
+  idle: [WATCH_KEY, BACKGROUND_KEY],
+  key: [],
+};
 const RESTING_AFTER_MS = 20_000;
 const LINE_BREAK = /\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\r\n|\r|\n/g;
 const TYPED_AHEAD =
@@ -50,6 +57,13 @@ export interface InputControllerOptions {
   quietMs?: number;
   suggest?: Suggest;
   caps?: TermCaps;
+  onShortcut?: (key: string) => void;
+  onQueue?: () => void;
+}
+
+export interface TypedAhead {
+  lines: readonly string[];
+  draft: string;
 }
 
 export interface ReadOptions {
@@ -57,6 +71,7 @@ export interface ReadOptions {
   continuationPrompt?: string;
   keepDraft?: boolean;
   animate?: (frame: number) => string;
+  header?: (frame: number) => readonly string[];
 }
 
 export interface InputController {
@@ -68,6 +83,8 @@ export interface InputController {
   readKeys(signal?: AbortSignal): Promise<string | undefined>;
   drain(): Promise<void>;
   takeQueuedLines(): string[];
+  takeQueuedCommand(isWanted: (line: string) => boolean): string | undefined;
+  readonly typedAhead: TypedAhead;
   prefill(text: string): void;
   interject<T>(run: () => Promise<T>): Promise<T>;
   handOver<T>(run: () => Promise<T>): Promise<T>;
@@ -84,6 +101,14 @@ interface FilterHandlers {
   onInterrupt(): void;
   onPaste(text: string): string;
   setRawMode(enabled: boolean): void;
+  onShortcut(key: string): void;
+  onQueue(): void;
+}
+
+interface QueuedLine {
+  text: string;
+  start: number;
+  end: number;
 }
 
 function heldSuffixLength(text: string): number {
@@ -128,10 +153,29 @@ class TerminalInputFilter extends Transform {
     this.typeAhead = `${draft}${this.typeAhead}`;
   }
 
-  takeLines(cleanPaste: (text: string) => string): string[] {
+  takeLines(): string[] {
     const lines: string[] = [];
-    let draft = "";
     let consumed = 0;
+    for (const { text, end } of this.parse().lines) {
+      if (/^\s*[/!]/.test(text)) break;
+      if (text.trim()) lines.push(text);
+      consumed = end;
+    }
+    this.typeAhead = this.typeAhead.slice(consumed);
+    return lines;
+  }
+
+  takeLine(isWanted: (line: string) => boolean): string | undefined {
+    const found = this.parse().lines.find(({ text }) => isWanted(text));
+    if (!found) return undefined;
+    this.typeAhead = this.typeAhead.slice(0, found.start) + this.typeAhead.slice(found.end);
+    return found.text;
+  }
+
+  parse(): { lines: QueuedLine[]; draft: string } {
+    const lines: QueuedLine[] = [];
+    let draft = "";
+    let start = 0;
     for (const match of this.typeAhead.matchAll(TYPED_AHEAD)) {
       const [token, paste, continuation, submit, erase, typed] = match;
       if (paste !== undefined) draft += cleanPaste(paste);
@@ -143,15 +187,13 @@ class TerminalInputFilter extends Transform {
           draft = `${draft.slice(0, -1)}\n`;
           continue;
         }
-        const line = stripAnsi(draft).replace(UNSAFE_PASTED, "");
-        if (/^\s*[/!]/.test(line)) break;
-        if (line.trim()) lines.push(line);
+        const end = match.index + token.length;
+        lines.push({ text: cleanDraft(draft), start, end });
         draft = "";
-        consumed = match.index + token.length;
+        start = end;
       }
     }
-    this.typeAhead = this.typeAhead.slice(consumed);
-    return lines;
+    return { lines, draft: cleanDraft(draft) };
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
@@ -214,6 +256,10 @@ class TerminalInputFilter extends Transform {
 
   private route(text: string): void {
     if (!text) return;
+    if (SHORTCUTS[this.mode].includes(text)) {
+      this.handlers.onShortcut(text);
+      return;
+    }
     if (this.mode === "line") {
       const edit = this.handlers.onEdit(text);
       if (!edit) return;
@@ -232,7 +278,10 @@ class TerminalInputFilter extends Transform {
       return;
     }
     if (this.mode === "key") this.handlers.onKey(text);
-    else this.keepForLater(text.replaceAll("\x04", ""));
+    else {
+      this.keepForLater(text.replaceAll("\x04", ""));
+      if (/[\r\n]/.test(text)) this.handlers.onQueue();
+    }
   }
 
   private keepForLater(text: string): void {
@@ -246,6 +295,7 @@ interface Waiter {
   prompt: string;
   continuationPrompt: string;
   parts: string[];
+  header: readonly string[];
   isCancelled?: boolean;
   settle(value: string | undefined): void;
 }
@@ -255,8 +305,16 @@ interface PendingLine {
   isContinued: boolean;
 }
 
+function cleanDraft(draft: string): string {
+  return stripAnsi(draft).replace(UNSAFE_PASTED, "");
+}
+
 function endsWithContinuation(text: string): boolean {
   return /\\*$/.exec(text)![0].length % 2 === 1;
+}
+
+function composePrompt({ parts, header, prompt, continuationPrompt }: Waiter): string {
+  return parts.length > 0 ? continuationPrompt : [...header, prompt].join("\n");
 }
 
 function cleanPaste(raw: string): string {
@@ -336,7 +394,7 @@ class ReadlineInputController implements InputController {
   async read(prompt: string, options: ReadOptions = {}): Promise<string | undefined> {
     const reading = this.readLine(prompt, options);
     const { waiter } = this;
-    const { animate } = options;
+    const { animate, header } = options;
     if (!animate || !waiter || !this.options.caps?.motion) return reading;
     const startedAt = Date.now();
     let frame = 0;
@@ -344,9 +402,11 @@ class ReadlineInputController implements InputController {
     const timer = setInterval(() => {
       const isResting = Date.now() - Math.max(startedAt, this.lastInputAt) > RESTING_AFTER_MS;
       frame += 1;
+      if (this.waiter !== waiter) return;
+      const rows = header?.(frame) ?? [];
       const next = animate(isResting ? -1 : frame);
-      if (next === last || this.waiter !== waiter) return;
-      if (this.repaintPrompt(waiter, next)) last = next;
+      const shown = [...rows, next].join("\n");
+      if (shown !== last && this.repaintPrompt(waiter, next, rows)) last = shown;
     }, FRAME_MS);
     try {
       return await reading;
@@ -355,15 +415,23 @@ class ReadlineInputController implements InputController {
     }
   }
 
-  private repaintPrompt(waiter: Waiter, prompt: string): boolean {
+  private repaintPrompt(waiter: Waiter, prompt: string, header: readonly string[]): boolean {
     const { rl, options, isClosed, isReleased } = this;
     if (isClosed || isReleased || waiter.parts.length > 0) return false;
     const { rows } = rl.getCursorPos();
     if (rows >= (options.caps?.rows ?? 0) - 1) return false;
+    const isResized = header.length !== waiter.header.length;
     waiter.prompt = prompt;
-    rl.setPrompt(prompt);
+    waiter.header = header;
+    if (isResized) {
+      this.hideSuggestions();
+      this.showPrompt(composePrompt(waiter));
+      return true;
+    }
+    const shown = composePrompt(waiter);
+    rl.setPrompt(shown);
     const up = rows > 0 ? `\x1b[${rows}A` : "";
-    options.output.write(`\x1b[?2026h\x1b7${up}\r${prompt}\x1b8\x1b[?2026l`);
+    options.output.write(`\x1b[?2026h\x1b7${up}\r${shown}\x1b8\x1b[?2026l`);
     return true;
   }
 
@@ -375,8 +443,7 @@ class ReadlineInputController implements InputController {
     if (!waiter) return pending;
     const cancel = (): void => {
       waiter.isCancelled = true;
-      if (this.waiter !== waiter) return;
-      this.stashDraft(waiter);
+      if (this.waiter === waiter) this.stashDraft(waiter);
       waiter.settle(undefined);
     };
     if (signal.aborted) cancel();
@@ -431,12 +498,23 @@ class ReadlineInputController implements InputController {
   }
 
   takeQueuedLines(): string[] {
-    const lines = this.filter?.takeLines(cleanPaste) ?? [];
-    return lines.map((line) => {
-      const text = this.expandPlaceholders(line);
-      this.remember(text, line);
-      return text;
-    });
+    return (this.filter?.takeLines() ?? []).map((line) => this.acceptQueued(line));
+  }
+
+  takeQueuedCommand(isWanted: (line: string) => boolean): string | undefined {
+    const line = this.filter?.takeLine(isWanted);
+    return line === undefined ? undefined : this.acceptQueued(line);
+  }
+
+  get typedAhead(): TypedAhead {
+    const { lines = [], draft = "" } = this.filter?.parse() ?? {};
+    return { lines: lines.map(({ text }) => text).filter((text) => text.trim()), draft };
+  }
+
+  private acceptQueued(line: string): string {
+    const text = this.expandPlaceholders(line);
+    this.remember(text, line);
+    return text;
   }
 
   prefill(text: string): void {
@@ -468,7 +546,9 @@ class ReadlineInputController implements InputController {
   }
 
   redraw(): void {
-    if (!this.isClosed && this.waiter && this.waiter.kind !== "key") this.rl.prompt(true);
+    if (this.isClosed || !this.waiter || this.waiter.kind === "key") return;
+    this.forgetRows();
+    this.rl.prompt(true);
   }
 
   close(): void {
@@ -482,6 +562,10 @@ class ReadlineInputController implements InputController {
       onKey: (key) => this.acceptKey(key),
       onInterrupt: () => this.interruptKey(),
       onPaste: (text) => this.collapsePaste(text),
+      onShortcut: (key) => {
+        if (!this.waiter || this.waiter.kind === "prompt") this.options.onShortcut?.(key);
+      },
+      onQueue: () => this.options.onQueue?.(),
       setRawMode: (enabled) => void this.options.input.setRawMode?.(enabled),
     });
   }
@@ -497,21 +581,25 @@ class ReadlineInputController implements InputController {
       return Promise.resolve(undefined);
     }
     return new Promise((resolve) => {
-      const cancel = (): void => this.waiter?.settle(undefined);
-      this.waiter = {
+      const cancel = (): void => waiter.settle(undefined);
+      const waiter: Waiter = {
         kind,
         prompt,
         continuationPrompt,
         parts: [],
+        header: [],
         settle: (value) => {
           signal?.removeEventListener("abort", cancel);
-          this.waiter = undefined;
-          this.filter?.setMode("idle");
+          if (this.waiter === waiter) {
+            this.waiter = undefined;
+            this.filter?.setMode("idle");
+          }
           resolve(value);
         },
       };
+      this.waiter = waiter;
       signal?.addEventListener("abort", cancel, { once: true });
-      this.start(this.waiter);
+      this.start(waiter);
     });
   }
 
@@ -528,7 +616,7 @@ class ReadlineInputController implements InputController {
         return;
       }
     }
-    this.showPrompt(waiter.parts.length > 0 ? waiter.continuationPrompt : waiter.prompt);
+    this.showPrompt(composePrompt(waiter));
     this.filter?.setMode("line", { usesTypeAhead: waiter.kind === "prompt" });
   }
 
@@ -546,6 +634,7 @@ class ReadlineInputController implements InputController {
     }
     this.pending.push({ text, isContinued });
     const { waiter } = this;
+    if (waiter?.kind === "prompt") this.dropHeader(waiter, text);
     this.takePending();
     if (waiter?.kind === "prompt" && this.waiter === waiter) {
       this.showPrompt(waiter.continuationPrompt);
@@ -582,8 +671,24 @@ class ReadlineInputController implements InputController {
     waiter.parts = [];
     rl.write(null, { ctrl: true, name: "e" });
     rl.write(null, { ctrl: true, name: "u" });
-    this.options.output.write("\r\x1b[J");
+    const rows = waiter.header.length;
+    this.options.output.write(`${rows > 0 ? `\x1b[${rows}A` : ""}\r\x1b[J`);
+    this.forgetRows();
     if (draft) filter?.prepend(draft);
+  }
+
+  private dropHeader(waiter: Waiter, text: string): void {
+    const { caps, output } = this.options;
+    const { header, prompt, parts } = waiter;
+    waiter.header = [];
+    if (header.length === 0 || parts.length > 0 || !caps) return;
+    const inputRows = Math.floor(displayWidth(`${prompt}${text}`) / caps.columns) + 1;
+    const rows = header.length + inputRows;
+    if (rows < caps.rows) output.write(`\x1b[?2026h\x1b[${rows}A\r\x1b[J${prompt}${text}\r\n\x1b[?2026l`);
+  }
+
+  private forgetRows(): void {
+    Object.assign(this.rl, { prevRows: 0 });
   }
 
   private remember(text: string, typed: string): void {
@@ -691,7 +796,7 @@ class ReadlineInputController implements InputController {
     waiter.parts = [];
     rl.write(null, { ctrl: true, name: "e" });
     rl.write(null, { ctrl: true, name: "u" });
-    this.showPrompt(waiter.prompt);
+    this.showPrompt(composePrompt(waiter));
   }
 
   private handleClose(): void {
