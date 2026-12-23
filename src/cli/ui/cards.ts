@@ -1,3 +1,4 @@
+import { isUnreadableCall } from "../../core/tool-arguments.js";
 import type { BranchExit, LaneEvent, ToolCall, ToolResult } from "../../core/types.js";
 import { layoutWidth, style, type StyleName, type TermCaps } from "./caps.js";
 import { expandTabs, sanitizeLine, sanitizeText, truncateWidth } from "./width.js";
@@ -60,6 +61,7 @@ function firstQuestion({ questions }: ToolCall["args"]): string | undefined {
 }
 
 export function describeToolCall({ args }: ToolCall): string {
+  if (isUnreadableCall(args)) return "unreadable arguments";
   const question = firstQuestion(args);
   if (question) return question;
   const primary = PRIMARY_ARGUMENTS.map((name) => args[name]).find(
