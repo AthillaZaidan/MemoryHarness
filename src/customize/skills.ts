@@ -188,11 +188,11 @@ export function createSkillTool({
     definition: {
       name: SKILL_TOOL_NAME,
       description:
-        "Load a skill: instructions for one kind of task, sometimes with bundled files. The system prompt lists the available skills. Call this before you start work that a skill covers, then follow what it says. Pass file to read one of the skill's bundled files.",
+        "Load a skill from the list in the system prompt, or one of its bundled files.",
       inputSchema: objectSchema(
         {
-          name: { type: "string", description: "Name of the skill." },
-          file: { type: "string", description: "Bundled file to read, relative to the skill." },
+          name: { type: "string" },
+          file: { type: "string", description: "Bundled file, relative to the skill." },
         },
         ["name"],
       ),
