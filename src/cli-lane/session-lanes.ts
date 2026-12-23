@@ -3,7 +3,7 @@ import type { ProviderAdapter, ProviderProfile, SessionStore } from "../core/typ
 import { PROVIDER_PROFILES } from "../api-lane/adapters/cache-sim-engine.js";
 import { AgySessionDriver } from "./agy-session.js";
 import { ClaudeSessionDriver } from "./claude-session.js";
-import { DEFAULT_CLI_TTL_MS, type SpawnImpl } from "./cli-runner.js";
+import { DEFAULT_CLI_TTL_MS, SHORT_CLI_TTL_MS, type SpawnImpl } from "./cli-runner.js";
 import { createLatestStepCheck, VendorSessionAdapter } from "./session-adapter.js";
 
 export interface CliAdapterOptions {
@@ -13,6 +13,7 @@ export interface CliAdapterOptions {
   env?: NodeJS.ProcessEnv;
   spawnImpl?: SpawnImpl;
   store?: SessionStore;
+  cacheRetention?: "5m" | "1h";
   onLimits?: (windows: readonly LimitWindow[]) => void;
 }
 
@@ -28,7 +29,10 @@ export function createClaudeCliAdapter({
   return new VendorSessionAdapter({
     driver: new ClaudeSessionDriver(options),
     isLatestStep: store && createLatestStepCheck(store),
-    profile: profileFor("claude-sonnet-5-6", { modelId, defaultTtlMs: DEFAULT_CLI_TTL_MS }),
+    profile: profileFor("claude-sonnet-5-6", {
+      modelId,
+      defaultTtlMs: options.cacheRetention === "5m" ? SHORT_CLI_TTL_MS : DEFAULT_CLI_TTL_MS,
+    }),
   });
 }
 

@@ -34,7 +34,7 @@ Session options:
   --session <id>            Resume a session, or name a new one
   --dir <workspace>         Workspace directory (default: current directory)
   --permission <mode>       yolo (default), allow-session, ask, auto-read
-  --cache-retention <time>  Prompt cache lifetime on the anthropic lane: 5m (default) or 1h
+  --cache-retention <time>  Prompt cache lifetime on Claude lanes: 5m or 1h
   --plain                   No colors, spinner, or cursor movement
   --no-color                No colors
   --no-motion               No animations

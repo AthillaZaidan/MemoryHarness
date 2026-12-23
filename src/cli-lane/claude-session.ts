@@ -44,6 +44,7 @@ export interface ClaudeSessionDriverOptions {
   binaryPath?: string;
   env?: NodeJS.ProcessEnv;
   spawnImpl?: SpawnImpl;
+  cacheRetention?: "5m" | "1h";
   onLimits?: (windows: readonly LimitWindow[]) => void;
 }
 
@@ -143,6 +144,7 @@ class ClaudeSession implements VendorSession {
       args: buildArgs(params, endpoint),
       cwd: options.cwd,
       env: {
+        ...(options.cacheRetention ? { CLAUDE_CODE_PROMPT_CACHE_TTL: options.cacheRetention } : {}),
         ...(options.env ?? process.env),
         [TOKEN_VARIABLE]: endpoint.token,
         MCP_TOOL_TIMEOUT: String(TOOL_TIMEOUT_MS),

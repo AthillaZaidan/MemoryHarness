@@ -27,6 +27,7 @@ import {
 } from "../core/types.js";
 
 export const DEFAULT_CLI_TTL_MS = 3_600_000;
+export const SHORT_CLI_TTL_MS = 300_000;
 const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
 const STDERR_TAIL_CHARS = 2_000;
 const MAX_INLINE_RESULT_BYTES = 16 * 1024;

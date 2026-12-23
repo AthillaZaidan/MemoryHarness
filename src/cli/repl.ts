@@ -449,6 +449,7 @@ function createAdapter(request: CreateLaneRequest, endpoint: string | undefined)
         cwd: store.projectRoot,
         modelId,
         store,
+        cacheRetention,
         onLimits: (windows) => limits?.record(kind, windows),
       });
     case "agy-cli":

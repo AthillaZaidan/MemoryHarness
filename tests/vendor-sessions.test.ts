@@ -448,3 +448,32 @@ describe("agy session lane", () => {
     expect(error!.message).toContain('Run "agy" once interactively');
   });
 });
+
+test("asks claude for the cache lifetime of the lane", async () => {
+  vendor = new FakeClaude();
+  const binaryPath = installFakeBinary(root, "claude-bin");
+  const lifetimeWith = async (cacheRetention?: "5m" | "1h") => {
+    const adapter = createClaudeCliAdapter({
+      cwd: root,
+      binaryPath,
+      spawnImpl: vendor.spawnImpl,
+      modelId: "claude-haiku-5-5",
+      cacheRetention,
+      env: {},
+    });
+    vendor.play({ text: "Hi." });
+    wired = createWiredApiLane({
+      projectRoot: root,
+      baseDir: path.join(root, ".home"),
+      sessionId: `cache-${cacheRetention}`,
+      adapter,
+      permissions: new AllowAllPermissionPolicy(),
+    });
+    await turn("Hello");
+    lane().close();
+    await wired.store.close();
+    return [vendor.environments.at(-1)!["CLAUDE_CODE_PROMPT_CACHE_TTL"], adapter.profile.defaultTtlMs];
+  };
+  expect(await lifetimeWith()).toEqual([undefined, 3_600_000]);
+  expect(await lifetimeWith("5m")).toEqual(["5m", 300_000]);
+});
