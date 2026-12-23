@@ -100,10 +100,12 @@ The session is drawn as one trunk line. Each tool call is a short branch off it,
 │
 Both files in src export one function each.
 │
-╰─ ━╌╌╌╌╌╌╌╌╌ 12%  warm 59m  96% cached  8.9s  2 steps
+╰─ ━╌╌╌╌╌╌╌╌╌ 12%  warm 59m  8.9s
 ```
 
-The colour of the trunk is the temperature of the prompt cache: orange means warm, so the next turn is cheap, and blue means cold. Violet marks a branch. The footer shows how full the context is, how long the cache stays warm and how much input was reused.
+The colour of the trunk is the temperature of the prompt cache: orange means warm, so the next turn is cheap, and blue means cold. Violet marks a branch. The footer shows how full the context is, how long the cache stays warm, the cost on API lanes and the time. `/stats` has the rest.
+
+The trunk moves while the model works: sap runs along the line that is busy, and new lines grow in. The `◉` in the prompt cools from orange to blue as the cache runs out. Each session also has its own small tree, which appears when you start and leave. A green leaf is a turn, a violet one a folded branch, and `○` a discarded one. To keep everything still, use `--no-motion`, `"motion": false` in the config or `MH_NO_MOTION=1`.
 
 Answers are formatted Markdown and start at the first column, so they copy cleanly. Everything stays in your terminal's normal scrollback. `--plain`, `--no-color`, pipes and terminals without Unicode get a simpler layout, and menus there take a number.
 
@@ -197,7 +199,8 @@ Defaults come from `~/.memoryharness/config.json`, then `.memoryharness.json` in
   "model": "claude-sonnet-5-6",
   "effort": "medium",
   "contextBudgetTokens": 120000,
-  "theme": "auto"
+  "theme": "auto",
+  "motion": true
 }
 ```
 
