@@ -2484,6 +2484,8 @@ export class ReplSession {
           if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
             this.print(`Turn ended early: ${event.stopReason}`);
           }
+          const previous = event.type === "turn_end" && event.stopReason === "error" && this.manager.unprovenSwitchFrom;
+          if (previous) this.print(`${this.activeLane.modelId} has not answered yet. /model ${previous} goes back.`);
         }
       });
     } finally {
