@@ -11,7 +11,7 @@ MemoryHarness is a local coding agent harness, written from scratch in TypeScrip
 | Context rot | Dead ends, stack traces and repeated reads pile up and distract the model | The model explores in a **branch**. Only a summary (`fold`) or the reason it failed (`discard`) returns to the main conversation, called the trunk |
 | KV-cache invalidation | Editing or compacting earlier turns makes the provider process them again at full price | History is an append-only tree. A branch splits off at a tool result, so everything before it stays byte-identical and cached |
 | Oversized tool output | One large log fills the context, and cutting it can hide the real error | Outputs over 16 KB go to disk **before** they enter history. The model sees a preview of up to 8 KB and searches the rest with `unfold` |
-| Switching or borrowing models | Another model needs the whole transcript, and the first model's cache can expire meanwhile | A compact handoff **capsule** or delta replaces the transcript. `/switch` and `/borrow` show the estimated cost first |
+| Switching or borrowing models | Another model needs the whole transcript, and the first model's cache can expire meanwhile | A compact handoff **capsule** or delta replaces the transcript. `/model` and `/borrow` show the estimated cost first |
 
 Discarding a branch drops it from context only. It never reverts files; the model is told which files changed.
 
@@ -88,26 +88,45 @@ mh --lane claude-cli --dir ~/code/my-project
 
 ## Interactive sessions
 
-Answers stream as formatted Markdown. Tool calls and branches appear as cards, and a footer shows the state of the session. Everything stays in your terminal's normal scrollback. Use `--plain` to turn off colours, the spinner and cursor movement, or `--no-color` to turn off colours only.
+The session is drawn as one trunk line. Each tool call is a short branch off it, and when the model explores in a context branch, the line forks and rejoins:
+
+```text
+◉ haiku 5.5 ❯ Which files in src export functions? Use a branch.
+│
+├─╮ br_1 Find which files in src export functions
+│ ├─ find   src                                      2 lines
+│ ├─ grep   src                                      2 lines
+├─╯ br_1 folded into a summary
+│
+Both files in src export one function each.
+│
+╰─ ━╌╌╌╌╌╌╌╌╌ 12%  warm 59m  96% cached  8.9s  2 steps
+```
+
+The colour of the trunk is the temperature of the prompt cache: orange means warm, so the next turn is cheap, and blue means cold. Violet marks a branch. The footer shows how full the context is, how long the cache stays warm and how much input was reused.
+
+Answers are formatted Markdown and start at the first column, so they copy cleanly. Everything stays in your terminal's normal scrollback. `--plain`, `--no-color`, pipes and terminals without Unicode get a simpler layout, and menus there take a number.
+
+Type `/` to search commands and skills, or `@` to find a file: the arrows move, Tab completes, Enter chooses and Esc closes the list. A command that needs a choice opens a menu when you leave the choice out, and typing narrows it.
 
 | Command | What it does |
 | --- | --- |
-| `/branch <goal>` | Ask the model to explore a goal in a branch |
+| `/branch [goal]` | Ask the model to explore a goal in a branch |
 | `/fold` | Close a paused branch with an automatic summary |
-| `/discard <reason>` | Drop a paused branch and record why; files stay as they are |
+| `/discard [reason]` | Drop a paused branch and record why; files stay as they are |
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
-| `/unfold <ref> [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
-| `/switch <lane\|model> [--fresh\|--resume]` | Hand the session to another lane; `/model` does the same |
-| `/borrow <lane\|model> <task>` | Get one answer from another lane, then return |
+| `/unfold [ref] [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
+| `/model [lane\|model] [--fresh\|--resume]` | Hand the session to another model; without a name it opens a menu of the models your accounts can use. `/switch` does the same |
+| `/borrow [lane\|model] [task]` | Get one answer from another lane, then return |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/compact [focus]` | Summarise the conversation and start a new context from it |
 | `/stats` | Show cache hit rate, cost, tokens and lane warmth; `/cost` does the same |
 | `/permissions` | Show or change the mode and this project's saved approvals |
 | `/tasks [<id> \| stop <id\|all>]` | Show agents and background commands, or stop them |
-| `/login [account]`, `/logout <account>` | Sign in or out, or save or remove an API key |
+| `/login [account]`, `/logout [account]` | Sign in or out, or save or remove an API key |
 | `/mcp` | Show the MCP servers; approve, sign in to or restart them |
 | `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
-| `/skills` | List the skills |
+| `/skills` | Choose a skill to start |
 | `/clear` | Close this session and start a new one on the same lane |
 | `/sessions [id]` | List this project's sessions, or open one; `/resume` does the same |
 | `/export [path]` | Save the transcript as Markdown |
@@ -116,7 +135,7 @@ Answers stream as formatted Markdown. Tool calls and branches appear as cards, a
 | `/help` | List the commands |
 | `/exit` | Close the session |
 
-- To pick a lane and a model together, write `<lane>:<model>`, for example `/switch anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
+- To pick a lane and a model together, write `<lane>:<model>`, for example `/model anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
 - Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt. You can also type while the model works; your message reaches it after the current step.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
@@ -273,7 +292,7 @@ Both runtimes print the same report. Live runs against real models are not imple
 | `src/web/` | `websearch` and `webfetch` |
 | `src/plugins/`, `src/sdk.ts` | Plugin host and `createHarness` |
 | `src/cli/` | `index.ts` parses arguments; `repl.ts` runs interactive and headless sessions; the rest covers input, configuration, lane detection and reports |
-| `src/cli/ui/` | Terminal output: Markdown, cards, diffs, footer and screen |
+| `src/cli/ui/` | Terminal output: the trunk, menus, Markdown, diffs and stats |
 | `scripts/build.mjs` | Compiles `src/` to `dist/` |
 | `src/index.ts` | Public library entrypoint |
 
