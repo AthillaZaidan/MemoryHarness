@@ -25,6 +25,10 @@ const BINARY_NAME = "agy";
 const CONVERSATION_KEY = "antigravity.google/conversation_id";
 const DEFAULT_CALL_SETTLE_MS = 150;
 const DEFAULT_CALL_HOLD_MS = 150_000;
+const DIRECT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`;
+const DIRECT_TOOLS_VERSION = "1.5.26";
+const BUILT_IN_TOOLS_NOTE =
+  "The built-in file, search, edit, and command tools are not part of this session, and calls to them are denied.";
 
 export interface AgySessionDriverOptions {
   cwd: string;
@@ -60,12 +64,16 @@ function describeTools(tools: readonly ToolDefinition[]): string {
   return [
     `Your tools come from the MCP server "${MCP_SERVER_NAME}". Call each one with call_mcp_tool, ServerName "${MCP_SERVER_NAME}", and the ToolName and Arguments listed below.`,
     "The full schemas are listed here, so never read the schema files.",
-    `Use only the ${MCP_SERVER_NAME} tools. The built-in file, search, edit, and command tools are not part of this session, and calls to them are denied.`,
+    `Use only the ${MCP_SERVER_NAME} tools. ${BUILT_IN_TOOLS_NOTE}`,
     ...tools.map(
       ({ name, description, inputSchema }) =>
         `- ${name}: ${description} Arguments schema: ${JSON.stringify(inputSchema)}`,
     ),
   ].join("\n");
+}
+
+function isAtLeast(version: string, minimum: string): boolean {
+  return version.localeCompare(minimum, "en", { numeric: true }) >= 0;
 }
 
 function promptBlock(part: VendorPart): JsonObject {
@@ -262,12 +270,14 @@ class AgySession implements VendorSession {
 interface AgyConnection {
   client: AcpClient;
   loaded: Set<string>;
+  hasDirectTools: boolean;
 }
 
 export class AgySessionDriver implements VendorDriver {
   readonly binaryName = BINARY_NAME;
   private readonly options: AgySessionDriverOptions;
   private readonly sessions = new Map<string, AgySession>();
+  private directToolNames: ReadonlySet<string> = new Set();
   private server: McpToolServer | undefined;
   private client: AcpClient | undefined;
   private connection: Promise<AgyConnection> | undefined;
@@ -277,8 +287,8 @@ export class AgySessionDriver implements VendorDriver {
   }
 
   async open(params: VendorSessionParams): Promise<VendorSession> {
-    const { client, loaded } = await this.connect();
-    const setup = await this.describeSetup(params);
+    const { client, loaded, hasDirectTools } = await this.connect();
+    const setup = await this.describeSetup(params, hasDirectTools);
     const sessionId = await this.openSession(client, loaded, params, setup);
     loaded.add(sessionId);
     const { callSettleMs = DEFAULT_CALL_SETTLE_MS, callHoldMs = DEFAULT_CALL_HOLD_MS } = this.options;
@@ -332,7 +342,10 @@ export class AgySessionDriver implements VendorDriver {
     return sessionId;
   }
 
-  private async describeSetup({ tools, systemPrompt }: VendorSessionParams): Promise<JsonObject> {
+  private async describeSetup(
+    { tools, systemPrompt }: VendorSessionParams,
+    hasDirectTools: boolean,
+  ): Promise<JsonObject> {
     this.server ??= new McpToolServer({
       tools,
       onCall: (call) => {
@@ -344,11 +357,20 @@ export class AgySessionDriver implements VendorDriver {
     this.server.setTools(tools);
     const { url, token } = await this.server.listen();
     const headers = [{ name: "Authorization", value: `Bearer ${token}` }];
-    const append = `${systemPrompt}\n\n${describeTools(tools)}`;
+    this.directToolNames = new Set(tools.map(({ name }) => `${DIRECT_TOOL_PREFIX}${name}`));
+    const guide = hasDirectTools
+      ? `Your tools are the ones named ${DIRECT_TOOL_PREFIX}*. ${BUILT_IN_TOOLS_NOTE}`
+      : describeTools(tools);
+    const append = `${systemPrompt}\n\n${guide}`;
     return {
       cwd: this.options.cwd,
       mcpServers: [{ type: "http", name: MCP_SERVER_NAME, url, headers }],
-      _meta: { antigravity: { systemPrompt: { append } } },
+      _meta: {
+        antigravity: {
+          systemPrompt: { append },
+          ...(hasDirectTools ? { eagerMcpServers: [MCP_SERVER_NAME] } : {}),
+        },
+      },
     };
   }
 
@@ -380,19 +402,22 @@ export class AgySessionDriver implements VendorDriver {
       },
     });
     this.client = client;
-    await client.request("initialize", {
+    const { agentInfo } = await client.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
       clientInfo: { name: "memory-harness", version: "1" },
     });
-    return { client, loaded: new Set() };
+    const version = readText(asRecord(agentInfo)["version"]) ?? "0";
+    return { client, loaded: new Set(), hasDirectTools: isAtLeast(version, DIRECT_TOOLS_VERSION) };
   }
 
   private decidePermission(method: string, params: JsonObject): JsonObject | undefined {
     if (method !== "session/request_permission") return undefined;
     const { name, args, rawInput } = asRecord(params["toolCall"]);
     const input = asRecord(args ?? rawInput);
-    const isOwnTool = name === "call_mcp_tool" && input["ServerName"] === MCP_SERVER_NAME;
+    const isOwnTool =
+      this.directToolNames.has(String(name)) ||
+      (name === "call_mcp_tool" && input["ServerName"] === MCP_SERVER_NAME);
     const kind = isOwnTool ? "allow_once" : "reject_once";
     const options: unknown[] = Array.isArray(params["options"]) ? params["options"] : [];
     const option = options.find((item) => isJsonObject(item) && item["kind"] === kind);

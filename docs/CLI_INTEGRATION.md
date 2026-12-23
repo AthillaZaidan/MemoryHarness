@@ -32,6 +32,7 @@ The binary is looked up on `PATH`. If `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is
 | Vendor settings, hooks and MCP servers | not loaded | user settings still load |
 | Branch | `--resume <id> --fork-session` | `session/fork` |
 | Resume after restart | `--resume <id>` | `session/resume` |
+| How the model sees the tools | as its own tools | as its own tools from 1.5.26; before that through `call_mcp_tool`, with the schemas in the prompt |
 
 Checked against Claude Code 2.1.353 and Antigravity CLI 1.6.1.
 

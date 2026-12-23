@@ -387,17 +387,35 @@ describe("claude session lane", () => {
 });
 
 describe("agy session lane", () => {
-  test("sends the instructions and tool schemas as the system prompt", async () => {
-    start("agy");
-    vendor.play({ text: "Hi." });
-    await turn("Hello");
+  const readSetup = () => {
     const { params } = (vendor as FakeAgy).requests.find(({ method }) => method === "session/new")!;
     const { antigravity } = params["_meta"] as {
-      antigravity: { systemPrompt: { append: string } };
+      antigravity: { systemPrompt: { append: string }; eagerMcpServers?: string[] };
     };
-    expect(antigravity.systemPrompt.append).toStartWith("SYSTEM RULES");
-    expect(antigravity.systemPrompt.append).toContain("- unfold:");
+    return antigravity;
+  };
+
+  test("offers the tools directly, without their schemas in the prompt", async () => {
+    start("agy");
+    vendor.play(call("read_file", { path: "config.txt" }), { text: "Done." });
+    expect(answers(await turn("Read"))).toEqual(["Done."]);
+    const { systemPrompt, eagerMcpServers } = readSetup();
+    expect(eagerMcpServers).toEqual(["mh"]);
+    expect(systemPrompt.append).toStartWith("SYSTEM RULES");
+    expect(systemPrompt.append).toContain("mcp_mh_*");
+    expect(systemPrompt.append).not.toContain("- unfold:");
     expect(vendor.spawns).toEqual([["acp"]]);
+  });
+
+  test.each(["1.5.9", "1.4.30"])("sends the tool schemas to agy %s", async (version) => {
+    vendor = new FakeAgy();
+    (vendor as FakeAgy).version = version;
+    openLane("agy");
+    vendor.play(call("read_file", { path: "config.txt" }), { text: "Done." });
+    expect(answers(await turn("Read"))).toEqual(["Done."]);
+    const { systemPrompt, eagerMcpServers } = readSetup();
+    expect(eagerMcpServers).toBeUndefined();
+    expect(systemPrompt.append).toContain("- unfold:");
   });
 
   test("delivers a result as a prompt once agy would have timed the call out", async () => {

@@ -265,6 +265,7 @@ class FakeAgyChild extends FakeChild {
   private readonly servers = new Map<string, { url: string; authorization: string }>();
   private readonly turns = new Map<string, AbortController>();
   private readonly permissions = new Map<string, (outcome: JsonObject) => void>();
+  private isEager = false;
 
   constructor(vendor: FakeAgy) {
     super();
@@ -294,6 +295,8 @@ class FakeAgyChild extends FakeChild {
   private async handle(method: string, params: JsonObject): Promise<JsonObject> {
     const sessionId = String(params["sessionId"]);
     switch (method) {
+      case "initialize":
+        return { agentInfo: { name: "agy", version: this.vendor.version } };
       case "session/new":
         if (this.vendor.isSignedOut) throw new Error("Authentication required");
         return this.load(randomUUID(), params);
@@ -320,6 +323,8 @@ class FakeAgyChild extends FakeChild {
     const [server] = params["mcpServers"] as AcpServerEntry[];
     this.servers.set(sessionId, { url: server!.url, authorization: server!.headers[0]!.value });
     this.vendor.sessions.add(sessionId);
+    const { antigravity } = params["_meta"] as { antigravity: { eagerMcpServers?: string[] } };
+    this.isEager = antigravity.eagerMcpServers?.includes("mh") ?? false;
     return { sessionId };
   }
 
@@ -375,8 +380,10 @@ class FakeAgyChild extends FakeChild {
       if (!move.calls?.length) return { stopReason: "end_turn", usage: turnUsage };
       const outputs: string[] = [];
       for (const { name, args } of move.calls) {
-        const input = { ServerName: "mh", ToolName: name, Arguments: args };
-        const outcome = await this.requestPermission(sessionId, { name: "call_mcp_tool", args: input });
+        const toolCall = this.isEager
+          ? { name: `mcp_mh_${name}`, args: { ...args, toolSummary: "Working" } }
+          : { name: "call_mcp_tool", args: { ServerName: "mh", ToolName: name, Arguments: args } };
+        const outcome = await this.requestPermission(sessionId, toolCall);
         if (outcome["optionId"] !== "allow") throw new Error("mh tool was not allowed");
         const _meta = { "antigravity.google/conversation_id": sessionId, progressToken: "p" };
         try {
@@ -400,6 +407,7 @@ class FakeAgyChild extends FakeChild {
 export class FakeAgy extends FakeVendor {
   readonly requests: { method: string; params: JsonObject }[] = [];
   isSignedOut = false;
+  version = "1.6.2";
 
   protected createChild(): CliChildProcess {
     return new FakeAgyChild(this);
