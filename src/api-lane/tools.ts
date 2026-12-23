@@ -94,13 +94,13 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "read_file",
     description:
-      "Read a file in the workspace: text, an image (PNG, JPEG, GIF, WebP), or a PDF. Use startLine and endLine (1-indexed, inclusive) for part of a large text file, and pages for part of a PDF. Long results end with the next startLine to request.",
+      "Read a workspace file: text, an image, or a PDF. Long results end with the next startLine to request.",
     inputSchema: schema(
       {
-        path: text("File path relative to the workspace root."),
-        startLine: count("First line to read."),
-        endLine: count("Last line to read."),
-        pages: text('PDF pages to read, such as "3" or "1-5".'),
+        path: text("Relative to the workspace root."),
+        startLine: count("First line, from 1."),
+        endLine: count("Last line, inclusive."),
+        pages: text('PDF pages, such as "3" or "1-5".'),
       },
       ["path"],
     ),
@@ -108,13 +108,13 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "edit_file",
     description:
-      "Replace exact text in a workspace file. oldString must match exactly once unless replaceAll is true. Use an empty oldString to create a new file.",
+      "Replace exact text in a workspace file, or create a file.",
     inputSchema: schema(
       {
-        path: text("File path relative to the workspace root."),
-        oldString: text("Exact text to replace, or empty to create the file."),
-        newString: text("Replacement text."),
-        replaceAll: { type: "boolean", description: "Replace every occurrence." },
+        path: text("Relative to the workspace root."),
+        oldString: text("Text to replace. Must match exactly once unless replaceAll is true. Empty creates a new file."),
+        newString: text("Replacement text, or the content of the new file."),
+        replaceAll: { type: "boolean" },
       },
       ["path", "oldString", "newString"],
     ),
@@ -122,14 +122,14 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "grep",
     description:
-      "Search workspace files for literal text, or for a regular expression when regex is true. Skips .git, node_modules, files ignored by git, binary files, and symlinks.",
+      "Search the text of workspace files. Skips .git, node_modules, files ignored by git, binary files, and symlinks.",
     inputSchema: schema(
       {
-        pattern: text("Literal text to find, or a JavaScript regular expression when regex is true."),
-        path: text("File or directory to search. Defaults to the workspace root."),
-        glob: text("Only search files whose path relative to the searched directory matches. A pattern without / matches file names."),
-        ignoreCase: { type: "boolean", description: "Match case-insensitively." },
-        regex: { type: "boolean", description: "Treat pattern as a regular expression." },
+        pattern: text("Literal text, or a JavaScript regular expression when regex is true."),
+        path: text("File or directory. Defaults to the workspace root."),
+        glob: text("Only search files that match, with the same rules as the glob tool."),
+        ignoreCase: { type: "boolean" },
+        regex: { type: "boolean" },
       },
       ["pattern"],
     ),
@@ -140,8 +140,8 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
       "List workspace files matching a glob such as **/*.ts. Skips .git, node_modules, files ignored by git, and symlinks.",
     inputSchema: schema(
       {
-        pattern: text("Glob matched against paths relative to the searched directory. A pattern without / matches file names."),
-        path: text("Directory to search. Defaults to the workspace root."),
+        pattern: text("Matched against paths relative to the searched directory. Without /, it matches file names."),
+        path: text("Directory. Defaults to the workspace root."),
       },
       ["pattern"],
     ),
@@ -149,19 +149,19 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "run_shell",
     description:
-      "Run a shell command in the workspace root with stdin closed. Returns combined stdout and stderr. Set background to true for servers, watchers, and other commands that keep running.",
+      "Run a command with /bin/sh in the workspace root and return its stdout and stderr. It has no terminal and no stdin, so pass flags that avoid prompts.",
     inputSchema: schema(
       {
-        command: text("Command passed to /bin/sh -c."),
+        command: { type: "string" },
         timeoutMs: {
           type: "integer",
           minimum: 1,
           maximum: MAX_SHELL_TIMEOUT_MS,
-          description: `Timeout in milliseconds. Defaults to ${DEFAULT_SHELL_TIMEOUT_MS}. Ignored with background.`,
+          description: `Defaults to ${DEFAULT_SHELL_TIMEOUT_MS}. Ignored with background.`,
         },
         background: {
           type: "boolean",
-          description: "Return at once and keep the command running; read it with shell_output.",
+          description: "Return at once and keep the command running. You are told when it ends, so do not poll.",
         },
       },
       ["command"],
@@ -170,19 +170,19 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "branch",
     description:
-      "Open an exploration branch so its steps can later be folded into a short result. Must be the only tool call in the turn. Branches cannot be nested.",
+      "Open a branch whose steps are later folded into a short result. Must be the only tool call in the turn. Branches cannot be nested.",
     inputSchema: schema({ goal: text("What the branch should find out or accomplish.") }, ["goal"]),
   },
   {
     name: "fold",
     description:
-      "Finish the open branch and return a structured summary to the main context. Must be the only tool call in the turn.",
+      "Finish the open branch and keep only this summary. Must be the only tool call in the turn.",
     inputSchema: schema(
       {
         findings: list("What was established or accomplished."),
-        rejected: list("Approaches ruled out, with reasons."),
-        evidence: list("File locations and artifact refs that support the findings."),
-        openQuestions: list("What remains unresolved."),
+        rejected: list("What was ruled out, and why."),
+        evidence: list("File locations and artifact refs."),
+        openQuestions: { type: "array", items: { type: "string" } },
       },
       ["findings"],
     ),
@@ -190,23 +190,23 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "discard",
     description:
-      "Abandon the open branch and keep only the reason. File changes are NOT reverted. Must be the only tool call in the turn.",
+      "Abandon the open branch and keep only the reason. Files are NOT reverted. Must be the only tool call in the turn.",
     inputSchema: schema({ reason: text("Why this approach failed.") }, ["reason"]),
   },
   {
     name: "unfold",
     description:
-      "Read a stored artifact by ref. Search it with a literal pattern or page through it by line.",
+      "Read a stored artifact: search it with a pattern or page through it by line.",
     inputSchema: schema(
       {
-        ref: text("Artifact id such as out_12, br_1, cap_1, or ep_1."),
-        pattern: text("Literal, case-insensitive text to find."),
-        startLine: count("First line to return."),
-        endLine: count("Last line to return."),
+        ref: text("out_N is tool output, br_N a closed branch, cap_N a handoff, ep_N earlier conversation."),
+        pattern: text("Literal text, case-insensitive."),
+        startLine: { type: "integer", minimum: 1 },
+        endLine: { type: "integer", minimum: 1 },
         charOffset: {
           type: "integer",
           minimum: 0,
-          description: "Character offset within startLine, for very long lines.",
+          description: "Offset within startLine, for very long lines.",
         },
       },
       ["ref"],
