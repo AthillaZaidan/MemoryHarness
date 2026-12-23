@@ -14,6 +14,7 @@ export interface TermCaps {
   readonly plain: boolean;
   readonly unicode: boolean;
   readonly motion: boolean;
+  readonly pixels: boolean;
   readonly theme: Theme;
   readonly columns: number;
   readonly rows: number;
@@ -112,6 +113,11 @@ function detectUnicode(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boole
   return platform !== "win32" || Boolean(env["WT_SESSION"]);
 }
 
+function detectPixels(env: NodeJS.ProcessEnv): boolean {
+  const isNested = ["TMUX", "STY", "ZELLIJ", "SSH_CONNECTION", "SSH_TTY"].some((name) => env[name]);
+  return !isNested && (/kitty|ghostty/.test(env["TERM"] ?? "") || env["TERM_PROGRAM"] === "ghostty");
+}
+
 export function detectTermCaps(options: DetectTermCapsOptions): TermCaps {
   const { stream, theme = "auto", platform = process.platform } = options;
   const env = options.env ?? process.env;
@@ -127,14 +133,16 @@ export function detectTermCaps(options: DetectTermCapsOptions): TermCaps {
   const cursor = isCapable && !isColorDenied;
   const unicode = detectUnicode(env, platform);
   const isStill = options.motion === false || Boolean(env["MH_NO_MOTION"]);
+  const truecolor = color && /^(?:truecolor|24bit)$/i.test(env["COLORTERM"] ?? "");
   return {
     isTTY,
     color,
-    truecolor: color && /^(?:truecolor|24bit)$/i.test(env["COLORTERM"] ?? ""),
+    truecolor,
     cursor,
     plain: !color && !cursor,
     unicode,
     motion: isTTY && color && cursor && unicode && !isStill,
+    pixels: isTTY && truecolor && cursor && detectPixels(env),
     theme,
     get columns() {
       return readPositive(stream.columns, DEFAULT_COLUMNS);
