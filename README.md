@@ -115,6 +115,17 @@ Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can
 
 To return later, use `mh --continue` for the latest session of the project, or `mh sessions` and `mh --resume <id>` for another one.
 
+### Work in parallel
+
+Long work does not hold the prompt.
+
+- **Borrow a second model.** `/borrow agy-cli check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
+- **Watch the agents.** A strip above the prompt shows who is working. Ctrl-T opens a tab for each agent, where you can follow it, send it a message or stop it.
+- **Let go of a slow command.** Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
+- **Look things up during a turn.** `/stats`, `/tree`, `/tasks`, `/borrow` and other commands that only read or start something run at once.
+
+You start a borrowed model yourself, and it can be on any lane. The model starts its own agents when a task has parts that can run side by side. Both get their own tab. More in the guide: [borrow a model](docs/GUIDE.md#borrow-a-model), [agent tabs](docs/GUIDE.md#watch-the-agents), [background commands](docs/GUIDE.md#background-commands).
+
 ### What you see
 
 The session is one trunk line, and a branch forks off it and rejoins. The colour of the trunk is the temperature of the prompt cache: coral means warm, so the next turn is cheap, and dusk blue means cold. The footer shows how full the context is, how long the cache stays warm, the cost on API lanes and the time.
