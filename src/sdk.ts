@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   applyConfig,
   chooseLane,
@@ -167,6 +168,7 @@ export async function createHarness(options: HarnessOptions): Promise<Harness> {
   const requested: RunReplOptions = {
     projectRoot: workspace,
     homeDir,
+    baseDir: homeDir && path.join(homeDir, ".memoryharness"),
     lane: options.lane,
     modelId: options.model,
     effort: options.effort,

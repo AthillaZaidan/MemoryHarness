@@ -17,6 +17,7 @@ import {
 import { findPlugins, isPluginSettings } from "../src/plugins/discover.js";
 import { PluginHost } from "../src/plugins/host.js";
 import { CliUsageError, parseCliArgs } from "../src/cli/index.js";
+import { listSessions } from "../src/cli/sessions.js";
 
 let base: string;
 let root: string;
@@ -295,6 +296,7 @@ describe("createHarness", () => {
     await open({ loadsFiles: false, onNotice: (text) => notices.push(text) });
     await harness!.run("hi");
     expect(notices.join()).not.toContain("loaded");
+    expect(listSessions({ projectRoot: root, baseDir: path.join(base, ".memoryharness") })).toHaveLength(1);
     await harness!.close();
     await expect(open({ loadsFiles: false, lane: undefined })).rejects.toThrow("Set lane or model");
     harness = undefined;
