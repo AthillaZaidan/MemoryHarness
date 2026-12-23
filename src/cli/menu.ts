@@ -1,10 +1,13 @@
 import type { InputController } from "./input.js";
 import { style, type TermCaps } from "./ui/caps.js";
+import { breathe, FRAME_MS, glow } from "./ui/motion.js";
 import { displayWidth, sanitizeLine, truncateWidth } from "./ui/width.js";
 
 const MAX_ROWS = 10;
 const RESERVED_ROWS = 5;
 const MAX_LABEL_WIDTH = 44;
+const UNFOLD_MS = 20;
+const PULSE_FRAMES = 200;
 const KEY = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|\x1b|[^]/gu;
 
 export interface MenuItem<T> {
@@ -49,13 +52,13 @@ export function filterMenu<T>(items: readonly MenuItem<T>[], filter: string): Me
 
 export function renderMenuRow(
   { label, detail, isCurrent }: Omit<MenuItem<unknown>, "value">,
-  { caps, isSelected, labelWidth }: { caps: TermCaps; isSelected: boolean; labelWidth: number },
+  { caps, isSelected, labelWidth, pulse }: { caps: TermCaps; isSelected: boolean; labelWidth: number; pulse?: number },
 ): string {
   const [pointer, dot] = caps.unicode ? ["❯", "●"] : [">", "*"];
   const name = truncateWidth(sanitizeLine(label), labelWidth, caps.unicode ? "…" : "...");
   const padded = `${name}${" ".repeat(Math.max(0, labelWidth - displayWidth(name)))}`;
   const row = [
-    isSelected ? style(caps, "ember", pointer!) : " ",
+    !isSelected ? " " : pulse === undefined ? style(caps, "ember", pointer!) : glow(caps, "ember", pulse, pointer!),
     isCurrent ? style(caps, "success", dot!) : " ",
     isSelected ? style(caps, "bold", padded) : padded,
     ...(detail ? [` ${style(caps, "muted", sanitizeLine(detail))}`] : []),
@@ -107,18 +110,20 @@ export async function pickFromMenu<T>(
   let drawnRows = 0;
 
   const erase = (): string => (drawnRows > 1 ? `\x1b[${drawnRows - 1}A\r\x1b[J` : "\r\x1b[J");
-  const draw = (): void => {
+  let frame = 0;
+  const pulse = (): number | undefined => (caps.motion ? 0.35 + 0.65 * breathe(frame * 2) : undefined);
+  const draw = (limit = Number.POSITIVE_INFINITY): void => {
     const rows = Math.max(3, Math.min(MAX_ROWS, caps.rows - RESERVED_ROWS));
     top = Math.max(0, Math.min(top, selected, shown.length - rows));
     if (selected >= top + rows) top = selected - rows + 1;
-    const visible = shown.slice(top, top + rows);
+    const visible = shown.slice(top, top + Math.min(rows, limit));
     const labelWidth = menuLabelWidth(items);
     const width = caps.columns - 1;
     const position = shown.length > rows ? `  ${selected + 1}/${shown.length}` : "";
     const lines = [
       `${style(caps, "bough", caps.unicode ? "◆" : "?")} ${style(caps, "bold", title)}  ${style(caps, "muted", hint)}`,
       ...visible.map((item, index) =>
-        renderMenuRow(item, { caps, isSelected: top + index === selected, labelWidth }),
+        renderMenuRow(item, { caps, isSelected: top + index === selected, labelWidth, pulse: pulse() }),
       ),
       ...(shown.length === 0 ? [style(caps, "muted", "    nothing matches")] : []),
       `${style(caps, "muted", rail!)} ${style(caps, "muted", `${position.trim()}${position ? " " : ""}filter`)} ${style(caps, "ember", prompt!)} ${filter}`,
@@ -146,11 +151,24 @@ export async function pickFromMenu<T>(
     top = 0;
   };
 
-  draw();
+  let unfolded = caps.motion ? 1 : Number.POSITIVE_INFINITY;
+  draw(unfolded);
+  let timer: NodeJS.Timeout | undefined;
+  const animate = (): void => {
+    if (unfolded < Math.min(shown.length, MAX_ROWS)) unfolded += 2;
+    else {
+      unfolded = Number.POSITIVE_INFINITY;
+      frame += 1;
+    }
+    draw(unfolded);
+    if (frame < PULSE_FRAMES) timer = setTimeout(animate, unfolded < MAX_ROWS ? UNFOLD_MS : FRAME_MS);
+  };
+  if (caps.motion) timer = setTimeout(animate, UNFOLD_MS);
   try {
     for (;;) {
       const chunk = await input.readKeys(signal);
       if (chunk === undefined) return undefined;
+      unfolded = Number.POSITIVE_INFINITY;
       for (const [key] of chunk.matchAll(KEY)) {
         if (CANCEL_KEYS.has(key)) return undefined;
         const step = MOVES[key];
@@ -165,6 +183,7 @@ export async function pickFromMenu<T>(
       draw();
     }
   } finally {
+    clearTimeout(timer);
     write(erase());
   }
 }
