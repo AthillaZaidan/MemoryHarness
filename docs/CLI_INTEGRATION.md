@@ -4,11 +4,11 @@ A `claude-cli` or `agy-cli` lane uses the official vendor CLI as its model. You 
 
 ## Setup
 
-1. Install the CLI and sign in: `claude` or `agy`.
+1. Install `claude` or `agy`, and sign in with `mh login claude` or `mh login agy`.
 2. Check it: `mh doctor`.
 3. Start a session: `mh --lane claude-cli` or `mh --lane agy-cli`. Add `--model <id>` for another model.
 
-The binary is looked up on `PATH`. If `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is set, the vendor CLI may bill that key instead of your subscription.
+The binary is looked up on `PATH`. If `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is set, the vendor CLI may bill that key instead of your subscription. A key saved with `mh login` is not passed on to it.
 
 ## How it works
 
@@ -63,7 +63,7 @@ Tokens come from the vendor's own usage reports. Dollar amounts are estimates fr
 | Code | Meaning |
 | :--- | :--- |
 | `cli_not_found` | The binary is not on `PATH` |
-| `cli_auth_required` | Sign in again |
+| `cli_auth_required` | Sign in again with `/login claude` or `/login agy` |
 | `cli_usage_limit` | The subscription limit was reached; switch lanes with `/switch` |
 | `cli_unavailable` | The vendor service cannot be reached |
 | `cli_exit` | The process ended early; the message includes the end of its stderr |
