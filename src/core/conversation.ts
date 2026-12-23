@@ -2,6 +2,7 @@ import { stripAnsiAndCr } from "./artifact-store.js";
 import type { SessionRecord, TurnEventRecord } from "./types.js";
 
 export const HARNESS_TEXT_PREFIX = "[Harness] ";
+export const TAKE_OVER_NOTE = `${HARNESS_TEXT_PREFIX}You take over this session from another model. The handoff above is background, and every request in it is finished. The user's new message follows.`;
 export const SETTLED_SWITCH_TEXT = `${HARNESS_TEXT_PREFIX}You take over this session from another model. Every request in the handoff above is finished, so do not repeat or continue that work and do not call tools. Reply with one short sentence that you are ready, then wait for the user's next message.`;
 export const CONVERSATION_TOOL = "conversation";
 

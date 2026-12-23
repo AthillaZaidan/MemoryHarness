@@ -49,7 +49,7 @@ const CONSTRAINT_RE =
 const LEDGER_REF_RE =
   /(?<![\w/\\])((?:out|br|cap|ep)_\d+)(?!\w|\.\w)(\s*[:,(]?\s*(?:#?L|lines?\s+)\d+(?:\s*[-–]\s*L?\d+)?\)?|:\d+(?:-\d+)?)?/gi;
 
-export { HARNESS_TEXT_PREFIX, SETTLED_SWITCH_TEXT } from "./conversation.js";
+export { HARNESS_TEXT_PREFIX, SETTLED_SWITCH_TEXT, TAKE_OVER_NOTE } from "./conversation.js";
 
 export type CapsuleTarget = "api" | "cli";
 export type ModelSection = NonNullable<Capsule["modelSection"]>;
