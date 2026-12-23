@@ -62,7 +62,7 @@ export function createAgentHost(options: AgentHostOptions): AgentHost<HarnessRun
       const target = resolveLaneTarget(lane, [], resolveLaneTarget(spawner.lane));
       return toAgentTarget(lane === "ollama" ? await findOllamaModel(target) : target);
     },
-    createLane: ({ target, laneId, store, permissions: policy, runtime, takeUpdates }) => {
+    createLane: ({ target, laneId, store, permissions: policy, runtime, takeUpdates, readableRoots }) => {
       const { kind, modelId } = resolveLaneTarget(target.lane);
       const main = activeTarget();
       return createLane({
@@ -70,6 +70,7 @@ export function createAgentHost(options: AgentHostOptions): AgentHost<HarnessRun
         instructions,
         ...runtime.laneExtensions,
         getSteering: takeUpdates,
+        readableRoots,
         kind,
         modelId,
         endpoint: main.kind === kind ? main.endpoint : undefined,

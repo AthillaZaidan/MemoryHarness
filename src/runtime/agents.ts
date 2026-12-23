@@ -1,3 +1,4 @@
+import path from "node:path";
 import { evaluateRules } from "../core/permission-rules.js";
 import { recordsOfKind, FileSessionStore } from "../core/session-store.js";
 import type {
@@ -19,6 +20,7 @@ const MAX_RUNNING = 8;
 const MAX_OPEN_IDLE = 4;
 const MAX_REPORT_CHARS = 24_000;
 const CLOSE_GRACE_MS = 3_000;
+const ARTIFACT_DIRECTORIES = ["outputs", "branches"];
 
 export interface AgentTarget {
   lane: string;
@@ -38,6 +40,7 @@ export interface AgentLaneRequest<R extends AgentRuntime> {
   permissions: PermissionPolicy;
   runtime: R;
   takeUpdates: () => string[];
+  readableRoots: readonly string[];
 }
 
 export interface AgentHost<R extends AgentRuntime> {
@@ -86,18 +89,18 @@ export interface AgentView extends AgentSeat {
   readonly report: string;
   readonly activity: string;
   readonly usage: Readonly<AgentUsage>;
+  readonly isUserLed: boolean;
 }
 
 export interface StartAgentOptions {
-  readonly isUserLed: boolean;
   description: string;
   prompt: string;
   definition?: string;
   lane?: string;
+  isUserLed?: boolean;
 }
 
 interface OpenSession<R extends AgentRuntime> {
-  isUserLed?: boolean;
   store: FileSessionStore;
   lane: Lane;
   runtime: R;
@@ -111,10 +114,10 @@ interface AgentRun<R extends AgentRuntime> extends AgentView {
   report: string;
   activity: string;
   usage: AgentUsage;
+  isUserLed: boolean;
   isAnnounced: boolean;
   controller: AbortController;
   session: OpenSession<R> | undefined;
-  isUserLed: boolean;
   finished: Promise<void>;
 }
 
@@ -205,10 +208,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       report: "",
       activity: "",
       usage: { requests: 0, costUsd: 0 },
+      isUserLed: options.isUserLed ?? false,
       isAnnounced: false,
       controller,
       session: undefined,
-      isUserLed: options.isUserLed ?? false,
       finished: Promise.resolve(),
     };
     this.runs.set(id, run);
@@ -228,10 +231,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       definition: run.definition,
       lane: target.lane,
       modelId: target.modelId,
+      ...(run.isUserLed ? { isUserLed: true } : {}),
     });
     this.launch(run, this.composeBrief(run, options.prompt));
     return run;
-      ...(run.isUserLed ? { isUserLed: true } : {}),
   }
 
   async send(seat: AgentSeat, id: string, message: string): Promise<AgentView | undefined> {
@@ -289,6 +292,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       const onAbort = (): void => resolve();
       signal?.addEventListener("abort", onAbort, { once: true });
       cleanups.push(() => signal?.removeEventListener("abort", onAbort));
+      if (board) cleanups.push(board.onHurry(() => resolve()));
       if (stopOnNotice && board) {
         if (!board.isEmpty) return resolve();
         cleanups.push(board.onPost(() => resolve()));
@@ -352,11 +356,11 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const finishes = recordsOfKind(store, "agent_finish");
     for (const record of recordsOfKind(store, "agent_start")) {
       const { agentId, lane, modelId, ownerId, depth, sessionId, description, definition } = record;
+      const { isUserLed = false } = record;
       const own = finishes.filter((finish) => finish.agentId === agentId);
       const last = own.at(-1);
       const startedAt = Date.parse(record.ts);
       this.runs.set(agentId, {
-      const { isUserLed = false } = record;
         id: agentId,
         depth,
         ownerId,
@@ -370,11 +374,11 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         report: last?.report ?? "The session ended before this agent finished.",
         activity: "",
         usage: { requests: last?.requests ?? 0, costUsd: last?.costUsd ?? 0 },
+        isUserLed,
         isAnnounced: true,
         controller: new AbortController(),
         session: undefined,
         finished: Promise.resolve(),
-        isUserLed,
       });
       this.nextNumber = Math.max(this.nextNumber, Number(/\d+$/.exec(agentId)?.[0] ?? 0) + 1);
     }
@@ -464,6 +468,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         permissions,
         runtime,
         takeUpdates: () => notices.take().map(describeNotice),
+        readableRoots: ARTIFACT_DIRECTORIES.map((name) => path.join(parent.sessionDir, name)),
       });
       run.session = { store, lane, runtime };
     } catch (error) {
@@ -491,11 +496,6 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     }
   }
 
-  private launch(run: AgentRun<R>, text: string): void {
-    this.options.host.onChange?.(run);
-    run.finished = this.drive(run, text)
-      .catch((error: unknown) => {
-        run.report = error instanceof Error ? error.message : String(error);
   private resume(
     run: AgentRun<R>,
     { ownerId, isUserLed, notice }: { ownerId: string; isUserLed: boolean; notice: BackgroundNotice },
@@ -514,6 +514,11 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     this.launch(run, describeNotice(notice));
   }
 
+  private launch(run: AgentRun<R>, text: string): void {
+    this.options.host.onChange?.(run);
+    run.finished = this.drive(run, text)
+      .catch((error: unknown) => {
+        run.report = error instanceof Error ? error.message : String(error);
         return "failed" as const;
       })
       .then((status) => this.settle(run, status));
