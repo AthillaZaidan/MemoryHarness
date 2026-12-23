@@ -10,6 +10,7 @@ import {
   type CompileCapsuleOptions,
 } from "../src/core/capsule.js";
 import { FileSessionStore } from "../src/core/session-store.js";
+import { executeUnfold } from "../src/core/unfold.js";
 import type { BranchExit, SnapshotDiffResult, TurnEventRecord } from "../src/core/types.js";
 import { FakeSnapshotService } from "./support/fakes.js";
 
@@ -120,27 +121,81 @@ describe("compileCapsule", () => {
     event("user", { text: SETTLED_SWITCH_TEXT }, "b");
     event("assistant_text", { text: "Ready." }, "b");
     const { text, recallRefs } = await compile();
-    expect(text).toContain('- "Why did the jobs fail?" -> HERON-12 runs 4750 ms ahead.');
-    expect(text).toContain("## Last assistant message\nLinear is simple, exponential backs off faster.");
+    expect(text).toContain('- "Why did the jobs fail?" (out_1:1-7) -> HERON-12 runs 4750 ms ahead.');
+    expect(text).toContain("## Last assistant message\nLinear is simple, exponential backs off faster.\n(turn: out_1:9-13)");
     expect(text).not.toContain("Let me look.");
     expect(text).not.toContain("Ready.");
     expect(recallRefs).toEqual([]);
   });
 
-  test("stores the whole conversation when the answers do not fit", async () => {
+  test("lists every turn with its lines when the answers do not fit", async () => {
     for (let index = 0; index < 30; index += 1) {
       event("user", { text: `Question ${index}` });
       event("assistant_text", { text: `Answer ${index} ${"x".repeat(1_000)}` });
     }
     const { text, recallRefs } = await compile();
-    expect(text).toContain("earlier omitted)");
-    expect(text).toContain("Answer 28 ");
+    expect(text).toContain('- "Question 0" (out_1:1-5)\n');
+    expect(text).toMatch(/- "Question 28" \(out_1:169-173\) -> Answer 28 /);
+    expect(text).not.toContain("Answer 0 ");
     expect(text.length).toBeLessThan(18_000);
-    expect(recallRefs).toEqual(["out_1"]);
-    expect(text).toContain("out_1 output conversation");
-    const conversation = await artifacts.readViewText("out_1");
-    expect(conversation).toContain("user: Question 0\n\nassistant: Answer 0 ");
-    expect(conversation).toContain("assistant: Answer 29 ");
+    expect(recallRefs).toEqual([]);
+    for (let index = 30; index < 600; index += 1) event("user", { text: `Question ${index}` });
+    const long = await compile();
+    expect(long.text).toMatch(/- \(\d+ earlier turns omitted, see out_2:1-\d+\)/);
+    expect(long.text.length).toBeLessThan(35_000);
+  });
+
+  test("points at the exact lines of a turn, with its tool calls and results", async () => {
+    await output("stored\n");
+    event("user", { text: "Read\nthe log" });
+    event("tool_call", { toolCallId: "c1", toolName: "read_file", toolArgs: { path: "a.log" } });
+    event("tool_result", { toolCallId: "c1", toolResult: "one\r\n\u001b[31mHERON-12\u001b[0m\n", isError: false });
+    event("tool_call", { toolCallId: "c2", toolName: "read_file", toolArgs: { path: "b.log" } });
+    event("tool_result", { toolCallId: "c2", toolResult: "digest", isError: true, artifactRefs: ["out_1"] });
+    event("tool_call", { toolCallId: "c3", toolName: "run_shell", toolArgs: { command: "ls" } });
+    event("assistant_text", { text: "Found it." });
+    event("user", { text: "Thanks" });
+    event("assistant_text", { text: "Sure." });
+    const { text } = await compile();
+    const [, start, end] = /"Read the log" \(out_2:(\d+)-(\d+); read_file x2, run_shell\)/.exec(text)!;
+    const { content } = await executeUnfold(artifacts, {
+      ref: "out_2",
+      startLine: Number(start),
+      endLine: Number(end),
+    });
+    for (const expected of [
+      "=== turn 1 on a ===",
+      'tool read_file {"path":"a.log"}: ok',
+      "HERON-12",
+      'tool read_file {"path":"b.log"}: error, output stored in out_1',
+      'tool run_shell {"command":"ls"}: (no recorded result)',
+      "assistant: Found it.",
+    ]) {
+      expect(content).toContain(expected);
+    }
+    expect(content).not.toContain("digest");
+    expect(content).not.toContain("Thanks");
+  });
+
+  test("keeps one conversation file until something new is said", async () => {
+    event("user", { text: "Hi" });
+    event("assistant_text", { text: "Hello." });
+    expect((await compile()).text).toContain("(turn: out_1:1-5)");
+    expect((await compile()).text).toContain("(turn: out_1:1-5)");
+    event("user", { text: "More" });
+    event("assistant_text", { text: "Sure." });
+    const { text, recallRefs } = await compile();
+    expect(text).toContain("(turn: out_2:7-11)");
+    expect(text).not.toContain("out_1");
+    expect(recallRefs).toEqual([]);
+  });
+
+  test("gives cli targets the path and lines of the conversation file", async () => {
+    event("user", { text: "Hi" });
+    event("assistant_text", { text: "Hello." });
+    const { text } = await compile({ targetKind: "cli" });
+    expect(text).toContain(`(turn: ${artifacts.resolveSafePath("out_1")}:1-5)`);
+    expect(text).toContain("straight from that file");
   });
 
   test("renders absolute paths for cli targets and leaves user text verbatim", async () => {
@@ -305,6 +360,7 @@ describe("compileDelta", () => {
       recallRefs: ["out_2", "out_3"],
     });
     expect(delta.text).toContain("user: new request");
+    expect(delta.text).toMatch(/- "new request" \(out_4:\d+-\d+\)/);
     expect(delta.text).not.toContain("own words");
     expect(delta.text).not.toContain("Fix the login bug");
     const full = await compiler.compileDelta({
