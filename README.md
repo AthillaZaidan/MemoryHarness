@@ -260,4 +260,4 @@ bun run build        # compiles src/ to dist/
 
 ## License
 
-No license has been chosen yet, so all rights are reserved.
+[MIT](LICENSE)
