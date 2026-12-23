@@ -64,7 +64,7 @@ Tokens come from the vendor's own usage reports. Dollar amounts are estimates fr
 | :--- | :--- |
 | `cli_not_found` | The binary is not on `PATH` |
 | `cli_auth_required` | Sign in again with `/login claude` or `/login agy` |
-| `cli_usage_limit` | The subscription limit was reached; switch lanes with `/switch` |
+| `cli_usage_limit` | The subscription limit was reached; switch lanes with `/model` |
 | `cli_unavailable` | The vendor service cannot be reached |
 | `cli_exit` | The process ended early; the message includes the end of its stderr |
 
