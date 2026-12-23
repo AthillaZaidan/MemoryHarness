@@ -2094,7 +2094,8 @@ export class ReplSession {
       /^(\S*)(?:\s+--from\s+(\d+)(?::(\d+))?(?=\s|$))?\s*([\s\S]*)$/.exec(rest)!;
     if (!ref) {
       const items = this.services.artifacts.list().toReversed();
-      if (!this.isInteractive || items.length === 0) throw new Error("Usage: /unfold <ref> [query]");
+      if (!this.isInteractive) throw new Error("Usage: /unfold <ref> [query]");
+      if (items.length === 0) return this.print("Nothing is stored yet. Long tool output and closed branches appear here.");
       const chosen = await this.pick(
         "Stored outputs",
         items.map((item) => ({ value: item.ref, label: item.ref, detail: REF_KINDS[item.ref.split("_", 1)[0]!] })),
