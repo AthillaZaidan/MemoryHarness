@@ -46,6 +46,12 @@ const VERBS: Readonly<Record<string, Verb>> = {
   skill: { text: "skill", color: TALK },
 };
 
+const PHASES: Readonly<Record<string, string>> = { responding: "writing" };
+const HUES: Readonly<Partial<Record<StyleName, Hue>>> = { frost: "frost", bough: "bough", success: "leaf" };
+const MAX_SHOOT_CELLS = 24;
+const FIRST_SHOOT_CELLS = 6;
+const SAP_WIDTH = 8;
+
 const COUNTED_TOOLS: ReadonlySet<string> = new Set(["read_file", "grep", "glob", "unfold"]);
 const PREVIEWED_TOOLS: ReadonlySet<string> = new Set(["run_shell", "execute", "shell_output"]);
 
@@ -64,6 +70,18 @@ export function heatStyle(warmth: Warmth | undefined): StyleName {
 
 export function describeActivity(toolName: string): string {
   return VERBS[toolName]?.text ?? sanitizeLine(toolName);
+}
+
+export interface LiveWork {
+  phase: string;
+  since: number;
+  now: number;
+  tools: readonly { name: string; target: string; startedAt: number }[];
+  agents: readonly { id: string; activity: string; startedAt: number }[];
+}
+
+function describeSeconds(ms: number): string {
+  return ms >= SHOWN_DURATION_MS ? formatDuration(Math.floor(ms / 1_000) * 1_000).replace(".0s", "s") : "";
 }
 
 type EventOf<T extends LaneEvent["type"]> = Extract<LaneEvent, { type: T }>;
@@ -90,6 +108,44 @@ export class Trunk {
   constructor(options: TrunkOptions) {
     this.options = options;
     this.isInBranch = options.isInBranch ?? false;
+  }
+
+  get hue(): Hue {
+    if (this.isInBranch) return "bough";
+    return this.options.heat === "frost" ? "frost" : "ember";
+  }
+
+  live({ phase, since, now, tools, agents }: LiveWork, frame: number): string[] {
+    const { caps } = this.options;
+    const spacer = this.last === "step" ? [] : [this.rail()];
+    const helpers = agents.map(({ id, activity, startedAt }) => ({
+      verb: id,
+      hue: "bough" as const,
+      target: sanitizeLine(activity),
+      startedAt,
+    }));
+    const calls = tools
+      .filter(({ name }) => helpers.length === 0 || !name.startsWith("agent"))
+      .map(({ name, target, startedAt }) => {
+        const { text, color } = VERBS[name] ?? { text: sanitizeLine(name), color: "accent" as const };
+        return { verb: text, hue: HUES[color] ?? ("ember" as const), target, startedAt };
+      });
+    const work = [...calls, ...helpers];
+    if (work.length > 0) {
+      const lines = work.map(({ verb, hue, target, startedAt }, index) => {
+        const isFocus = index === work.length - 1;
+        const word = verb.padEnd(VERB_WIDTH);
+        const head = `${this.fork("├─")} ${isFocus ? shimmer(caps, hue, frame, word) : glow(caps, hue, 0.6, word)}`;
+        const seconds = this.muted(describeSeconds(now - startedAt).padStart(4));
+        return this.spread(head, target, isFocus ? `${renderSap(caps, hue, frame, SAP_WIDTH)} ${seconds}` : seconds);
+      });
+      return [...spacer, ...lines];
+    }
+    const elapsed = now - since;
+    const cells = Math.min(MAX_SHOOT_CELLS, FIRST_SHOOT_CELLS + Math.floor(elapsed / 400));
+    const shoot = `${this.fork("├")}${renderSap(caps, this.hue, frame, cells)}${glow(caps, this.hue, breathe(frame), "●")}`;
+    const label = this.muted(`${PHASES[phase] ?? sanitizeLine(phase)}  ${describeSeconds(elapsed)}`);
+    return [...spacer, this.fit(`${shoot} ${label}`)];
   }
 
   beginText(): string {
