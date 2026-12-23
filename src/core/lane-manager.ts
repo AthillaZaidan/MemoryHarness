@@ -466,6 +466,25 @@ export class LaneManager {
     return { deltaText: text, ...(changedFiles === "unknown" ? {} : { changedFiles }) };
   }
 
+  get unprovenSwitchFrom(): string | undefined {
+    const id = this.activeLane?.id;
+    const records = visibleRecords(this.store);
+    const at = records.findLastIndex((record) => record.kind === "lane_switch" && record.toLaneId === id);
+    const change = records[at];
+    if (change?.kind !== "lane_switch" || !change.isDeferred) return undefined;
+    const hasCompleted = records
+      .slice(at + 1)
+      .some(
+        (record) =>
+          record.kind === "turn_event" &&
+          record.laneId === id &&
+          record.type === "turn_end" &&
+          !UNACCEPTED_STOP_REASONS.has(record.text ?? ""),
+      );
+    if (hasCompleted) return undefined;
+    return [...this.slots.values()].find(({ lane }) => lane?.id === change.fromLaneId)?.key;
+  }
+
   private async composeHandOver(lane: Lane, { context }: LaneTurnInput): Promise<Partial<LaneTurnInput>> {
     const records = visibleRecords(this.store);
     const at = records.findLastIndex(
