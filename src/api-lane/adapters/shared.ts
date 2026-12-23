@@ -1,3 +1,4 @@
+import { findCredential, readCredential } from "../../core/credentials.js";
 import { truncateText } from "../../core/summarizer.js";
 import type { AdapterDelta, AdapterResponse, ContextNode } from "../../core/types.js";
 
@@ -105,7 +106,8 @@ export function asCount(value: unknown): number {
 }
 
 export function readEnvKey(variables: readonly string[]): string | undefined {
-  return variables.map((name) => process.env[name]).find((value) => value);
+  const variable = findCredential(variables);
+  return variable && readCredential(variable);
 }
 
 export function trimTrailingSlashes(url: string): string {
