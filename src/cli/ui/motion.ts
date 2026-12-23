@@ -5,21 +5,21 @@ export type Hue = "ember" | "frost" | "bough" | "leaf";
 export type Reveal = (progress: number) => string;
 
 const DARK_RAMPS: Readonly<Record<Hue, readonly number[]>> = {
-  ember: [94, 130, 166, 202, 208, 214, 220, 229],
-  frost: [24, 31, 38, 74, 81, 117, 153, 195],
-  bough: [54, 61, 97, 98, 141, 177, 183, 225],
-  leaf: [22, 28, 64, 71, 77, 113, 149, 191],
+  ember: [94, 130, 166, 202, 209, 215, 221, 229],
+  frost: [60, 61, 67, 68, 110, 111, 153, 189],
+  bough: [53, 89, 96, 132, 175, 182, 218, 225],
+  leaf: [58, 94, 100, 136, 178, 220, 221, 229],
 };
 
 const LIGHT_RAMPS: Readonly<Record<Hue, readonly number[]>> = {
-  ember: [216, 215, 209, 208, 202, 166, 130, 88],
-  frost: [153, 117, 74, 38, 31, 25, 24, 17],
-  bough: [183, 177, 141, 98, 97, 61, 55, 54],
-  leaf: [150, 114, 113, 71, 64, 28, 28, 22],
+  ember: [223, 216, 215, 209, 202, 166, 130, 94],
+  frost: [153, 111, 110, 68, 67, 61, 60, 17],
+  bough: [218, 182, 175, 132, 132, 96, 89, 53],
+  leaf: [186, 185, 179, 178, 142, 136, 94, 58],
 };
 
-const COOLING: readonly number[] = [208, 208, 208, 172, 137, 109, 73, 74];
-const COOLING_LIGHT: readonly number[] = [202, 202, 202, 166, 131, 96, 61, 25];
+const COOLING: readonly number[] = [209, 209, 209, 173, 138, 139, 103, 110];
+const COOLING_LIGHT: readonly number[] = [166, 166, 166, 130, 131, 96, 60, 61];
 const SAP_CELLS = 10;
 const SAP_REACH = 3;
 const SHIMMER_REACH = 4;
