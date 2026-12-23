@@ -2,6 +2,7 @@ import type { LaneEvent, ToolCall, ToolResult, Warmth } from "../../core/types.j
 import { style, type StyleName, type TermCaps } from "./caps.js";
 import { describeToolCall, formatDuration, type BranchEvent, type ToolResultCard } from "./cards.js";
 import { countDiff, renderDiffStat } from "./diff-view.js";
+import { breathe, glow, type Hue, renderEmber, renderSap, shimmer } from "./motion.js";
 import { formatCost, type FooterState } from "./footer.js";
 import { displayWidth, escapeControls, expandTabs, sanitizeLine, sanitizeText, truncateWidth, wrapProse } from "./width.js";
 
