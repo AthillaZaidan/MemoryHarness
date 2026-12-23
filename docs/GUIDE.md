@@ -1,0 +1,251 @@
+# User guide
+
+How to use the features of `mh` beyond the [README](../README.md). Everything here works the same on API lanes and on the `claude-cli` and `agy-cli` lanes, except where noted.
+
+- [Sign in](#sign-in)
+- [Files, images and commands in a prompt](#files-images-and-commands-in-a-prompt)
+- [Undo and redo](#undo-and-redo)
+- [Permission rules](#permission-rules)
+- [Background commands](#background-commands)
+- [Agents](#agents)
+- [Web search and pages](#web-search-and-pages)
+- [Questions from the model](#questions-from-the-model)
+- [Code Mode](#code-mode)
+- [Skills](#skills)
+- [Custom commands](#custom-commands)
+- [MCP servers](#mcp-servers)
+- [Plugins](#plugins)
+- [SDK](#sdk)
+- [Formulas](#formulas)
+
+## Sign in
+
+`/login` in a session, or `mh login` in a shell, shows every account with its status and lets you pick one. Give a name to skip the menu.
+
+| Account | What happens |
+| --- | --- |
+| `claude`, `agy` | Runs the sign-in of the official command in your terminal. `mh` never sees your password or token |
+| `anthropic`, `gemini`, `openai` | Asks for an API key without showing it, checks it with the provider, and saves it |
+| `exa`, `brave`, `tavily` | Saves an API key for web search. It is not checked |
+
+```sh
+mh login claude
+mh login openai < key.txt   # from a script
+mh logout openai
+```
+
+- Keys are saved as plain text in `~/.memoryharness/auth.json`, readable only by your user.
+- An environment variable is used before a saved key.
+- Saved keys are never put into the environment of `claude`, `agy`, or a shell command, so a saved Anthropic key does not change how `claude` bills you.
+- `/logout claude` and `/logout agy` sign the command out everywhere on your computer, so `mh` asks first.
+- If a session started on the offline `sim` lane, `/login` moves it to the new provider.
+
+## Files, images and commands in a prompt
+
+| You type | What it does |
+| --- | --- |
+| `@src/app.ts` | Attaches the file |
+| `@src/app.ts:10-40` | Attaches lines 10 to 40 |
+| `@"my notes.md"` | Attaches a path that has spaces |
+| `@src/` | Attaches a listing of the folder |
+| `@diagram.png`, `@paper.pdf` | Attaches an image or a PDF |
+| `!npm test` | Runs the command yourself; the model sees the output with your next message |
+
+One file adds at most 48 KB of text and one message at most 192 KB. Longer files are cut, and the model is told so.
+
+The model opens images and PDFs with `read_file` too. A PDF goes to the model as it is when the lane supports that and the file has at most 100 pages and 20 MB; otherwise `mh` extracts its text.
+
+## Undo and redo
+
+`/undo` takes back your last message, the reply, and the file changes that the turn made. `/redo` brings them back. You can repeat both.
+
+- Only files that the turn changed are touched. A file that changed again afterwards is left alone and listed.
+- Effects outside the workspace, such as a `git push` or a database write, cannot be undone.
+- Switching lanes starts a new undo history.
+
+## Permission rules
+
+Rules decide for each tool and pattern whether to allow, ask, or deny. They come on top of the [permission mode](../README.md#permissions).
+
+```json
+{
+  "permissionRules": {
+    "run_shell": {
+      "git *": "allow",
+      "git push *": "ask",
+      "rm *": "deny"
+    },
+    "edit_file": { "*.lock": "deny" },
+    "websearch": "allow"
+  }
+}
+```
+
+- `*` matches any text and `?` one character. `git push *` also matches `git push` alone.
+- When several patterns match, the last one wins, so write general patterns first.
+- A command such as `cd app && git push` is checked part by part, and the strictest answer counts. A command that writes to a file with `>` or contains something `mh` cannot analyse is never allowed by a pattern alone.
+- Your own rules go in `~/.memoryharness/config.json`. A repository can add rules in `.memoryharness.json`, but they can only ask or deny: its `allow` grants nothing.
+
+At a permission prompt, `p` approves a pattern **always in this project**. Those approvals are kept outside the repository. `/permissions` lists them, `/permissions remove <n>` removes one, and `/permissions mode <mode>` changes the mode.
+
+Patterns match command text. They prevent mistakes; they are not a sandbox.
+
+## Background commands
+
+The model can start a server, a watcher, or a long job in the background, wait until its output shows that it is ready, and read it later. When the command ends, the model is told, also while you are idle, and it reacts in a new turn.
+
+`/tasks` lists what is running, `/tasks <id>` shows one, and `/tasks stop <id|all>` stops it. Everything is stopped when the session closes. At most 16 commands run at once.
+
+## Agents
+
+The model can hand a task to another agent with its own context. Only the agent's report comes back. Agents run in the background, up to 8 at once, and can send messages to each other and to the main agent.
+
+Each agent can run on a different provider, so Claude and Gemini can work together:
+
+```text
+Ask an agent on agy-cli to review this diff, and one on claude-cli to write the tests.
+```
+
+Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` shows them.
+
+There are two built-in types: `general`, and `explore`, which can only read. Add your own as Markdown files in `agents/` under `.memoryharness/` or `.claude/`, in the project or in your home directory:
+
+```md
+---
+name: reviewer
+description: Reviews a change for bugs and missing tests
+tools: read_file, grep, glob, run_shell(git diff *)
+lane: agy-cli
+---
+Review the change that you are given. Report only real problems, worst first.
+```
+
+## Web search and pages
+
+`webfetch` reads a page as Markdown. `websearch` uses Exa without a key by default, so your queries go to Exa. With a key from `mh login`, it uses that service: Exa, then Brave, then Tavily. To choose one, set `search` in your user configuration:
+
+```json
+{ "search": { "provider": "searxng", "url": "http://127.0.0.1:8888" } }
+```
+
+The providers are `exa`, `brave`, `tavily`, `searxng` and `claude-cli`.
+
+## Questions from the model
+
+When a request can mean two things, the model can ask you with numbered options. Pick a number or type your own answer. In a `-p` run nobody can answer, so the model has to decide.
+
+## Code Mode
+
+With the `execute` tool the model writes a short JavaScript program that calls its other tools, many at once, and gets back only the result it asked for. Reading 30 files to add up one number then costs one small answer instead of 30 files of context.
+
+The script runs in a separate `node` process without access to files or programs of its own. It reaches the outside only through tools, and every call follows your permission rules. This needs Node on your `PATH`.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` that explains how to do one kind of task. `mh` reads them from `skills/` under `.memoryharness/`, `.agents/` and `.claude/`, in the project and in your home directory, so skills from other tools work unchanged.
+
+The model sees each skill's name and description and loads the rest when a task matches. You can start one yourself with `/<name>`. `/skills` lists them. Set `disable-model-invocation: true` in the front matter to keep a skill for yourself.
+
+## Custom commands
+
+A Markdown file in `commands/` under `.memoryharness/` or `.claude/` becomes a slash command. `commands/git/review.md` is `/git:review`.
+
+```md
+---
+description: Review the staged change
+argument-hint: <focus>
+---
+Review this change, with a focus on $ARGUMENTS:
+
+!`git diff --staged`
+```
+
+`$ARGUMENTS` is everything after the command, and `$1` to `$9` are single words. A `` !`command` `` is replaced by the command's output, under your permission rules.
+
+## MCP servers
+
+```sh
+mh mcp add docs https://example.com/mcp
+mh mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes
+mh mcp login docs
+mh mcp list
+```
+
+`--scope project` writes the server to `.mcp.json` for your team. You can also list servers under `mcpServers` in `~/.memoryharness/config.json`.
+
+- Local servers use stdio. Remote servers use streamable HTTP, or SSE with `--sse`, with headers or an OAuth sign-in in your browser.
+- A server that comes with a repository does not start until you approve it with `/mcp trust <name>`. If its settings change, `mh` asks again.
+- Tools are named `<server>_<tool>`, prompts are commands named `/<server>:<prompt>`, and the model reads resources with `mcp_resource`.
+- `/mcp` shows the status of each server and signs in, signs out, or restarts it.
+
+## Plugins
+
+A plugin is a JavaScript or TypeScript file that adds tools, commands and hooks:
+
+```ts
+import { definePlugin, defineTool } from "memory-harness";
+
+export default definePlugin({
+  name: "tickets",
+  setup: ({ workspace, options, log }) => ({
+    tools: [
+      defineTool({
+        name: "ticket",
+        description: "Look up a ticket by its id",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        isReadOnly: true,
+        execute: async ({ id }) => `Ticket ${id}: ...`,
+      }),
+    ],
+    beforeTool: ({ toolName, args }) => {
+      if (toolName === "edit_file" && String(args.path).startsWith("generated/")) {
+        return { block: "generated/ is written by a script" };
+      }
+    },
+  }),
+});
+```
+
+| Part | What it does |
+| --- | --- |
+| `tools` | Tools for the model. Without `isReadOnly`, calls ask for permission |
+| `commands` | Slash commands. Return text to show, or `{ prompt }` to send to the model |
+| `systemPrompt` | Text for the system prompt |
+| `beforeTool` | Changes the arguments of a tool call, or blocks it |
+| `afterTool` | Changes the result of a tool call |
+| `onEvent` | Sees every event of every agent |
+| `dispose` | Runs when `mh` closes |
+
+`mh` loads plugins from `~/.memoryharness/plugins/`, from the project's `.memoryharness/plugins/`, and from `plugins` in your user configuration, which takes paths and package names:
+
+```json
+{ "plugins": ["~/code/my-plugin", ["mh-plugin-tickets", { "team": "core" }]] }
+```
+
+Install packages with `npm install --prefix ~/.memoryharness <package>`.
+
+**Plugins run with your full access.** Plugins in a repository do not run until you read and approve them with `/plugins trust`, and again after any change.
+
+## SDK
+
+```ts
+import { createHarness } from "memory-harness";
+
+const harness = await createHarness({
+  workspace: process.cwd(),
+  lane: "claude-cli",
+  onPermission: ({ toolName, target }) => (toolName === "run_shell" ? "deny" : "allow"),
+});
+try {
+  const { text, usage } = await harness.run("Explain the build script");
+  console.log(text, usage);
+} finally {
+  await harness.close();
+}
+```
+
+`run` returns the answer, and `stream` yields the events as they happen. Both continue the same conversation. Without `onPermission`, everything that would ask is denied. Other options add `tools`, `plugins`, `mcpServers`, `instructions` and `onQuestion`. With `loadsFiles: false`, the harness ignores the user's and the project's configuration files; set `lane` or `model` then.
+
+## Formulas
+
+Formulas between `$…$` and `$$…$$` are drawn with Unicode characters: fractions, roots, sums, matrices, Greek letters, and so on. With `--plain`, without a terminal, or without a UTF-8 locale you see the LaTeX source.
