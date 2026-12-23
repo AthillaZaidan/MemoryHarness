@@ -24,7 +24,7 @@ export interface PlannedChange {
 }
 
 export interface SessionControl {
-  report(name: SessionReportName): string | Promise<string>;
+  report(name: SessionReportName, argument: string): string | Promise<string>;
   check(change: PlannedChange): void;
   plan(change: PlannedChange): void;
 }
@@ -42,18 +42,18 @@ export function createSessionTool({ control, permissions }: SessionToolOptions):
     definition: {
       name: SESSION_TOOL_NAME,
       description:
-        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens, limits left), context (what fills it), tree, sessions (with ids), permissions, mcp, doctor (setup problems), help. The rest happens when your turn ends: undo and redo (turns with their files), model (switch), compact, clear (new session), resume, export (transcript).",
+        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens, limits left), context (its parts), tree, sessions (earlier ones, ids), permissions, mcp, doctor (setup), help. The rest runs when your turn ends: undo, redo (turns with files), model (switch), compact, clear (new session), resume, export.",
       inputSchema: objectSchema(
         {
           action: { type: "string", enum: [...REPORTS, ...CHANGES] },
           argument: {
             type: "string",
             description:
-              "undo, redo: number of turns before this message. model: opus, gemini, ... compact: what to keep. resume: id. export: new file.",
+              "sessions: words to find. undo, redo: number of turns before this message. model: opus, gemini, ... compact: what to keep. resume: id. export: new file.",
           },
           continue: {
             type: "boolean",
-            description: "The message asks for more work after that. You get it again then.",
+            description: "The message asks for more work; you get it again then.",
           },
         },
         ["action"],
@@ -80,7 +80,7 @@ export function createSessionTool({ control, permissions }: SessionToolOptions):
         signal,
       });
       if (decision === "deny") return { rawText: `Permission denied: ${name}`, isError: true };
-      if (isReport) return { rawText: (await control.report(name)) || "Nothing to show.", isError: false };
+      if (isReport) return { rawText: (await control.report(name, argument)) || "Nothing to show.", isError: false };
       control.plan(change!);
       return {
         rawText: `Planned. ${name} runs as soon as your turn ends${change!.continues ? ", and then the user's message comes back for the rest of the work" : ""}. End your turn now, with at most one short sentence and no other work.`,

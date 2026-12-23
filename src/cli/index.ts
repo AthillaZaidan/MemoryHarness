@@ -13,7 +13,7 @@ const HELP = `mh - MemoryHarness, a local coding agent with branching context
 Usage:
   mh [options]                 Start an interactive session
   mh -p <prompt> [options]     Run one prompt and print the answer
-  mh sessions                  List this project's sessions
+  mh sessions [words]          List this project's sessions, or those that mention the words
   mh login [account]           Sign in to Claude or Google, or save an API key
   mh logout <account>          Sign out, or remove a saved API key
   mh mcp <action>              List, add, remove, approve, or sign in to MCP servers
@@ -162,7 +162,8 @@ export type CliCommand =
       includeConformance: boolean;
       json: boolean;
     }
-  | ({ command: "doctor" | "sessions" } & DisplayOptions)
+  | ({ command: "doctor" } & DisplayOptions)
+  | ({ command: "sessions"; query: string } & DisplayOptions)
   | ({ command: "plugins"; action: "list" | "trust" } & DisplayOptions)
   | ({ command: "mcp"; request: Omit<McpCommand, "projectRoot"> } & DisplayOptions)
   | ({ command: "login" | "logout"; account?: string } & DisplayOptions)
@@ -257,7 +258,14 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     if (first === "logout" && !account) throw new CliUsageError("mh logout needs an account name");
     return { command: first, account, ...readDisplayOptions(values) };
   }
-  if (first === "doctor" || first === "sessions") {
+  if (first === "sessions") {
+    const count = argv.slice(1).findIndex((part) => part.startsWith("-"));
+    const words = argv.slice(1, count === -1 ? undefined : count + 1);
+    const values = parseOptions(argv.slice(1 + words.length), REPORT_OPTIONS);
+    if (values.help) return { command: "help" };
+    return { command: first, query: words.join(" "), ...readDisplayOptions(values) };
+  }
+  if (first === "doctor") {
     const values = parseOptions(argv.slice(1), REPORT_OPTIONS);
     if (values.help) return { command: "help" };
     return { command: first, ...readDisplayOptions(values) };
@@ -469,15 +477,20 @@ async function startSession(
 }
 
 async function runReport(
-  { command, dir, plain, noColor }: Extract<CliCommand, { command: "doctor" | "sessions" }>,
+  request: Extract<CliCommand, { command: "doctor" | "sessions" }>,
   output: NodeJS.WritableStream,
 ): Promise<number> {
+  const { dir, plain, noColor } = request;
   requireDirectory(dir);
   const { detectTermCaps } = await import("./ui/caps.js");
   const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
-  if (command === "sessions") {
+  if (request.command === "sessions") {
     const { listSessions, renderSessionList } = await import("./sessions.js");
-    output.write(`${renderSessionList(listSessions({ projectRoot: dir }), { caps })}\n`);
+    const { searchSessions } = await import("./session-search.js");
+    const { query } = request;
+    const sessions = query ? searchSessions(query, { projectRoot: dir }) : listSessions({ projectRoot: dir });
+    const isMissing = query !== "" && sessions.length === 0;
+    output.write(`${isMissing ? `No session here mentions ${query}.` : renderSessionList(sessions, { caps })}\n`);
     return 0;
   }
   const { renderDoctorReport, runDoctor } = await import("./doctor.js");

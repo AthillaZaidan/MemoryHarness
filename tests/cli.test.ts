@@ -203,6 +203,11 @@ describe("arguments", () => {
     expect(parseCliArgs(["--resume", "a"])).toMatchObject({ resumeId: "a" });
     expect(parseCliArgs(["doctor", "--dir", "/tmp"])).toEqual({ command: "doctor", dir: "/tmp" });
     expect(parseCliArgs(["sessions", "-h"])).toEqual({ command: "help" });
+    expect(parseCliArgs(["sessions", "token", "refresh", "--dir", "/tmp"])).toEqual({
+      command: "sessions",
+      query: "token refresh",
+      dir: "/tmp",
+    });
     for (const invalid of [
       ["--permission", "never"],
       ["--cache-retention", "2h"],
@@ -611,8 +616,8 @@ describe("ReplSession", () => {
     await open({ modelId: "gpt-5-6", lane: "sim" });
     expect(await session.handleLine("/clear")).toMatchObject({ lane: "sim", modelId: "gpt-5-6" });
     expect(await type("/resume s")).toContain("already open");
-    expect(await type("/resume ../s")).toContain("No session ../s");
-    expect(await type("/resume missing")).toContain("No session missing");
+    expect(await type("/resume ../s")).toContain("No earlier session mentions ../s");
+    expect(await type("/resume missing")).toContain("No earlier session mentions missing");
     await session.close();
     await open({ sessionId: "other" });
     expect(await session.handleLine("/resume s")).toMatchObject({ sessionId: "s" });

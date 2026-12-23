@@ -110,7 +110,8 @@ import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin
 import { describePermission, promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
 import { readSecret } from "./secret-input.js";
-import { formatAge, listSessions, renderSessionList } from "./sessions.js";
+import { searchSessions } from "./session-search.js";
+import { formatAge, listSessions, renderSessionList, type SessionSummary } from "./sessions.js";
 import { detectTermCaps, isRich, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
 import { describeToolCall, renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
 import { renderContextView } from "./ui/context-view.js";
@@ -1959,8 +1960,8 @@ export class ReplSession {
         name: "sessions",
         group: "Conversation",
         aliases: ["resume"],
-        usage: "/sessions [id]",
-        summary: "List this project's sessions, or open one (alias /resume)",
+        usage: "/sessions [id or words]",
+        summary: "Open an earlier session of this project, also by words that appear in it (alias /resume)",
         run: (id) => this.openSession(id),
       },
       {
@@ -2251,13 +2252,13 @@ export class ReplSession {
 
   private createSessionControl(): SessionControl {
     return {
-      report: (name) => this.report(name),
+      report: (name, argument) => this.report(name, argument),
       check: (change) => this.checkChange(change),
       plan: (change) => this.planChange(change),
     };
   }
 
-  private report(name: SessionReportName): string | Promise<string> {
+  private report(name: SessionReportName, argument: string): string | Promise<string> {
     const { projectRoot, baseDir, homeDir, mcp } = this.options;
     const caps = REPORT_CAPS;
     switch (name) {
@@ -2267,10 +2268,8 @@ export class ReplSession {
         return this.renderContext(1, caps);
       case "tree":
         return this.renderTree(caps);
-      case "sessions": {
-        const sessions = listSessions({ projectRoot, baseDir });
-        return `This session is ${this.store.sessionId}.\n${renderSessionList(sessions, { caps, now: this.clock.now() })}`;
-      }
+      case "sessions":
+        return `This session is ${this.store.sessionId}.\n${this.renderSessions(argument, caps)}`;
       case "permissions":
         return this.renderPermissions();
       case "mcp":
@@ -2587,28 +2586,40 @@ export class ReplSession {
     return { sessionId: undefined, lane: kind, modelId, endpoint };
   }
 
+  private findSessions(words: string): (SessionSummary & { snippet?: string })[] {
+    const { projectRoot, baseDir } = this.options;
+    if (!words) return listSessions({ projectRoot, baseDir });
+    return searchSessions(words, { projectRoot, baseDir }).filter(({ sessionId }) => sessionId !== this.store.sessionId);
+  }
+
+  private renderSessions(words: string, caps = this.screen.caps): string {
+    const sessions = this.findSessions(words);
+    if (words && sessions.length === 0) return `No earlier session mentions ${sanitizeLine(words)}.`;
+    return renderSessionList(sessions, { caps, now: this.clock.now() });
+  }
+
   private async openSession(rest: string): Promise<SessionChange | void> {
     const { projectRoot, baseDir } = this.options;
-    const others = (): MenuItem<string>[] =>
-      listSessions({ projectRoot, baseDir })
-        .filter(({ sessionId: id }) => id !== this.store.sessionId)
-        .map(({ sessionId: value, title, updatedAt, modelId, turns }) => ({
-          value,
-          label: title,
-          detail: [formatAge(updatedAt, this.clock.now()), plural(turns, "turn"), modelId && friendlyModel(modelId)]
-            .filter(Boolean)
-            .join("  "),
-        }));
-    const items = rest.trim() || !this.isInteractive ? [] : others();
-    const sessionId = rest.trim() || (await this.pick("Continue a session", items));
-    if (!sessionId) {
-      if (items.length > 0) return;
-      const sessions = listSessions({ projectRoot, baseDir });
-      this.print(renderSessionList(sessions, { caps: this.screen.caps, now: this.clock.now() }));
-      return;
-    }
+    const typed = rest.trim();
+    const isId = isSessionId(typed) && hasSession(projectRoot, typed, baseDir);
+    const items = isId || !this.isInteractive ? [] : this.listSessionItems(typed);
+    const sessionId = isId ? typed : await this.pick(typed ? `Sessions that mention ${sanitizeLine(typed)}` : "Continue a session", items);
+    if (!sessionId) return items.length > 0 ? undefined : this.print(this.renderSessions(typed));
     this.requireOtherSession(sessionId);
     return { sessionId, lane: undefined, modelId: undefined, endpoint: undefined };
+  }
+
+  private listSessionItems(words: string): MenuItem<string>[] {
+    return this.findSessions(words)
+      .filter(({ sessionId }) => sessionId !== this.store.sessionId)
+      .map(({ sessionId: value, title, updatedAt, modelId, turns, snippet }) => ({
+        value,
+        label: title,
+        detail: [
+          formatAge(updatedAt, this.clock.now()),
+          snippet ?? [plural(turns, "turn"), modelId && friendlyModel(modelId)].filter(Boolean).join("  "),
+        ].join("  "),
+      }));
   }
 
   private requireOtherSession(sessionId: string): void {

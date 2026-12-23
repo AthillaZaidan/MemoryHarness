@@ -63,6 +63,30 @@ describe("session tool", () => {
 describe("features by plain words", () => {
   useScriptedRepl();
 
+  test("finds an earlier session by its words and opens it", async () => {
+    repl.scripts["main"] = (heard) => {
+      if (heard.startsWith("find")) return { name: "session", args: { action: "sessions", argument: "parser bug" } };
+      return heard.includes("No earlier session") ? "none yet" : "fixed the parser bug";
+    };
+    await start();
+    let from = repl.written.length;
+    send("find it\r");
+    await waitFor("none yet", from);
+    expect(repl.seen["main"]!.at(-1)).toContain("No earlier session mentions parser bug");
+    send("fix the parser\r");
+    await waitFor("fixed the parser bug", from);
+    await waitFor(PROMPT, from);
+    from = repl.written.length;
+    send("/clear\r");
+    await waitFor(PROMPT, from);
+    from = repl.written.length;
+    send("/sessions parser bug\r");
+    await waitFor("Sessions that mention parser bug", from);
+    await Bun.sleep(50);
+    send("\r");
+    await waitFor("fixed the parser bug", from);
+  });
+
   test("a report reaches the model and not the screen", async () => {
     repl.scripts["main"] = (heard) => (heard.startsWith("how much") ? call("stats") : "Almost nothing so far.");
     await start();

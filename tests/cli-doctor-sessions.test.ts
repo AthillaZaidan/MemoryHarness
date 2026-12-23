@@ -29,6 +29,7 @@ import {
   readSessionRecords,
   renderSessionList,
 } from "../src/cli/sessions.js";
+import { searchSessions } from "../src/cli/session-search.js";
 import { detectTermCaps } from "../src/cli/ui/caps.js";
 import { FileSessionStore, resolveSessionDir } from "../src/core/session-store.js";
 import type { SessionRecordInput } from "../src/core/types.js";
@@ -119,6 +120,28 @@ describe("sessions", () => {
       "  2h ago · 1 turn",
     ]);
     await active.close();
+  });
+
+  test("finds a session by words in its messages, answers, agent reports and edited files", async () => {
+    await openStore("phrase", 1_000, [
+      turn("sim", "t1", { text: "clean up" }),
+      turn("sim", "t1", { type: "assistant_text", text: `${"intro ".repeat(20)}The refresh token expired too early.` }),
+    ]).close();
+    await openStore("spread", 2_000, [
+      turn("sim", "t1", { text: "the token is wrong" }),
+      turn("sim", "t1", { type: "tool_call", toolName: "edit_file", toolCallId: "c", toolArgs: { path: "src/refresh.ts" } }),
+    ]).close();
+    await openStore("noise", 3_000, [
+      turn("sim", "t1", { text: "refresh" }),
+      turn("sim", "t1", { type: "tool_result", toolCallId: "c", toolResult: "token" }),
+    ]).close();
+    const find = (words: string) => searchSessions(words, { projectRoot, baseDir });
+    const found = find("Refresh  TOKEN");
+    expect(found.map(({ sessionId }) => sessionId)).toEqual(["phrase", "spread"]);
+    expect(found[0]!.snippet).toMatch(/^….*The refresh token expired too early\.$/);
+    expect(renderSessionList(found, { caps, now: 1_000 })).toContain("refresh token expired");
+    expect(find("nowhere")).toEqual([]);
+    expect(find("  ")).toEqual([]);
   });
 
   test("handles a project with no sessions", () => {

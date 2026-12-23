@@ -28,8 +28,12 @@ function isRecord(value: unknown): value is SessionRecord {
   return record?.schemaVersion === SCHEMA_VERSION && typeof record.kind === "string";
 }
 
-export function readSessionRecords(sessionDir: string): SessionRecord[] {
-  return readFileSync(path.join(sessionDir, "session.jsonl"), "utf8")
+export function readSessionText(sessionDir: string): string {
+  return readFileSync(path.join(sessionDir, "session.jsonl"), "utf8");
+}
+
+export function parseSessionRecords(source: string): SessionRecord[] {
+  return source
     .split("\n")
     .flatMap((line) => {
       try {
@@ -39,6 +43,10 @@ export function readSessionRecords(sessionDir: string): SessionRecord[] {
         return [];
       }
     });
+}
+
+export function readSessionRecords(sessionDir: string): SessionRecord[] {
+  return parseSessionRecords(readSessionText(sessionDir));
 }
 
 function findActiveLane(records: readonly SessionRecord[]) {
@@ -74,22 +82,26 @@ export function summarizeSession(
   };
 }
 
-export function listSessions({ projectRoot, baseDir }: SessionScanOptions): SessionSummary[] {
+const AGENT_SESSION_NAME = /\.ag_\d+$/;
+
+export function listProjectSessions({ projectRoot, baseDir }: SessionScanOptions): { sessionId: string; sessionDir: string }[] {
   const projectDir = path.dirname(resolveSessionDir(projectRoot, "_", baseDir));
-  let names: string[];
   try {
-    names = readdirSync(projectDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map(({ name }) => name);
+    return readdirSync(projectDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !AGENT_SESSION_NAME.test(entry.name))
+      .map(({ name }) => ({ sessionId: name, sessionDir: path.join(projectDir, name) }));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-  return names
-    .flatMap((name) => {
+}
+
+export function listSessions(options: SessionScanOptions): SessionSummary[] {
+  return listProjectSessions(options)
+    .flatMap(({ sessionId, sessionDir }) => {
       try {
-        const records = readSessionRecords(path.join(projectDir, name));
-        return isAgentSession(records) ? [] : [summarizeSession(name, records)];
+        const records = readSessionRecords(sessionDir);
+        return isAgentSession(records) ? [] : [summarizeSession(sessionId, records)];
       } catch {
         return [];
       }
@@ -116,20 +128,24 @@ export function formatAge(updatedAt: string, now: number): string {
 }
 
 export function renderSessionList(
-  sessions: readonly SessionSummary[],
+  sessions: readonly (SessionSummary & { snippet?: string })[],
   { caps, now = Date.now() }: { caps: TermCaps; now?: number },
 ): string {
   if (sessions.length === 0) return "No sessions for this project yet.";
   const width = layoutWidth(caps);
   return sessions
-    .flatMap(({ sessionId, title, updatedAt, lane, modelId, turns }) => {
+    .flatMap(({ sessionId, title, updatedAt, lane, modelId, turns, snippet }) => {
       const details = [
         formatAge(updatedAt, now),
         `${turns} turn${turns === 1 ? "" : "s"}`,
         [lane, modelId].filter(Boolean).join("/"),
       ].filter(Boolean);
       const head = `${style(caps, "accent", sessionId)}  ${title}`;
-      return [head, `  ${style(caps, "muted", details.join(separatorFor(caps)))}`];
+      return [
+        head,
+        `  ${style(caps, "muted", details.join(separatorFor(caps)))}`,
+        ...(snippet && snippet !== title ? [`  ${snippet}`] : []),
+      ];
     })
     .map((line) => truncateWidth(line, width, ellipsisFor(caps)))
     .join("\n");
