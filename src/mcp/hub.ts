@@ -155,13 +155,21 @@ export class McpHub {
   }
 
   get instructions(): string {
-    const lines = [...this.connections.values()].flatMap(({ config, status, client }) => {
-      if (status !== "ready" || !client?.instructions) return [];
-      return [`## ${config.name}\n${client.instructions.slice(0, MAX_INSTRUCTIONS_CHARS)}`];
-    });
-    return lines.length > 0
-      ? `# MCP servers\nNotes from the connected servers about their tools:\n${lines.join("\n")}`
-      : "";
+    const ready = [...this.connections.values()].filter(({ status }) => status === "ready");
+    if (ready.length === 0) return "";
+    const notes = ready.flatMap(({ config, client }) =>
+      client?.instructions
+        ? [`## ${config.name}\n${client.instructions.slice(0, MAX_INSTRUCTIONS_CHARS)}`]
+        : [],
+    );
+    return [
+      "# MCP servers",
+      `The user connected these servers: ${ready.map(({ config }) => config.name).join(", ")}. Their tools are named <server>_<tool>. For the service that a server covers, prefer its tools to the web or the shell. They can act outside the workspace, so change something there only when the request needs it.`,
+      ...(ready.some(({ client }) => client?.supports("resources"))
+        ? [`${RESOURCE_TOOL_NAME} lists and reads the data that the servers offer.`]
+        : []),
+      ...(notes.length > 0 ? ["Notes from the servers about their tools:", ...notes] : []),
+    ].join("\n");
   }
 
   async trust(name: string): Promise<McpServerView[]> {
