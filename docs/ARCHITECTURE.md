@@ -544,5 +544,6 @@ runRepl / runHeadless / createHarness        one per process: McpHub, PluginHost
 | Plugins | `plugins/` | Same approval, with a hash of the whole folder. A failing hook is reported and does not end the session |
 | Credentials | `core/credentials.ts`, `cli/login.ts` | Environment first, then `auth.json`. Saved keys are never written to `process.env`, so child processes do not receive them |
 | Terminal drawing | `cli/ui/trunk.ts`, `cli/ui/stats.ts` | Used only when `isRich(caps)`: a terminal with colour, cursor movement and Unicode. Every other output keeps the plain layout, and answers always start at column 0 |
+| Motion | `cli/ui/live-screen.ts`, `cli/ui/motion.ts`, `cli/ui/bonsai.ts` | Used only when `caps.motion`. Finished lines go to the scrollback once; only the live lines below them are redrawn, and a prompt holds the screen still. One place moves at a time. The session tree is derived from the session id and the ledger |
 | Menus and suggestions | `cli/menu.ts`, `cli/suggest.ts` | Without cursor movement a menu becomes a numbered list. A command without its argument opens a menu only in an interactive session; elsewhere it keeps its usage error |
 | Model lists | `cli/models.ts` | They come from the accounts themselves, cost no model request, and are kept for five minutes. A source that fails is reduced to the default model |
