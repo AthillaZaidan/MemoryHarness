@@ -50,6 +50,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/exit` | Close the session |
 
 - To pick a lane and a model together, write `<lane>:<model>`, for example `/model anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
+- `/model` changes the model at once and sends nothing. Your next message carries the summary, or for a model that was here before, what changed since. If the new model does not answer, `mh` names the command that goes back. After an interrupted or failed turn, `/model` starts the new model right away so that it can continue the work.
 - Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
 - You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/tree`, `/unfold`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
