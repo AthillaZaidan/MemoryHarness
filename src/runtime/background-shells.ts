@@ -315,18 +315,18 @@ export class BackgroundShells {
         definition: {
           name: "shell_output",
           description:
-            "Read new output from a background command started with run_shell background=true. Without id, list all background commands. Set waitFor to block until that text appears, for example a server's ready message.",
+            "Read new output of a background command. Without id, list all of them.",
           inputSchema: objectSchema({
-            id: { type: "string", description: "Background command id such as bg_1." },
+            id: { type: "string", description: "Such as bg_1." },
             waitFor: {
               type: "string",
-              description: "Literal text to wait for. Also returns when the command exits.",
+              description: "Block until this literal text appears, such as a server's ready message, or the command exits.",
             },
             timeoutMs: {
               type: "integer",
               minimum: 1,
               maximum: MAX_WAIT_MS,
-              description: `How long waitFor may block. Defaults to ${DEFAULT_WAIT_MS}.`,
+              description: `Limit for waitFor. Defaults to ${DEFAULT_WAIT_MS}.`,
             },
           }),
         },
@@ -335,9 +335,9 @@ export class BackgroundShells {
       {
         definition: {
           name: "shell_stop",
-          description: "Stop a background command and its child processes.",
+          description: "Stop a background command. Do this once nobody needs it.",
           inputSchema: objectSchema(
-            { id: { type: "string", description: "Background command id such as bg_1." } },
+            { id: { type: "string" } },
             ["id"],
           ),
         },
