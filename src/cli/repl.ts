@@ -29,6 +29,7 @@ import {
 import {
   RulePermissionPolicy,
   type PromptDetails,
+  type RulePermissionPrompt,
 } from "../core/permission-policy.js";
 import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
@@ -53,9 +54,10 @@ import {
   type ToolCall,
 } from "../core/types.js";
 import { executeUnfold } from "../core/unfold.js";
-import type { AgentManager, AgentView } from "../runtime/agents.js";
+import { MAIN_AGENT_ID, type AgentManager, type AgentView } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import { describeNotice } from "../runtime/notices.js";
+import type { AskUser } from "../runtime/question.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { renderCommand, splitArguments, type CustomCommand } from "../customize/commands.js";
 import { renderSkill, type Skill } from "../customize/skills.js";
@@ -91,6 +93,7 @@ import {
   signInFromTerminal,
 } from "./mcp-commands.js";
 import { expandMentions } from "./mentions.js";
+import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
 import { promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
 import { listSessions, renderSessionList } from "./sessions.js";
@@ -189,6 +192,9 @@ export interface ReplSessionOptions extends LaneSettings {
   search?: SearchSettings;
   mcp?: McpHub;
   mcpServers?: readonly McpServerConfig[];
+  plugins?: PluginHost;
+  onPermission?: RulePermissionPrompt;
+  onQuestion?: AskUser;
   agentLanes?: readonly string[];
   onAgentChange?: (agent: AgentView) => void;
 }
@@ -331,6 +337,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
   const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground } = request;
+  const { toolHooks } = request;
   if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
@@ -359,6 +366,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     isToolEnabled,
     workspaceHooks,
     startBackground,
+    toolHooks,
     contextBudgetTokens:
       contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
     store,
@@ -624,7 +632,8 @@ export class ReplSession {
       userRules: options.permissionRules?.user,
       workspaceRules: options.permissionRules?.workspace,
       grants: this.grants,
-      prompt: (request, details) => this.askPermission(request, details),
+      prompt:
+        options.onPermission ?? ((request, details) => this.askPermission(request, details)),
     });
     this.customizations = options.customizations ?? NO_CUSTOMIZATIONS;
     this.runtime = new HarnessRuntime({
@@ -640,15 +649,19 @@ export class ReplSession {
         clock: this.clock,
         lanes: options.agentLanes ?? [],
         onChange: (agent) => options.onAgentChange?.(agent),
-        onEvent: (agent, event) => this.showAgentActivity(agent, event),
+        onEvent: (agent, event) => {
+          options.plugins?.emit(event, agent.id);
+          this.showAgentActivity(agent, event);
+        },
       }),
       clock: this.clock,
       customizations: this.customizations,
       permissions: this.permissions,
       search: options.search,
       mcp: options.mcp,
+      plugins: options.plugins,
       askUser: options.io.isHeadless
-        ? undefined
+        ? options.onQuestion
         : (questions, signal) =>
             this.withPrompt(async (write) => {
               await this.io.input?.drain();
@@ -669,6 +682,7 @@ export class ReplSession {
       onNotice: (notice) => this.notify(notice),
     });
     this.commands = this.defineCommands();
+    if (options.plugins) options.plugins.onLog = (message) => this.notify(message);
   }
 
   static async open(options: ReplSessionOptions): Promise<ReplSession> {
@@ -756,6 +770,7 @@ export class ReplSession {
         next = { text: this.takeNotices().join("\n\n") };
       }
     } finally {
+      signal?.removeEventListener("abort", stop);
       this.turn = undefined;
       this.busy = false;
     }
@@ -768,7 +783,7 @@ export class ReplSession {
   ): Promise<PromptResult> {
     const answer: string[] = [];
     const result: PromptResult = { stopReason: "error", text: "" };
-    for await (const event of this.manager.runTurn(input, signal)) {
+    for await (const event of this.runLaneTurn(input, signal)) {
       onEvent(event);
       if (event.type === "tool_call") answer.length = 0;
       else if (event.type === "text") {
@@ -778,6 +793,13 @@ export class ReplSession {
       else if (event.type === "turn_end") result.stopReason = event.stopReason;
     }
     return result;
+  }
+
+  private async *runLaneTurn(input: LaneTurnInput, signal: AbortSignal): AsyncGenerator<LaneEvent> {
+    for await (const event of this.manager.runTurn(input, signal)) {
+      this.options.plugins?.emit(event, MAIN_AGENT_ID);
+      yield event;
+    }
   }
 
   async handleLine(line: string): Promise<CommandOutcome> {
@@ -855,6 +877,8 @@ export class ReplSession {
     this.notices.push(
       ...this.describeCustomizationProblems(),
       ...describeMcpProblems(this.options.mcp?.list() ?? []),
+      ...describePluginProblems(this.options.plugins?.list() ?? []),
+      ...(this.options.plugins?.takeMessages() ?? []),
     );
     const requested =
       lane !== undefined
@@ -1496,7 +1520,7 @@ export class ReplSession {
 
   private async prepare(): Promise<void> {
     if (!this.runtime.isPreparing) return;
-    this.screen.setStatus("connecting to MCP servers");
+    this.screen.setStatus("starting plugins and MCP servers");
     try {
       await this.runtime.prepare();
     } finally {
@@ -1630,7 +1654,7 @@ export class ReplSession {
     this.isSteerable = true;
     try {
       await this.withTurn(async (signal, view) => {
-        for await (const event of this.manager.runTurn(input, signal)) {
+        for await (const event of this.runLaneTurn(input, signal)) {
           view.show(event);
           if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
             this.print(`Turn ended early: ${event.stopReason}`);
@@ -1956,7 +1980,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
   };
 }
 
-function startMcp(options: RunReplOptions): McpHub | undefined {
+export function startMcp(options: RunReplOptions): McpHub | undefined {
   const { mcp, mcpServers = [] } = options;
   if (mcp || mcpServers.length === 0) return mcp;
   const hub = createMcpHub({ ...options, servers: mcpServers });
@@ -2021,6 +2045,7 @@ export async function runHeadless(
   const configured = applyConfig(rest);
   const { projectRoot, homeDir } = configured;
   const mcp = startMcp(configured);
+  const plugins = configured.plugins ?? startPluginHost(configured);
   const emit = (value: object): void => {
     if (json) output.write(`${JSON.stringify({ v: 1, ...value })}\n`);
   };
@@ -2063,6 +2088,7 @@ export async function runHeadless(
     session = await ReplSession.open({
       ...configured,
       mcp,
+      plugins,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
       agentLanes: listReadyLanes(configured.lane),
@@ -2119,6 +2145,7 @@ export async function runHeadless(
     mcp?.close();
     await terminateAllChildProcesses();
     await session?.close();
+    await plugins.close();
     clearTimeout(forcedQuit);
   }
 }
@@ -2149,6 +2176,7 @@ export async function runRepl(
   const { projectRoot, homeDir, baseDir } = configured;
   const { theme, plain, noColor } = configured;
   const mcp = startMcp(configured);
+  const plugins = configured.plugins ?? startPluginHost(configured);
   const caps = detectTermCaps({ stream: output, theme, plain, noColor });
   let session: ReplSession | undefined;
   let interruptedOnce = false;
@@ -2207,6 +2235,7 @@ export async function runRepl(
     ReplSession.open({
       ...configured,
       mcp,
+      plugins,
       ...change,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
@@ -2256,6 +2285,7 @@ export async function runRepl(
     mcp?.close();
     await terminateAllChildProcesses();
     await session?.close();
+    await plugins.close();
     clearTimeout(forcedQuit);
   }
 }
