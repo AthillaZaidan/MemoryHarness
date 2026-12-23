@@ -9,6 +9,7 @@ import {
   readSharedMcpFile,
   type ParsedMcpServers,
 } from "../mcp/config.js";
+import { isPluginSettings, type PluginSetting } from "../plugins/discover.js";
 import { SEARCH_PROVIDERS, type SearchSettings } from "../web/search.js";
 import { isLaneKind, type LaneKind } from "./repl.js";
 import type { Theme } from "./ui/caps.js";
@@ -31,6 +32,7 @@ export interface UserConfig extends WorkspaceConfig {
   permission?: PermissionMode;
   pricing?: Record<string, PricingEntry>;
   search?: SearchSettings;
+  plugins?: PluginSetting[];
 }
 
 export interface LoadedConfig {
@@ -135,6 +137,10 @@ const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
   search: {
     expected: `a provider (${SEARCH_PROVIDERS.join(", ")}) and, for searxng, a url`,
     accepts: isSearchSettings,
+  },
+  plugins: {
+    expected: "a list of paths or packages, or of [path or package, options] pairs",
+    accepts: isPluginSettings,
   },
 };
 
