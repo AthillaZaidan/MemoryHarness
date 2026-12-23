@@ -1,0 +1,173 @@
+import type { TermCaps } from "./caps.js";
+import { displayWidth, graphemes, graphemeWidth, stripAnsi, truncateWidth } from "./width.js";
+
+export type Hue = "ember" | "frost" | "bough" | "leaf";
+export type Reveal = (progress: number) => string;
+
+const DARK_RAMPS: Readonly<Record<Hue, readonly number[]>> = {
+  ember: [94, 130, 166, 202, 208, 214, 220, 229],
+  frost: [24, 31, 38, 74, 81, 117, 153, 195],
+  bough: [54, 61, 97, 98, 141, 177, 183, 225],
+  leaf: [22, 28, 64, 71, 77, 113, 149, 191],
+};
+
+const LIGHT_RAMPS: Readonly<Record<Hue, readonly number[]>> = {
+  ember: [216, 215, 209, 208, 202, 166, 130, 88],
+  frost: [153, 117, 74, 38, 31, 25, 24, 17],
+  bough: [183, 177, 141, 98, 97, 61, 55, 54],
+  leaf: [150, 114, 113, 71, 64, 28, 28, 22],
+};
+
+const COOLING: readonly number[] = [208, 208, 208, 172, 137, 109, 73, 74];
+const COOLING_LIGHT: readonly number[] = [202, 202, 202, 166, 131, 96, 61, 25];
+const SAP_CELLS = 10;
+const SAP_REACH = 3;
+const SHIMMER_REACH = 4;
+const BREATH_FRAMES = 28;
+
+export const FRAME_MS = 70;
+export const GLOW_CELLS = 12;
+
+const clamp = (value: number): number => Math.min(1, Math.max(0, value));
+
+export function easeOut(progress: number): number {
+  return 1 - (1 - clamp(progress)) ** 3;
+}
+
+export function glow(caps: Pick<TermCaps, "color" | "theme">, hue: Hue, level: number, text: string): string {
+  if (!caps.color || !text) return text;
+  const ramp = (caps.theme === "light" ? LIGHT_RAMPS : DARK_RAMPS)[hue];
+  return paint(ramp[Math.round(clamp(level) * (ramp.length - 1))]!, text);
+}
+
+function paint(color: number, text: string): string {
+  return `\x1b[38;5;${color}m${text}\x1b[39m`;
+}
+
+function paintCells(caps: TermCaps, hue: Hue, cells: readonly { text: string; level: number }[]): string {
+  let output = "";
+  let run = "";
+  let runLevel = -1;
+  for (const { text, level } of cells) {
+    const step = Math.round(clamp(level) * 7) / 7;
+    if (step !== runLevel) {
+      output += glow(caps, hue, runLevel, run);
+      run = "";
+      runLevel = step;
+    }
+    run += text;
+  }
+  return output + glow(caps, hue, runLevel, run);
+}
+
+export function renderSap(caps: TermCaps, hue: Hue, frame: number, length = SAP_CELLS): string {
+  const head = frame % (length + SAP_REACH * 2);
+  const cells = Array.from({ length }, (_, index) => {
+    const distance = head - index;
+    const heat = distance >= 0 && distance <= SAP_REACH ? 1 - distance / (SAP_REACH + 1) : 0;
+    return { text: heat > 0.4 ? "━" : "─", level: 0.15 + heat * 0.85 };
+  });
+  return paintCells(caps, hue, cells);
+}
+
+export function shimmer(caps: TermCaps, hue: Hue, frame: number, text: string): string {
+  const letters = graphemes(text);
+  const head = (frame % (letters.length + SHIMMER_REACH * 4)) - SHIMMER_REACH;
+  return paintCells(
+    caps,
+    hue,
+    letters.map((letter, index) => ({
+      text: letter,
+      level: 0.45 + 0.55 * clamp(1 - Math.abs(head - index) / SHIMMER_REACH),
+    })),
+  );
+}
+
+export function breathe(frame: number): number {
+  return 0.5 + 0.5 * Math.sin((frame / BREATH_FRAMES) * Math.PI * 2);
+}
+
+export function renderEmber(caps: TermCaps, remaining: number, frame: number, text: string): string {
+  const cooling = caps.theme === "light" ? COOLING_LIGHT : COOLING;
+  const age = 1 - clamp(remaining);
+  if (remaining > 0.5 && frame >= 0) return glow(caps, "ember", 0.35 + 0.5 * breathe(frame), text);
+  return paint(cooling[Math.round(age * (cooling.length - 1))]!, text);
+}
+
+export function glowTail(caps: TermCaps, hue: Hue, line: string, cells: number): string {
+  const width = displayWidth(line);
+  if (cells <= 0 || width === 0) return line;
+  const tail: string[] = [];
+  let tailWidth = 0;
+  for (const letter of graphemes(stripAnsi(line)).toReversed()) {
+    if (tail.length >= cells) break;
+    tail.unshift(letter);
+    tailWidth += graphemeWidth(letter);
+  }
+  const head = width > tailWidth ? truncateWidth(line, width - tailWidth, "") : "";
+  const lit = tail.map((text, index) => ({ text, level: 0.5 + (0.5 * (index + 1)) / tail.length }));
+  return `${head}${paintCells(caps, hue, lit)}`;
+}
+
+export function wipe(caps: TermCaps, hue: Hue, text: string): Reveal {
+  const lines = text.replace(/\n$/, "").split("\n");
+  const widest = Math.max(...lines.map(displayWidth));
+  return (progress) => {
+    const edge = Math.ceil(easeOut(progress) * widest);
+    return lines
+      .map((line) =>
+        displayWidth(line) <= edge ? line : glowTail(caps, hue, truncateWidth(line, edge, ""), GLOW_CELLS),
+      )
+      .join("\n");
+  };
+}
+
+export function cascade(caps: TermCaps, hue: Hue, text: string): Reveal {
+  const lines = text.replace(/\n$/, "").split("\n");
+  const wipes = lines.map((line) => wipe(caps, hue, line));
+  return (progress) => {
+    const reached = clamp(progress) * (lines.length + 3);
+    return wipes
+      .slice(0, Math.max(1, Math.ceil(reached)))
+      .map((reveal, index) => reveal(clamp((reached - index) / 3)))
+      .join("\n");
+  };
+}
+
+export interface PlayOptions {
+  write: (text: string) => void;
+  caps: TermCaps;
+  durationMs: number;
+  isSkipped?: () => boolean;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+export const HIDE_CURSOR = "\x1b[?25l";
+export const SHOW_CURSOR = "\x1b[?25h";
+const BEGIN_SYNC = "\x1b[?2026h";
+const END_SYNC = "\x1b[?2026l";
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function play(reveal: Reveal, options: PlayOptions): Promise<void> {
+  const { write, caps, durationMs, isSkipped = () => false, sleep = pause, now = Date.now } = options;
+  const final = reveal(1);
+  const lines = final.split("\n");
+  const fits =
+    caps.motion && lines.length < caps.rows && lines.every((line) => displayWidth(line) < caps.columns);
+  if (!fits) return write(`${final}\n`);
+  const startedAt = now();
+  const { columns } = caps;
+  let up = 0;
+  const draw = (text: string): void => {
+    write(`${BEGIN_SYNC}${HIDE_CURSOR}${up > 0 ? `\x1b[${up}A` : ""}\r\x1b[J${text}${END_SYNC}`);
+    up = text.split("\n").length - 1;
+  };
+  while (now() - startedAt < durationMs && !isSkipped() && caps.columns === columns) {
+    draw(reveal((now() - startedAt) / durationMs));
+    await sleep(FRAME_MS / 2);
+  }
+  draw(final);
+  write(`\n${SHOW_CURSOR}`);
+}
