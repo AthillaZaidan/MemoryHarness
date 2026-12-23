@@ -711,6 +711,7 @@ describe("terminal session", () => {
     await Bun.sleep(200);
     streams.input.write("y");
     await waitFor("◉ This session");
+    await waitFor("reply 2");
     expect(prompts).toEqual(["go", "use tabs"]);
     expect(text()).toContain("├─❯ use tabs");
     expect(text()).toContain("reply 2");
@@ -781,8 +782,9 @@ test("commands without an argument open a menu", async () => {
     streams.input.write("\r");
     await waitFor("What should sim:claude-sonnet-5-6 do?", from);
     streams.input.write("name a colour\r");
-    await waitFor("⇄ sonnet 5.6 answers, and the session stays here", from);
+    await waitFor("⇄ sonnet 5.6 works on it in the background", from);
     await waitFor("opus 5.6 ❯", from);
+    await waitFor("⇄ sonnet 5.6 answers  ag_1", from);
     from = text().length;
     streams.input.write("/permissions\r");
     await waitFor("What may the model do?", from);
