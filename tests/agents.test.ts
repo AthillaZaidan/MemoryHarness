@@ -5,6 +5,7 @@ import path from "node:path";
 import { CacheSimAdapter, type ScriptedResponderResult } from "../src/api-lane/adapters/cache-sim.js";
 import { createWiredApiLane } from "../src/api-lane/factory.js";
 import { listReadyLanes } from "../src/cli/agent-host.js";
+import { describeToolCall } from "../src/cli/ui/cards.js";
 import { ReplSession, type CreateLaneRequest, type ReplSessionOptions } from "../src/cli/repl.js";
 import { listSessions } from "../src/cli/sessions.js";
 import type { AdapterRequest, LaneEvent } from "../src/core/types.js";
@@ -461,6 +462,53 @@ describe("agents", () => {
     await run("Go");
     expect(seen["main"]![1]).toContain("Permission denied to start the agent general");
     expect(session.agents.list()).toEqual([]);
+  });
+
+  test("shows which provider an agent runs on", () => {
+    const args = { description: "review the plan", prompt: "Review it.", lane: "agy-cli" };
+    expect(describeToolCall({ id: "c1", name: "agent", args })).toBe("review the plan (agy-cli)");
+  });
+
+  test("understands the plain name of a provider or model", async () => {
+    const runOn = async (lane: string): Promise<string> => {
+      scripts = { main: steps(agentCall({ lane, background: false }), "ok") };
+      await open({ sessionId: lane.replace(":", "-") });
+      await run("Go");
+      const [agent] = session.agents.list();
+      await session.close();
+      return agent!.target.lane;
+    };
+    expect(await runOn("gemini")).toBe("agy-cli:gemini-4-neon-high");
+    expect(await runOn("Opus")).toBe("claude-cli:claude-opus-5-6");
+    expect(await runOn("claude-haiku-5-5")).toBe("claude-cli:claude-haiku-5-5");
+    expect(await runOn("gemini:gemini-4")).toBe("gemini:gemini-4");
+  });
+
+  test("suggests another provider when fixes keep failing", async () => {
+    writeFileSync(path.join(root, "a.txt"), "0");
+    const check = call("run_shell", { command: "cd . && grep -q 9 a.txt" });
+    const fix = (from: number): Reply =>
+      call("edit_file", { path: "a.txt", oldString: String(from), newString: String(from + 1) });
+    const read = call("read_file", { path: "a.txt" });
+    scripts = { main: steps(read, check, check, fix(0), check, fix(1), check, fix(2), check, "stuck") };
+    await open({ sessionId: "stuck" });
+    await run("Go");
+    const hints = seen["main"]!.filter((text) => text.includes("this command failed 3 times"));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toMatch(/lane (claude|agy)-cli \((Claude|Gemini)\)/);
+    expect(seen["main"]!.findIndex((text) => text.includes("[Harness: this command"))).toBe(7);
+  });
+
+  test("tells the model about other providers only when there is one", async () => {
+    const promptWith = async (agentLanes: string[]): Promise<string> => {
+      await open({ sessionId: agentLanes.join("-"), agentLanes });
+      const { systemPrompt } = lanes.at(-1)!;
+      const prompt = typeof systemPrompt === "function" ? systemPrompt() : "";
+      await session.close();
+      return prompt;
+    };
+    expect(await promptWith(["claude-cli", "agy-cli"])).toContain("costly to reverse");
+    expect(await promptWith(["claude-cli", "anthropic"])).not.toContain("costly to reverse");
   });
 
   test("lists lanes that have a key or a binary", async () => {

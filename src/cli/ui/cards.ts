@@ -60,10 +60,13 @@ function firstQuestion({ questions }: ToolCall["args"]): string | undefined {
   return typeof first?.question === "string" ? sanitizeLine(first.question) : undefined;
 }
 
-export function describeToolCall({ args }: ToolCall): string {
+export function describeToolCall({ name, args }: ToolCall): string {
   if (isUnreadableCall(args)) return "unreadable arguments";
   const question = firstQuestion(args);
   if (question) return question;
+  if (name === "agent" && typeof args["description"] === "string" && typeof args["lane"] === "string") {
+    return sanitizeLine(`${args["description"]} (${args["lane"]})`);
+  }
   const primary = PRIMARY_ARGUMENTS.map((name) => args[name]).find(
     (value) => typeof value === "string" && value.trim() !== "",
   );

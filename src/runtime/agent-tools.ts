@@ -16,6 +16,7 @@ import {
   type AgentSeat,
   type AgentView,
 } from "./agents.js";
+import { describeLane } from "./second-opinion.js";
 
 const DEFAULT_WAIT_MS = 600_000;
 const MAX_WAIT_MS = 3_600_000;
@@ -85,7 +86,7 @@ export function createAgentTools<R extends AgentRuntime>({
   const types = manager.definitions
     .map(({ name, description }) => `${name} (${description.slice(0, 200)})`)
     .join("; ");
-  const lanes = manager.lanes.length > 0 ? ` Ready here: ${manager.lanes.join(", ")}.` : "";
+  const lanes = manager.lanes.length > 0 ? ` Ready here: ${manager.lanes.map(describeLane).join(", ")}.` : "";
   const start: HarnessTool = {
     isConcurrencySafe: true,
     definition: {

@@ -24,6 +24,7 @@ import { BackgroundShells } from "./background-shells.js";
 import { createExecuteTool, EXECUTE_TOOL_NAME, findScriptRuntime } from "./code-mode.js";
 import { NoticeBoard } from "./notices.js";
 import { createQuestionTool, type AskUser } from "./question.js";
+import { hasSeveralProviders, listOtherProviders, StuckWatch } from "./second-opinion.js";
 import { AGENT_ROLE, buildSystemPrompt, type PromptEnvironment } from "./system-prompt.js";
 
 interface SharedOptions {
@@ -79,6 +80,7 @@ export class HarnessRuntime implements AgentRuntime {
   private readonly customizations: Customizations;
   private readonly environment: PromptEnvironment;
   private readonly sharedTools: readonly HarnessTool[];
+  private readonly stuckWatch: StuckWatch | undefined;
 
   constructor(options: HarnessRuntimeOptions, membership?: Membership) {
     const { store, clock } = options;
@@ -96,6 +98,7 @@ export class HarnessRuntime implements AgentRuntime {
       (this.agents && { manager: this.agents, seat: { id: MAIN_AGENT_ID, depth: 0 } });
     this.allowedTools = membership?.definition && listAllowedTools(membership.definition);
     this.sharedTools = this.createTools();
+    this.stuckWatch = this.createStuckWatch();
   }
 
   get isPreparing(): boolean {
@@ -123,12 +126,13 @@ export class HarnessRuntime implements AgentRuntime {
 
   get laneExtensions(): LaneExtensions {
     const { workspaceHooks, plugins } = this.options;
+    const pluginHooks = plugins?.hooksFor(this.membership?.seat.id ?? MAIN_AGENT_ID);
     return {
       extensions: () => this.tools,
       isToolEnabled: (name) => this.isToolEnabled(name),
       startBackground: this.shells.start,
       shellHandOff: this.shells.handOff,
-      toolHooks: plugins?.hooksFor(this.membership?.seat.id ?? MAIN_AGENT_ID),
+      toolHooks: this.stuckWatch?.wrap(pluginHooks) ?? pluginHooks,
       systemPrompt: () => this.renderSystemPrompt(),
       workspaceHooks: this.isMain || !workspaceHooks ? [] : [workspaceHooks],
     };
@@ -144,6 +148,16 @@ export class HarnessRuntime implements AgentRuntime {
 
   private get isMain(): boolean {
     return this.membership === undefined || this.membership.seat.id === MAIN_AGENT_ID;
+  }
+
+  private get canConsult(): boolean {
+    return this.isMain && hasSeveralProviders(this.options.agentHost?.lanes ?? []);
+  }
+
+  private createStuckWatch(): StuckWatch | undefined {
+    const { agentHost } = this.options;
+    if (!agentHost || !this.canConsult) return undefined;
+    return new StuckWatch(() => listOtherProviders(agentHost.lanes, agentHost.mainTarget().lane));
   }
 
   private isToolEnabled(name: string): boolean {
@@ -192,6 +206,7 @@ export class HarnessRuntime implements AgentRuntime {
     return buildSystemPrompt({
       toolNames: new Set(names),
       environment: this.environment,
+      canConsult: this.canConsult,
       skills: this.customizations.skills,
       extraSections: [plugins?.systemPrompt ?? "", mcp?.instructions ?? ""].filter(Boolean),
       ...(this.isMain ? {} : { role: [AGENT_ROLE, prompt].filter(Boolean).join("\n\n") }),
