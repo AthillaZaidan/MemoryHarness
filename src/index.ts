@@ -1,5 +1,30 @@
 export * from "./core/types.js";
 export {
+  createHarness,
+  Harness,
+  type HarnessOptions,
+  type HarnessResult,
+  type HarnessUsage,
+  type RunOptions,
+} from "./sdk.js";
+export {
+  definePlugin,
+  defineTool,
+  type AfterToolResult,
+  type BeforeToolResult,
+  type Plugin,
+  type PluginCommand,
+  type PluginCommandResult,
+  type PluginContext,
+  type PluginParts,
+  type PluginTool,
+  type PluginToolCall,
+  type PluginToolContext,
+  type PluginToolOutput,
+} from "./plugins/types.js";
+export type { LaneKind } from "./cli/repl.js";
+export type { QuestionOption, UserQuestion } from "./runtime/question.js";
+export {
   FileSessionStore,
   repairCorruptLog,
   resolveSessionDir,
