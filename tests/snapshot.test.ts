@@ -73,6 +73,7 @@ function initGitRepo(dir: string): void {
   git(dir, ["init", "-b", "main"]);
   git(dir, ["config", "user.email", "test@example.com"]);
   git(dir, ["config", "user.name", "Test User"]);
+  git(dir, ["config", "maintenance.auto", "false"]);
 }
 
 function listFilesRecursive(dir: string): string[] {
