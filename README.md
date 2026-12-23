@@ -119,7 +119,7 @@ To return later, use `mh --continue` for the latest session of the project, or `
 
 The session is one trunk line, and a branch forks off it and rejoins. The colour of the trunk is the temperature of the prompt cache: coral means warm, so the next turn is cheap, and dusk blue means cold. The footer shows how full the context is, how long the cache stays warm, the cost on API lanes and the time.
 
-`mh` opens with a short full-screen animation while the session loads. Any key skips it, and what you type goes to the prompt. When you resume or leave a session you see its own tree: a gold leaf is a turn, a plum one a folded branch, and `○` a discarded one.
+`mh` opens with a short full-screen animation while the session loads, and closes with a sunset when you leave. Ghostty and Kitty show both in real pixels; other terminals draw them with characters. Any key skips them, and what you type during the opening goes to the prompt. When you resume or leave a session you see its own tree: a gold leaf is a turn, a plum one a folded branch, and `○` a discarded one.
 
 To keep everything still, use `--no-motion`, `"motion": false` in the configuration, or `MH_NO_MOTION=1`. `--plain`, `--no-color`, pipes and terminals without Unicode get a simpler layout.
 
