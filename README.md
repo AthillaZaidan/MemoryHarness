@@ -108,13 +108,14 @@ Type a request and press Enter. Type `/` to search commands, `@` to attach a fil
 | `/tasks` | Show agents and background commands, or stop them |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/tree` | Show the trunk, its branches and how each one ended |
-| `/stats` | Show cache hit rate, cost and tokens |
-| `/sessions` | Open an earlier session |
+| `/stats` | Show cache hit rate, cost, tokens and what is left of your subscription limits |
+| `/context` | Show what fills the context |
+| `/sessions [words]` | Open an earlier session, also by words that appear in it |
 | `/help` | List [all commands](docs/GUIDE.md#commands) |
 
 Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
-To return later, use `mh --continue` for the latest session of the project, or `mh sessions` and `mh --resume <id>` for another one.
+To return later, use `mh --continue` for the latest session of the project, or `mh sessions [words]` and `mh --resume <id>` for another one.
 
 ### Work in parallel
 
@@ -122,11 +123,12 @@ Long work does not hold the prompt.
 
 - **Get a second opinion without a command.** Write "ask Gemini if this plan is sound", and your model asks it. With two providers signed in, it can also do this by itself: before a decision that is costly to reverse, when its fixes keep failing, or before it finishes a risky change. More in the guide: [when it asks another model](docs/GUIDE.md#when-it-asks-another-model).
 - **Skip the commands.** Write "take that back", "switch to Gemini and finish the tests" or "what did this cost?", and the model [runs the right feature](docs/GUIDE.md#say-it-in-plain-words).
-- **Keep going when a limit is reached.** `mh` offers to continue the unfinished work with another provider that is ready.
+- **Keep going when a limit is reached.** `mh` warns before a subscription limit runs out, starts new agents on a provider with more room, and offers to continue the unfinished work there when the limit is reached.
+- **Let agents change the same files.** Each one can work in [its own copy of the repository](docs/GUIDE.md#agents-with-their-own-copy). When it finishes, its changes are merged into your workspace.
 - **Borrow a second model.** `/borrow gemini check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
 - **See and talk to everyone in one window.** Ctrl-T opens the [agent window](docs/GUIDE.md#the-agent-window): a timeline of the main model and every agent, with the conversation of the one you select. You can send any of them a message, answer its permission questions or stop it, and the work goes on behind it.
 - **Let go of a slow command.** Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
-- **Look things up during a turn.** `/stats`, `/tree`, `/tasks`, `/borrow` and other commands that only read or start something run at once.
+- **Look things up during a turn.** `/stats`, `/context`, `/tree`, `/tasks`, `/borrow` and other commands that only read or start something run at once.
 
 You start a borrowed model yourself, and it can be on any lane. The model starts its own agents when a task has parts that can run side by side. Both get their own line in the window. More in the guide: [borrow a model](docs/GUIDE.md#borrow-a-model), [the agent window](docs/GUIDE.md#the-agent-window), [background commands](docs/GUIDE.md#background-commands).
 
@@ -249,8 +251,8 @@ The last two rows are the price of the design. Branches cost more on small work,
 
 Version 0.1.0, not published to npm. Options, file formats and the library interface can still change.
 
-- It is developed and tested on macOS. There is no CI yet, so Linux and Windows are not covered.
-- The benchmark has no live runner yet, so there are no published results with real models.
+- It is developed on macOS. [CI](.github/workflows/ci.yml) runs the checks on Linux at every push. Windows is not covered.
+- The benchmark is offline. `mh behavior` checks [which tools a real model picks](docs/EVALUATION.md#behavior-of-a-real-model), but there are no published results on cost or quality with real models.
 - The `claude-cli` and `agy-cli` lanes depend on the vendor commands, and an update of those can break them. See [their limits](docs/CLI_INTEGRATION.md#limits).
 
 If something does not work, start with `mh doctor`.

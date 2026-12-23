@@ -34,7 +34,8 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working; [more](#borrow-a-model) |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/compact [focus]` | Summarise the conversation and start a new context from it |
-| `/stats` | Show cache hit rate, cost, tokens and lane warmth; `/cost` does the same |
+| `/stats` | Show cache hit rate, cost, tokens, lane warmth and [what is left of your limits](#when-a-limit-is-reached); `/cost` does the same |
+| `/context` | Show what fills the context: instructions, tools, skills, messages, answers and tool results, with the largest results |
 | `/permissions` | Show or change the mode and this project's saved approvals |
 | `/tasks [<id> \| stop <id\|all>]` | Show agents and background commands, or stop them |
 | `/login [account]`, `/logout [account]` | Sign in or out, or save or remove an API key |
@@ -42,7 +43,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
 | `/skills` | Choose a skill to start |
 | `/clear` | Close this session and start a new one on the same lane |
-| `/sessions [id]` | List this project's sessions, or open one; `/resume` does the same |
+| `/sessions [id or words]` | List this project's sessions, open one, or find those whose messages, answers, agent reports or edited files contain the words; `/resume` does the same |
 | `/export [path]` | Save the transcript as Markdown |
 | `/doctor` | Check the runtime, configuration and model access |
 | `/bench [S1,S2...]` | Run the offline evaluation suite in the background |
@@ -53,7 +54,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 - `/model` changes the model at once and sends nothing. Your next message carries the summary, or for a model that was here before, what changed since. If the new model does not answer, `mh` names the command that goes back. After an interrupted or failed turn, `/model` starts the new model right away so that it can continue the work.
 - Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
-- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/tree`, `/unfold`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
+- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
 - Ctrl-T opens the [agent window](#the-agent-window). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
@@ -66,8 +67,9 @@ You do not have to know the commands. In an interactive session the model runs t
 | "Take that back" | `/undo`, also for several turns. The message that asked for it leaves no trace |
 | "Bring it back after all" | `/redo` |
 | "Switch to Gemini and finish the tests" | `/model gemini`, then Gemini does the rest of your message |
-| "What did this cost?" | The model reads `/stats` and answers |
-| "Open the session about the login bug" | It looks through your sessions and opens the one that fits |
+| "What did this cost?", "How much of my limit is left?" | The model reads `/stats` and answers |
+| "What fills your context?" | It reads `/context` and answers |
+| "Open the session about the login bug" | It searches your sessions for the words and opens the one that fits |
 | "Start over", "save this conversation", "make the context smaller" | `/clear`, `/export`, `/compact` |
 | "What is wrong with my setup?", "What can you do?" | It reads `/doctor` or `/help` and answers |
 
@@ -76,6 +78,14 @@ A change runs when the turn ends, and the command appears at the prompt, so you 
 ### When a limit is reached
 
 If your plan or credit runs out, or an account is signed out, `mh` asks what to do instead of only showing the error. You can continue with another provider that is ready, sign in, or leave it. The other model gets a summary and goes on with the unfinished work. `mh` never moves the conversation to another provider without asking.
+
+You see it coming. Claude reports its limits with every answer, and `mh` asks `agy` for the Gemini ones (version 1.5.22 or later):
+
+- `/stats` shows what is left of each window and when it starts again.
+- The footer shows a limit once 25% or less is left. At 20% and at 5%, `mh` prints a warning, and the last one names the provider that can take over.
+- When 10% or less is left, an agent that the model starts without naming a provider runs on another one that has at least 30% left. The model is told why. A provider that you named, or that an agent file sets, is not changed, and lanes with an API key are never picked this way.
+
+The last numbers are kept in `~/.memoryharness/limits.json`.
 
 ## Sign in
 
@@ -168,6 +178,17 @@ Ask an agent on agy-cli to review this diff, and one on claude-cli to write the 
 ```
 
 Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` lists them.
+
+### Agents with their own copy
+
+Agents share your workspace by default, so two of them should not change the same file. In a git repository the model can give an agent a copy of its own, a [git worktree](https://git-scm.com/docs/git-worktree), when their work overlaps. You can also ask for it: "try both approaches, each in its own copy".
+
+- The copy starts from your workspace as it is, with your uncommitted changes. Files that git ignores, such as `.env` and build output, are not in it. `node_modules`, `.venv` and `venv` are linked, not copied. A new file over 5 MB is left out.
+- **Merged back.** When the agent finishes, `mh` merges its changes into your files. Your own edits in the meantime stay, also in the same file, and your staged changes are not touched. If both sides changed the same lines, nothing is applied, and the main model gets the patch and the names of the files.
+- **Kept apart.** To compare attempts, the changes can stay in the copy. The model gets a patch for each and applies the one you choose.
+- An agent that fails or is stopped does not change your files. Its patch stays.
+
+The copies are in the session folder under `~/.memoryharness/`. `mh` removes them when the session closes, and keeps the patches that were not merged. If the process is killed, a copy can stay behind; `git worktree list` shows it.
 
 ### When it asks another model
 

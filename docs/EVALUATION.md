@@ -238,7 +238,7 @@ These run every time and must all pass:
 
 Offline results show that the harness works as designed. They do not show how a real model behaves: when it chooses to branch, how good its summaries are, or whether it searches well. Those questions need live runs.
 
-The live runner is not implemented yet. `mh bench` runs offline only, and it rejects `--max-spend-usd` as an unknown option. When the live runner exists, it must have an API key and an explicit spending limit, `--max-spend-usd`, before it sends anything. Its planned gates are:
+A live run of `S1` to `S6` is not implemented yet; `mh bench` runs offline only. [`mh behavior`](#behavior-of-a-real-model) covers a different question: which tools a real model picks. The planned gates for live scenarios are:
 
 - `B3` task success is at least equal to `A`
 - `B3` peak trunk context is at least 40% below `A` in `S3` and `S5`
@@ -247,3 +247,31 @@ The live runner is not implemented yet. `mh bench` runs offline only, and it rej
 - `S4` recall is reported as measured, with 0 invented answers
 
 Live results vary, so each scenario and arm will need at least 10 runs, reported as a median and interquartile range.
+
+## Behavior of a real model
+
+A tool description or a line in the system prompt can change what the model does, and no offline test sees that. `mh behavior` sends short requests to a real model and checks which tools it calls:
+
+```sh
+mh behavior --lane claude-cli --model claude-sonnet-5-6 --samples 3
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--lane <lane>` | required | Where the requests go. They use your subscription or your API key |
+| `--model <id>` | the lane's default | Model to check |
+| `--cases <list>` | all | Cases to run, separated by commas |
+| `--samples <n>` | `1` | Runs of each case |
+| `--max-spend-usd <n>` | required on lanes with an API key | No new run starts after this estimated cost |
+| `--json` | off | Print the report as JSON |
+
+The cases are in `src/eval/behavior-cases.ts`. Each names the calls that must come and the ones that must not:
+
+- **Plain words.** "Eh batalin yang barusan dong" must call `session` with `undo`, and must not edit files by hand. Cost, limits, context, another model and earlier sessions have a case each.
+- **Controls.** "Balikin port di config.json ke 3000" is an ordinary edit, and a question about a function named `undo` is a question about code. Both must leave `session` alone.
+- **Other agents.** A decision that is hard to reverse must go to another provider first, two agents on one file must each get a copy, and a small question must start no agent.
+- **Everyday tools.** Reading with `read_file`, and a server in the background.
+
+Every run has a new project and session in a temporary folder, without your skills, plugins and instruction files. Agents that the model starts are stand-ins with a fixed answer, so no other provider is asked. A run ends as soon as the result is known. A case passes when more than half of its samples pass, and the command exits with `1` when a case fails.
+
+On 23 December 2026, Claude Sonnet 5.6 passed all 15 cases in 3 of 3 samples, for about $0.70 at API prices. Run it again after a change to `src/runtime/system-prompt.ts` or to a tool description. It is not part of CI, because it needs an account.
