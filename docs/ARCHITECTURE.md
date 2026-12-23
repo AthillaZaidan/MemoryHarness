@@ -73,7 +73,26 @@ The shared core owns persistence, artifacts, snapshots, deterministic summarizat
 └────────────────────────────────────┘
 ```
 
-### Directory Map
+### Source Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/core/` | Shared contracts and services: `session-store`, `artifact-store`, `unfold`, `snapshot`, `summarizer`, `capsule`, `lane-manager`, `permissions`, `telemetry` |
+| `src/api-lane/` | `ApiLane`: `node-tree`, `branch-controller`, `output-interceptor`, `tools`, `agent-loop`, `factory` |
+| `src/api-lane/adapters/` | `anthropic`, `gemini`, `openai-compat`, and the offline cache simulator |
+| `src/cli-lane/` | `claude` and `agy` sessions as adapters for `ApiLane`, the local MCP tool server, and the older one-process-per-turn lanes |
+| `src/eval/` | Scenarios, conformance checks and the runner |
+| `src/runtime/` | What a session adds to a lane: the system prompt, agents, background commands, Code Mode, and questions |
+| `src/customize/` | Skills, custom commands, and agent files |
+| `src/mcp/` | MCP client: stdio and HTTP transports, OAuth, and the server hub |
+| `src/web/` | `websearch` and `webfetch` |
+| `src/plugins/`, `src/sdk.ts` | Plugin host and `createHarness` |
+| `src/cli/` | `index.ts` parses arguments; `repl.ts` runs interactive and headless sessions; the rest covers input, configuration, lane detection and reports |
+| `src/cli/ui/` | Terminal output: the trunk, menus, Markdown, diffs and stats |
+| `scripts/build.mjs` | Compiles `src/` to `dist/` |
+| `src/index.ts` | Public library entrypoint |
+
+### Core Directory Map
 
 ```text
 src/
@@ -544,6 +563,6 @@ runRepl / runHeadless / createHarness        one per process: McpHub, PluginHost
 | Plugins | `plugins/` | Same approval, with a hash of the whole folder. A failing hook is reported and does not end the session |
 | Credentials | `core/credentials.ts`, `cli/login.ts` | Environment first, then `auth.json`. Saved keys are never written to `process.env`, so child processes do not receive them |
 | Terminal drawing | `cli/ui/trunk.ts`, `cli/ui/stats.ts` | Used only when `isRich(caps)`: a terminal with colour, cursor movement and Unicode. Every other output keeps the plain layout, and answers always start at column 0 |
-| Motion | `cli/ui/live-screen.ts`, `cli/ui/motion.ts`, `cli/ui/bonsai.ts` | Used only when `caps.motion`. Finished lines go to the scrollback once; only the live lines below them are redrawn, and a prompt holds the screen still. One place moves at a time. The session tree is derived from the session id and the ledger |
+| Motion | `cli/ui/live-screen.ts`, `cli/ui/motion.ts`, `cli/ui/splash.ts`, `cli/ui/logo.ts`, `cli/ui/bonsai.ts`, `cli/ui/growth.ts` | Used only when `caps.motion`. The opening animation runs on the alternate screen while the session loads, sends only the cells that changed, and always gives the screen back. Its colours stay above a minimum brightness, because some terminal shaders replace dark pixels. Finished lines go to the scrollback once; only the live lines below them are redrawn, and a prompt holds the screen still. One place moves at a time. The session tree is derived from the session id and the ledger |
 | Menus and suggestions | `cli/menu.ts`, `cli/suggest.ts` | Without cursor movement a menu becomes a numbered list. A command without its argument opens a menu only in an interactive session; elsewhere it keeps its usage error |
 | Model lists | `cli/models.ts` | They come from the accounts themselves, cost no model request, and are kept for five minutes. A source that fails is reduced to the default model |
