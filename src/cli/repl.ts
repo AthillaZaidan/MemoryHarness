@@ -2606,9 +2606,12 @@ export class ReplSession {
     const { returnStrategy, warmth, capsuleTokens, deltaTokens, targetEstimatedTokens } = estimate;
     const heldTokens = warmth === "likely_warm" ? 0 : targetEstimatedTokens;
     const tokens = returnStrategy === "resume_delta" ? deltaTokens + heldTokens : capsuleTokens;
+    const carried = this.hasConversation
+      ? `  ${style(this.screen.caps, "muted", describeHandOver(tokens, active.estimatedTokens))}`
+      : "";
     this.print(
       isRich(this.screen.caps)
-        ? `${style(this.screen.caps, "bough", "⇄")} ${friendlyModel(active.modelId)} → ${style(this.screen.caps, "bold", friendlyModel(target.modelId))}  ${style(this.screen.caps, "muted", describeHandOver(tokens, active.estimatedTokens))}`
+        ? `${style(this.screen.caps, "bough", "⇄")} ${friendlyModel(active.modelId)} → ${style(this.screen.caps, "bold", friendlyModel(target.modelId))}${carried}`
         : `Switch Cost Guard: ${estimate.summary}`,
     );
     const threshold = this.options.switchConfirmTokens ?? SWITCH_CONFIRM_TOKENS;
@@ -2678,10 +2681,14 @@ export class ReplSession {
         ? "picked up its own session, plus what changed since"
         : capsuleRef
           ? `started from a summary you can read with /unfold ${capsuleRef}`
-          : visibleRecords(this.store).some(({ kind }) => kind === "turn_event")
+          : this.hasConversation
             ? "gets a summary with your next message"
             : "ready for your first message";
     return `${style(caps, "bough", "⇄")} now on ${style(caps, "bold", friendlyModel(this.activeLane.modelId))}  ${style(caps, "muted", carried)}`;
+  }
+
+  private get hasConversation(): boolean {
+    return visibleRecords(this.store).some(({ kind }) => kind === "turn_event");
   }
 
   private isLastTurnSettled(): boolean {
