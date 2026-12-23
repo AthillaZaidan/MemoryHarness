@@ -41,7 +41,7 @@ import {
   type ShellCapture,
   type ShellCaptureTarget,
 } from "./tools.js";
-import { ToolSet, type HarnessTool } from "./toolset.js";
+import { ToolSet, type HarnessTool, type ToolHooks } from "./toolset.js";
 
 const DEFAULT_LANE_ID = "lane_1";
 const DEFAULT_EFFORT = "high";
@@ -76,6 +76,7 @@ export interface LaneExtensions extends Pick<CodingToolsOptions, "startBackgroun
   systemPrompt?: string | (() => string);
   extensions?: () => readonly HarnessTool[];
   isToolEnabled?: (name: string) => boolean;
+  toolHooks?: ToolHooks;
   workspaceHooks?: readonly WorkspaceHooks[];
 }
 
@@ -335,6 +336,7 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     extensions: options.extensions,
     isEnabled: options.isToolEnabled,
     supportsMedia,
+    hooks: options.toolHooks,
   });
   const lane = new ApiLane({
     id: options.laneId ?? DEFAULT_LANE_ID,
