@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import type { LimitWindow } from "../core/limits.js";
 import type { NormalizedUsage, ToolCall } from "../core/types.js";
 import { totalInputTokens } from "../core/types.js";
 import {
@@ -29,6 +30,7 @@ import {
   type VendorSessionParams,
   type VendorStep,
 } from "./vendor-session.js";
+import { readClaudeLimits } from "./vendor-limits.js";
 
 const BINARY_NAME = "claude";
 const TOOL_PREFIX = `mcp__${MCP_SERVER_NAME}__`;
@@ -42,6 +44,7 @@ export interface ClaudeSessionDriverOptions {
   binaryPath?: string;
   env?: NodeJS.ProcessEnv;
   spawnImpl?: SpawnImpl;
+  onLimits?: (windows: readonly LimitWindow[]) => void;
 }
 
 function buildArgs(params: VendorSessionParams, { url }: McpEndpoint): string[] {
@@ -105,6 +108,7 @@ class ClaudeSession implements VendorSession {
   private readonly server: McpToolServer;
   private readonly answers = new Map<string, McpCallResult>();
   private readonly waiting = new Map<string, McpToolCall>();
+  private readonly onLimits: ClaudeSessionDriverOptions["onLimits"];
   private process: LineProcess | undefined;
   private texts: string[] = [];
   private calls: ToolCall[] = [];
@@ -117,7 +121,8 @@ class ClaudeSession implements VendorSession {
   private isTurnActive = false;
   private expectsReply = false;
 
-  constructor(tools: VendorSessionParams["tools"]) {
+  constructor(tools: VendorSessionParams["tools"], onLimits: ClaudeSessionDriverOptions["onLimits"]) {
+    this.onLimits = onLimits;
     this.server = new McpToolServer({ tools, onCall: (call) => this.acceptCall(call) });
   }
 
@@ -217,6 +222,9 @@ class ClaudeSession implements VendorSession {
       case "assistant":
         this.messageId = readText(message["uuid"]) ?? this.messageId;
         this.acceptBlocks(message["message"]);
+        return;
+      case "rate_limit_event":
+        this.onLimits?.(readClaudeLimits(message["rate_limit_info"]));
         return;
       case "result":
         this.acceptResult(message);
@@ -351,7 +359,7 @@ export class ClaudeSessionDriver implements VendorDriver {
   }
 
   async open(params: VendorSessionParams): Promise<VendorSession> {
-    const session = new ClaudeSession(params.tools);
+    const session = new ClaudeSession(params.tools, this.options.onLimits);
     try {
       await session.start(params, this.options);
       return session;

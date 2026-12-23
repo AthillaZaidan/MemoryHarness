@@ -1,3 +1,4 @@
+import type { LimitWindow } from "../core/limits.js";
 import type { ProviderAdapter, ProviderProfile, SessionStore } from "../core/types.js";
 import { PROVIDER_PROFILES } from "../api-lane/adapters/cache-sim-engine.js";
 import { AgySessionDriver } from "./agy-session.js";
@@ -12,6 +13,7 @@ export interface CliAdapterOptions {
   env?: NodeJS.ProcessEnv;
   spawnImpl?: SpawnImpl;
   store?: SessionStore;
+  onLimits?: (windows: readonly LimitWindow[]) => void;
 }
 
 function profileFor(base: string, overrides: Partial<ProviderProfile>): ProviderProfile {

@@ -42,7 +42,7 @@ export function createSessionTool({ control, permissions }: SessionToolOptions):
     definition: {
       name: SESSION_TOOL_NAME,
       description:
-        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens), tree, sessions (with ids), permissions, mcp, doctor (setup problems), help. The rest happens when your turn ends: undo and redo (turns with their files), model (switch), compact, clear (new session), resume, export (transcript).",
+        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens, limits left), tree, sessions (with ids), permissions, mcp, doctor (setup problems), help. The rest happens when your turn ends: undo and redo (turns with their files), model (switch), compact, clear (new session), resume, export (transcript).",
       inputSchema: objectSchema(
         {
           action: { type: "string", enum: [...REPORTS, ...CHANGES] },

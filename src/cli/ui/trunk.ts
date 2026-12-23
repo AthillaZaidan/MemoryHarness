@@ -3,7 +3,7 @@ import { style, type StyleName, type TermCaps } from "./caps.js";
 import { describeToolCall, formatDuration, type BranchEvent, type ToolResultCard } from "./cards.js";
 import { countDiff, renderDiffStat } from "./diff-view.js";
 import { breathe, easeOut, glow, type Hue, renderEmber, renderSap, renderWave, shimmer } from "./motion.js";
-import { formatCost, type FooterState } from "./footer.js";
+import { describeTightLimit, formatCost, type FooterState } from "./footer.js";
 import { displayWidth, escapeControls, expandTabs, sanitizeLine, sanitizeText, truncateWidth, wrapProse } from "./width.js";
 
 const MAX_WIDTH = 100;
@@ -425,6 +425,7 @@ export function renderTrunkFooter(state: TrunkFooterState, caps: TermCaps): stri
   const heat = heatStyle(state.warmth);
   const muted = (text: string): string => style(caps, "muted", text);
   const warmth = describeWarmth(state);
+  const limit = describeTightLimit(state);
   const parts = [
     renderMeter(caps, state.contextTokens, state.contextBudgetTokens, heat),
     warmth && style(caps, heat, warmth),
@@ -432,6 +433,7 @@ export function renderTrunkFooter(state: TrunkFooterState, caps: TermCaps): stri
     muted(formatDuration(elapsedMs)),
   ].filter((part): part is string => Boolean(part));
   const alerts = [
+    limit && style(caps, "warning", limit),
     pausedBranchId && style(caps, "warning", `‖ ${sanitizeLine(pausedBranchId)} paused`),
     runningAgents > 0 && style(caps, "success", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} working`),
   ].filter((part): part is string => Boolean(part));

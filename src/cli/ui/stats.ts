@@ -17,11 +17,19 @@ export interface LaneStats {
   requestCount: number;
 }
 
+export interface LimitStats {
+  provider: string;
+  window: string;
+  left: number;
+  reset: string;
+}
+
 export interface TrunkStatsState {
   summary: TelemetrySummary;
   unpricedRequests: number;
   agents: { costUsd: number; requests: number };
   lanes: readonly LaneStats[];
+  limits?: readonly LimitStats[];
 }
 
 export function shortCount(value: number): string {
@@ -42,7 +50,7 @@ function describeCost({ summary, unpricedRequests }: TrunkStatsState): [string, 
 }
 
 export function renderTrunkStats(state: TrunkStatsState, caps: TermCaps, growth = 1): string {
-  const { summary, agents, lanes } = state;
+  const { summary, agents, lanes, limits = [] } = state;
   const muted = (text: string): string => style(caps, "muted", text);
   const trunk = (shape: string): string => style(caps, "ember", shape);
   const row = (name: string, value: string, detail = ""): string =>
@@ -70,6 +78,13 @@ export function renderTrunkStats(state: TrunkStatsState, caps: TermCaps, growth 
     ...(agents.requests > 0
       ? [row("agents", `$${agents.costUsd.toFixed(4)}`, `${requests(agents.requests)}, not counted above`)]
       : []),
+    ...limits.map(({ provider, window, left, reset }, index) =>
+      row(
+        index === 0 ? "limits" : "",
+        renderBar(caps, (left / 100) * growth, left <= 10 ? "error" : left <= 25 ? "warning" : "success"),
+        [`left of ${provider}'s ${window}`, reset].filter(Boolean).join(", "),
+      ),
+    ),
     trunk("│"),
     ...lanes.map((lane, index) => {
       const heat = heatStyle(lane.warmth);

@@ -113,7 +113,9 @@ export function createAgentTools<R extends AgentRuntime>({
     },
     execute: async (args, { signal }) => {
       const definition = readOptionalText(args, "agent") ?? "general";
-      const lane = readOptionalText(args, "lane");
+      const named = readOptionalText(args, "lane");
+      const roomier = named ? undefined : manager.findRoomierLane(seat, definition);
+      const lane = named ?? roomier?.lane;
       const description = readTextArgument(args, "description").split("\n", 1)[0]!.slice(0, 120);
       const prompt = readTextArgument(args, "prompt");
       const isBackground = args["background"] === undefined || readOptionalFlag(args, "background");
@@ -132,7 +134,7 @@ export function createAgentTools<R extends AgentRuntime>({
       const agent = await manager.start(seat, { description, prompt, definition, lane });
       if (isBackground) {
         return {
-          rawText: `Started ${agent.id} (${agent.definition} on ${agent.target.lane}) in the background. Its report arrives when it finishes.`,
+          rawText: `Started ${agent.id} (${agent.definition} on ${agent.target.lane}) in the background.${roomier ? ` It runs there because ${roomier.reason}.` : ""} Its report arrives when it finishes.`,
           isError: false,
         };
       }

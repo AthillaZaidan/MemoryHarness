@@ -1,8 +1,10 @@
 import { resolveBinaryOnPath } from "../cli-lane/cli-runner.js";
+import { describeLimit } from "../core/limits.js";
 import type { RulePermissionPolicy } from "../core/permission-policy.js";
 import type { Clock } from "../core/types.js";
 import type { AgentHost, AgentTarget } from "../runtime/agents.js";
 import type { HarnessRuntime } from "../runtime/harness-runtime.js";
+import { listOtherProviders, providerOf } from "../runtime/second-opinion.js";
 import { findApiVariable } from "./detect-lane.js";
 import {
   findOllamaModel,
@@ -62,6 +64,13 @@ export function createAgentHost(options: AgentHostOptions): AgentHost<HarnessRun
       if (lane === undefined) return spawner;
       const target = resolveReadyTarget(lane, { active: resolveLaneTarget(spawner.lane), ready: lanes });
       return toAgentTarget(lane === "ollama" ? await findOllamaModel(target) : target);
+    },
+    findRoomierLane: ({ lane, modelId }) => {
+      const { limits } = settings;
+      const own = limits?.tightest(lane, modelId);
+      const roomier = limits?.findRoomier(lane, modelId, listOtherProviders(lanes, lane));
+      if (!own || !roomier) return undefined;
+      return { lane: roomier, reason: `${providerOf(lane)} has ${describeLimit(own, clock.now())}` };
     },
     createLane: ({ target, laneId, store, permissions: policy, runtime, takeUpdates, readableRoots }) => {
       const { kind, modelId } = resolveLaneTarget(target.lane);

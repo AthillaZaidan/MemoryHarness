@@ -190,6 +190,9 @@ class FakeClaudeChild extends FakeChild {
       subtype: "init",
       mcp_servers: [{ name: "mh", status: "connected" }],
     });
+    if (this.vendor.rateLimit) {
+      this.emitMessage({ type: "rate_limit_event", rate_limit_info: this.vendor.rateLimit });
+    }
     let input = this.queued.splice(0).join("\n");
     for (;;) {
       const move = this.vendor.next(this.sessionId, input);
@@ -250,6 +253,8 @@ class FakeClaudeChild extends FakeChild {
 }
 
 export class FakeClaude extends FakeVendor {
+  rateLimit: JsonObject | undefined;
+
   protected createChild(args: string[], env: NodeJS.ProcessEnv): CliChildProcess {
     return new FakeClaudeChild(this, args, env);
   }

@@ -39,6 +39,7 @@ import {
 import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
 import { KeyStore } from "../core/credentials.js";
+import { describeLimit, describeReset, LimitBook, percentLeft } from "../core/limits.js";
 import { ProjectGrants } from "../core/project-grants.js";
 import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
 import { loadPricingTable } from "../core/telemetry.js";
@@ -66,6 +67,7 @@ import type { PlannedChange, SessionControl, SessionReportName } from "../runtim
 import { describeElapsed } from "../runtime/background-shells.js";
 import { describeNotice, type BackgroundNotice } from "../runtime/notices.js";
 import type { AskUser } from "../runtime/question.js";
+import { listOtherProviders, providerOf } from "../runtime/second-opinion.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { renderCommand, splitArguments, type CustomCommand } from "../customize/commands.js";
 import { renderSkill, type Skill } from "../customize/skills.js";
@@ -219,6 +221,7 @@ export interface LaneSettings {
   pricingTable?: PricingTable;
   effort?: string;
   contextBudgetTokens?: number;
+  limits?: LimitBook;
 }
 
 export interface CreateLaneRequest extends LaneTarget, LaneSettings, LaneExtensions {
@@ -411,7 +414,7 @@ function simulatedReply(request: AdapterRequest): ScriptedResponderResult {
 }
 
 function createAdapter(request: CreateLaneRequest, endpoint: string | undefined): ProviderAdapter {
-  const { kind, modelId, clock, cacheRetention, store } = request;
+  const { kind, modelId, clock, cacheRetention, store, limits } = request;
   const { sessionId } = store;
   switch (kind) {
     case "sim":
@@ -432,7 +435,12 @@ function createAdapter(request: CreateLaneRequest, endpoint: string | undefined)
         supportsImages: () => ollamaSupportsImages(endpoint ?? ollamaBaseUrl(), modelId),
       });
     case "claude-cli":
-      return createClaudeCliAdapter({ cwd: store.projectRoot, modelId, store });
+      return createClaudeCliAdapter({
+        cwd: store.projectRoot,
+        modelId,
+        store,
+        onLimits: (windows) => limits?.record(kind, windows),
+      });
     case "agy-cli":
       return createAgyCliAdapter({ cwd: store.projectRoot, modelId, store });
   }
@@ -832,7 +840,7 @@ export class ReplSession {
   private readonly services: SessionServices;
   private readonly runtime: HarnessRuntime;
   private readonly clock: Clock;
-  private readonly settings: LaneSettings & { permissionMode: PermissionMode };
+  private readonly settings: LaneSettings & { permissionMode: PermissionMode; limits: LimitBook };
   private readonly permissions: RulePermissionPolicy;
   private readonly grants: ProjectGrants;
   private readonly createLane: CreateLane;
@@ -885,8 +893,8 @@ export class ReplSession {
     this.createLane = options.createLane ?? createDefaultLane;
     this.runEval = options.runEval;
     const { permissionMode = "ask", cacheRetention, pricingTable } = options;
-    const { effort, contextBudgetTokens } = options;
-    this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens };
+    const { effort, contextBudgetTokens, limits = new LimitBook() } = options;
+    this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens, limits };
     this.services = getSessionServices(store, { clock: this.clock, pricingTable });
     this.grants = new ProjectGrants(options);
     this.permissions = new RulePermissionPolicy({
@@ -1879,7 +1887,7 @@ export class ReplSession {
         group: "Session",
         aliases: ["cost"],
         usage: "/stats",
-        summary: "Show cache hit rate, cost, tokens, and lane warmth (alias /cost)",
+        summary: "Show cache hit rate, cost, tokens, limits left, and lane warmth (alias /cost)",
         run: () => this.unfurl((growth) => this.renderStats(easeOut(growth))),
       },
       {
@@ -2681,6 +2689,7 @@ export class ReplSession {
     return {
       lane: this.manager.activeKey!,
       modelId: lane.modelId,
+      limit: this.settings.limits.tightest(this.manager.activeKey!, lane.modelId),
       laneKind: isCliLaneKind(this.targets.get(this.manager.activeKey!)!.kind) ? "cli" : "api",
       contextTokens: lane.estimatedTokens,
       contextBudgetTokens: lane.contextBudgetTokens,
@@ -2900,6 +2909,7 @@ export class ReplSession {
 
   private async runPrompt(input: LaneTurnInput): Promise<void> {
     if (!(await this.prepare())) return this.print("Interrupted.");
+    if (this.isInteractive) void this.settings.limits.refresh(this.limitLanes);
     this.request = input;
     this.isSteerable = true;
     let failure: AccountFailure | undefined;
@@ -2926,6 +2936,29 @@ export class ReplSession {
       if (!isFinished) this.planned = [];
     }
     if (failure) await this.offerWayOut(failure);
+    else this.warnAboutLimit();
+  }
+
+  private warnAboutLimit(): void {
+    const { limits } = this.settings;
+    const lane = this.manager.activeKey!;
+    const warning = limits.takeWarning(lane, this.activeLane.modelId);
+    if (!warning) return;
+    const now = this.clock.now();
+    const [other] = listOtherProviders(this.options.agentLanes ?? [], lane);
+    const room = other && limits.tightest(other);
+    this.print(
+      style(
+        this.screen.caps,
+        "warning",
+        [
+          `${providerOf(lane) ?? lane} has ${describeLimit(warning.window, now)}.`,
+          ...(other && warning.isLast
+            ? [`/model ${providerOf(other)!.toLowerCase()} continues there${room ? `, with ${describeLimit(room, now)}` : ""}.`]
+            : []),
+        ].join(" "),
+      ),
+    );
   }
 
   private async offerWayOut(failure: AccountFailure): Promise<void> {
@@ -3330,6 +3363,23 @@ export class ReplSession {
     ).length;
   }
 
+  private get limitLanes(): string[] {
+    const own = [...this.targets.values()].map(({ kind }) => kind);
+    return [...new Set([...own, ...(this.options.agentLanes ?? [])])];
+  }
+
+  private listLimits(): { provider: string; window: string; left: number; reset: string }[] {
+    const now = this.clock.now();
+    return this.limitLanes.flatMap((lane) =>
+      this.settings.limits.windowsOf(lane).map((window) => ({
+        provider: providerOf(lane) ?? lane,
+        window: window.name,
+        left: percentLeft(window),
+        reset: describeReset(window, now),
+      })),
+    );
+  }
+
   private renderStats(growth = 1, caps = this.screen.caps): string {
     const { telemetry } = this.services;
     const summary = telemetry.getSummary();
@@ -3354,7 +3404,8 @@ export class ReplSession {
             ]
           : [],
       );
-      return renderTrunkStats({ summary, unpricedRequests: unpriced, agents, lanes }, caps, growth);
+      const limits = this.listLimits();
+      return renderTrunkStats({ summary, unpricedRequests: unpriced, agents, lanes, limits }, caps, growth);
     }
     const lanes = this.manager.listLanes().flatMap(({ key, lane }) => {
       if (!lane) return [];
@@ -3378,6 +3429,9 @@ export class ReplSession {
             `Agents:             $${agents.costUsd.toFixed(4)} over ${plural(agents.requests, "request")}, not included above`,
           ]
         : []),
+      ...this.listLimits().map(({ provider, window, left, reset }, index) =>
+        `${(index === 0 ? "Limits:" : "").padEnd(20)}${provider}, ${window}: ${left}% left${reset && `, ${reset}`}`,
+      ),
       "Lanes:",
       ...lanes,
     ].join("\n");

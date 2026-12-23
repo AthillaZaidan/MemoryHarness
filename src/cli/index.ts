@@ -455,7 +455,11 @@ async function startSession(
   const isResumed = sessionId !== undefined && hasSession(dir, sessionId);
   const isTerminal = [input, output].every((stream) => (stream as { isTTY?: boolean }).isTTY);
   const mode = prompt !== undefined ? "headless" : isTerminal ? "terminal" : "piped";
-  const chosen = isResumed ? options : await chooseLane(options, mode);
+  const { openAccountLimits } = await import("./account-limits.js");
+  const chosen = {
+    ...(isResumed ? options : await chooseLane(options, mode)),
+    limits: openAccountLimits(),
+  };
   return prompt === undefined
     ? runRepl(chosen, { input, output, signal })
     : runHeadless(

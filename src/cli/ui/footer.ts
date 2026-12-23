@@ -1,3 +1,4 @@
+import { percentLeft, type LimitWindow } from "../../core/limits.js";
 import type { Warmth } from "../../core/types.js";
 import { layoutWidth, style, type StyleName, type TermCaps } from "./caps.js";
 import { ellipsisFor, separatorFor } from "./cards.js";
@@ -17,6 +18,14 @@ export interface FooterState {
   costUsd?: number;
   pausedBranchId?: string;
   runningAgents?: number;
+  limit?: LimitWindow;
+}
+
+const SHOWN_WHEN_LEFT = 25;
+
+export function describeTightLimit({ limit }: Pick<FooterState, "limit">): string | undefined {
+  if (!limit || percentLeft(limit) > SHOWN_WHEN_LEFT) return undefined;
+  return `${limit.name}: ${percentLeft(limit)}% left`;
 }
 
 export function formatCost(costUsd: number | undefined, laneKind: "api" | "cli" = "api"): string {
@@ -49,6 +58,7 @@ function formatWarmth({ warmth, warmRemainingMs }: FooterState): string | undefi
 export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): string {
   const { cacheHitRate, pausedBranchId, runningAgents = 0 } = state;
   const warmth = formatWarmth(state);
+  const limit = describeTightLimit(state);
   const segments: { name: string; text: string | undefined }[] = [
     { name: "lane", text: style(caps, "accent", sanitizeLine(state.lane)) },
     { name: "model", text: sanitizeLine(state.modelId) },
@@ -65,6 +75,7 @@ export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): 
       text: warmth && (warmth === "cold" ? style(caps, "warning", warmth) : warmth),
     },
     { name: "cost", text: formatCost(state.costUsd, state.laneKind) },
+    { name: "limit", text: limit && style(caps, "warning", limit) },
     {
       name: "branch",
       text: pausedBranchId && style(caps, "warning", `${sanitizeLine(pausedBranchId)} paused`),

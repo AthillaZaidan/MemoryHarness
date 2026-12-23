@@ -27,6 +27,11 @@ export interface AgentTarget {
   modelId: string;
 }
 
+export interface RoomierLane {
+  lane: string;
+  reason: string;
+}
+
 export interface AgentRuntime {
   readonly notices: NoticeBoard;
   settle(): Promise<void>;
@@ -47,6 +52,7 @@ export interface AgentHost<R extends AgentRuntime> {
   readonly lanes: readonly string[];
   resolveTarget(lane: string | undefined, spawner: AgentTarget): Promise<AgentTarget> | AgentTarget;
   mainTarget(): AgentTarget;
+  findRoomierLane?(spawner: AgentTarget): RoomierLane | undefined;
   createLane(request: AgentLaneRequest<R>): Lane;
   createPolicy(options: { agent: string; isReadOnly: boolean; signal: AbortSignal }): PermissionPolicy;
   onChange?(agent: AgentView): void;
@@ -193,12 +199,17 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return `${id} (${definition} on ${target.lane}) ${state}`;
   }
 
+  findRoomierLane(seat: AgentSeat, definition: string): RoomierLane | undefined {
+    if (this.options.definitions.find(({ name }) => name === definition)?.lane) return undefined;
+    return this.options.host.findRoomierLane?.(this.targetOf(seat));
+  }
+
   async start(seat: AgentSeat, options: StartAgentOptions): Promise<AgentView> {
     if (seat.depth >= MAX_AGENT_DEPTH) throw new Error("this agent may not start more agents");
     this.requireRoom();
     const { host, store } = this.options;
     const definition = this.requireDefinition(options.definition ?? "general");
-    const spawner = this.runs.get(seat.id)?.target ?? host.mainTarget();
+    const spawner = this.targetOf(seat);
     const target = await host.resolveTarget(options.lane ?? definition.lane, spawner);
     this.requireRoom();
     const id = `ag_${this.nextNumber}`;
@@ -408,6 +419,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       });
       this.nextNumber = Math.max(this.nextNumber, Number(/\d+$/.exec(agentId)?.[0] ?? 0) + 1);
     }
+  }
+
+  private targetOf({ id }: AgentSeat): AgentTarget {
+    return this.runs.get(id)?.target ?? this.options.host.mainTarget();
   }
 
   private require(id: string): AgentRun<R> {
