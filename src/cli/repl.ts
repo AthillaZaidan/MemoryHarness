@@ -1168,7 +1168,7 @@ export class ReplSession {
     );
   }
 
-  private async confirm(question: string): Promise<boolean> {
+  private async askLine(question: string): Promise<string | undefined> {
     const pending = new AbortController();
     this.turn = pending;
     try {
@@ -1177,6 +1177,10 @@ export class ReplSession {
     } finally {
       this.turn = undefined;
     }
+  }
+
+  private async confirm(question: string): Promise<boolean> {
+    return /^y(es)?$/i.test((await this.askLine(question))?.trim() ?? "");
   }
 
   private compact(rest: string): void | Promise<void> {
@@ -1309,6 +1313,35 @@ export class ReplSession {
       default:
         throw new Error(MCP_USAGE);
     }
+  }
+
+  private get loginTools(): LoginTools {
+    const { io, screen, isInteractive } = this;
+    return {
+      keys: new KeyStore(this.options.homeDir),
+      caps: screen.caps,
+      print: (text) => this.print(text),
+      ask: isInteractive ? (question) => this.askLine(question) : undefined,
+      askSecret:
+        isInteractive && io.askSecret
+          ? (question) => this.withPrompt(() => io.askSecret!(question))
+          : undefined,
+      handOver: (run) =>
+        this.withPrompt(async () => (io.input ? io.input.handOver(run) : run())),
+      runVendor: isInteractive
+        ? undefined
+        : async () => {
+            throw new Error("This sign-in needs a terminal");
+          },
+    };
+  }
+
+  private async signIn(name: string | undefined): Promise<void> {
+    const account = await login(name, this.loginTools);
+    const active = this.targets.get(this.manager.activeKey!)?.kind;
+    if (!account?.lane || account.lane === active) return;
+    if (active === "sim") await this.switchLane(account.lane);
+    else this.print(`Move this session there with /switch ${account.lane}.`);
   }
 
   private async managePlugins(rest: string): Promise<void> {
@@ -2188,6 +2221,7 @@ export async function runRepl(
     process.exit(exitCode);
   };
   const onInterrupt = (): void => {
+    if (input.isHandedOver) return;
     const outcome = session?.interrupt() ?? "idle";
     if (outcome === "aborted") {
       interruptedOnce = true;
