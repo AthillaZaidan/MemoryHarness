@@ -320,6 +320,8 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
     supportsMedia,
     startBackground: options.startBackground,
+    shellHandOff: options.shellHandOff,
+    readableRoots: options.readableRoots,
     beginShellCapture: async () => spool.begin(),
     beforeEdit: async (relPath) => {
       for (const { beforeEdit } of hooks) await beforeEdit?.(relPath);

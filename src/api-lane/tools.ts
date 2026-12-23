@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   createReadStream,
+  existsSync,
   ftruncateSync,
   openSync,
   renameSync,
@@ -29,6 +30,7 @@ import {
   assertWritableWorkspacePath,
   sanitizeShellEnv,
 } from "../core/permissions.js";
+  WorkspaceEscapeError,
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { readMedia, type SupportsMedia } from "../core/read-media.js";
 import type {
@@ -268,6 +270,8 @@ export interface CodingToolsOptions {
 }
 
 class ToolInputError extends Error {}
+  shellHandOff?: ShellHandOff;
+  readableRoots?: readonly string[];
 
 class BinaryFileError extends Error {}
 
@@ -1067,6 +1071,23 @@ export class CodingTools {
   private async readRegularFile(
     resolved: string,
     maxBytes = MAX_READ_BYTES,
+  private resolveReadable(target: string): string {
+    try {
+      return this.resolvePath(target);
+    } catch (error) {
+      if (!(error instanceof WorkspaceEscapeError)) throw error;
+      for (const root of this.options.readableRoots ?? []) {
+        if (!existsSync(root)) continue;
+        try {
+          return assertWithinWorkspace(root, target);
+        } catch {
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+
   ): Promise<Buffer> {
     const info = await stat(resolved);
     if (!info.isFile()) throw new ToolInputError("not a regular file");
@@ -1085,7 +1106,7 @@ export class CodingTools {
     if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
       throw new ToolInputError("endLine must not be before startLine");
     }
-    const resolved = this.resolvePath(target);
+    const resolved = this.resolveReadable(target);
     await this.authorize("read_file", target, "Read a workspace file", args);
     const isMediaPath = MEDIA_PATH.test(target);
     const bytes = await this.readRegularFile(resolved, isMediaPath ? MAX_MEDIA_BYTES : undefined);
@@ -1206,7 +1227,7 @@ export class CodingTools {
       optionalFlag(args, "ignoreCase"),
       optionalFlag(args, "regex"),
     );
-    const resolved = this.resolvePath(target);
+    const resolved = this.resolveReadable(target);
     await this.authorize("grep", target, "Search workspace files", args);
     const root = this.resolvePath(".");
     const isDirectory = (await stat(resolved)).isDirectory();
@@ -1216,7 +1237,8 @@ export class CodingTools {
     let binaryFiles = 0;
     let unreadableFiles = 0;
     const search = async (file: string): Promise<string[]> => {
-      const label = path.relative(root, file);
+      const relative = path.relative(root, file);
+      const label = relative.startsWith("..") ? file : relative;
       const found: string[] = [];
       let lastMatch = 0;
       try {
