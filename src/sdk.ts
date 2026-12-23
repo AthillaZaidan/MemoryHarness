@@ -9,6 +9,7 @@ import {
 import { listReadyLanes } from "./cli/agent-host.js";
 import { loadInstructions } from "./cli/instructions.js";
 import { startPluginHost } from "./cli/plugin-commands.js";
+import { KeyStore, useSavedKeys } from "./core/credentials.js";
 import type { LaneEvent, PermissionDecision, PermissionMode, PermissionRequest } from "./core/types.js";
 import { loadCustomizations } from "./customize/index.js";
 import { parseMcpServers } from "./mcp/config.js";
@@ -175,6 +176,7 @@ export async function createHarness(options: HarnessOptions): Promise<Harness> {
   if (!loadsFiles && options.lane === undefined && options.model === undefined) {
     throw new Error("Set lane or model when loadsFiles is false");
   }
+  if (loadsFiles) useSavedKeys(new KeyStore(homeDir));
   const chosen = await chooseLane(requested, "headless");
   const configured = loadsFiles ? applyConfig(chosen) : chosen;
   const added = parseMcpServers(options.mcpServers, { scope: "user", source: "createHarness" });
