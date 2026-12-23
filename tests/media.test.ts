@@ -8,7 +8,7 @@ import { CacheSimAdapter } from "../src/api-lane/adapters/cache-sim.js";
 import { GeminiAdapter } from "../src/api-lane/adapters/gemini.js";
 import { OpenAICompatAdapter } from "../src/api-lane/adapters/openai-compat.js";
 import { createWiredApiLane } from "../src/api-lane/factory.js";
-import { MediaStore, PDF_MEDIA_TYPE, sniffMediaType } from "../src/core/media-store.js";
+import { estimateMediaTokens, MediaStore, PDF_MEDIA_TYPE, sniffMediaType } from "../src/core/media-store.js";
 import { extractPdfText, parsePageRange } from "../src/core/pdf-text.js";
 import { AllowAllPermissionPolicy } from "../src/core/permissions.js";
 import { readImageSize, readMedia } from "../src/core/read-media.js";
@@ -216,6 +216,6 @@ test("read_file stores an image and replays it from the session", async () => {
   const [result] = lane.tree.getActivePath()[2]!.irView.toolResults!;
   expect(result!.content).toContain("Image shot.png");
   expect(media.load(result!.media![0]!.ref)).toBe(PNG.toString("base64"));
-  expect(lane.estimatedTokens).toBeGreaterThan(1_600);
+  expect(estimateMediaTokens(result!.media)).toBe(1_600);
   await session.close();
 });
