@@ -131,11 +131,25 @@ function findAction(
   )?.action;
 }
 
+function isCommandPrefix(pattern: string): boolean {
+  return pattern.endsWith(" *") && suggestCommandPattern(pattern.slice(0, -2)) === pattern;
+}
+
+function isGranted(grants: readonly PermissionRule[], toolName: string, subjects: readonly string[]): boolean {
+  return grants.some(({ tool, pattern }) => {
+    if (tool !== toolName) return false;
+    if (toolName === "run_shell" ? isCommandPrefix(pattern) : pattern === "*") {
+      return subjects.some((subject) => matchesWildcard(pattern, subject));
+    }
+    return subjects.includes(pattern);
+  });
+}
+
 function decide(layers: RuleLayers, tool: string, subjects: readonly string[]): RuleAction | undefined {
   const user = findAction(layers.user, tool, subjects);
   const workspace = findAction(layers.workspace, tool, subjects);
   if (user === "deny" || workspace === "deny") return "deny";
-  if (findAction(layers.grants, tool, subjects) === "allow") return "allow";
+  if (isGranted(layers.grants, tool, subjects)) return "allow";
   if (user === "ask" || workspace === "ask") return "ask";
   return user;
 }
@@ -168,7 +182,7 @@ function suggestCommandPattern(segment: string): string {
   if (EXACT_ONLY_COMMANDS.has(name) || /[=/~$*?[\]]/.test(name)) return segment;
   const arity = COMMAND_ARITY[words.slice(0, 2).join(" ")] ?? COMMAND_ARITY[name] ?? 1;
   const prefix = words.slice(0, arity);
-  if (prefix.slice(1).some((word) => word.startsWith("-") || /\s/.test(word))) return segment;
+  if (prefix.slice(1).some((word) => word.startsWith("-") || /[\s*?]/.test(word))) return segment;
   return `${prefix.join(" ")} *`;
 }
 

@@ -155,7 +155,7 @@ Rules decide for each tool and pattern whether to allow, ask, or deny. They come
 - A command such as `cd app && git push` is checked part by part, and the strictest answer counts. A command that writes to a file with `>` or contains something `mh` cannot analyse is never allowed by a pattern alone.
 - Your own rules go in `~/.memoryharness/config.json`. A repository can add rules in `.memoryharness.json`, but they can only ask or deny: its `allow` grants nothing.
 
-At a permission prompt, `p` approves a pattern **always in this project**. Those approvals are kept outside the repository. `/permissions` lists them, `/permissions remove <n>` removes one, and `/permissions mode <mode>` changes the mode.
+At a permission prompt, `p` approves a pattern **always in this project**. For commands that can do harm, such as `rm`, it approves only that exact command: `rm *.log` does not cover `rm -rf src debug.log`. Those approvals are kept outside the repository. `/permissions` lists them, `/permissions remove <n>` removes one, and `/permissions mode <mode>` changes the mode.
 
 Patterns match command text. They prevent mistakes; they are not a sandbox.
 

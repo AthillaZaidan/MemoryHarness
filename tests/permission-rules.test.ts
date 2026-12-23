@@ -139,8 +139,35 @@ describe("permission rules", () => {
     ["python -c 'x'", ["python -c 'x'"]],
     ["echo x > a", ["echo x > a"]],
     ["git -C a status", ["git -C a status"]],
+    ["rm *.log", ["rm *.log"]],
+    ["npm run te*", ["npm run te*"]],
   ])("suggests patterns for %j", (command, patterns) => {
     expect(suggestGrants(shell(command)).map(({ pattern }) => pattern)).toEqual(patterns);
+  });
+});
+
+describe("a saved approval", () => {
+  test.each([
+    ["rm *.log", "rm -rf src debug.log"],
+    ["rm *", "rm -rf src"],
+    ["rm a?", "rm ab"],
+    ["npm run te*", "npm run terrible"],
+    ["git -C * status", "git -C /x push && git status"],
+    ["echo x > *", "echo x > a"],
+  ])("of %j does not cover %j", (approved, other) => {
+    const grants = suggestGrants(shell(approved));
+    const layers = { user: [], workspace: [], grants };
+    expect(evaluateRules(layers, shell(approved))).toBe("allow");
+    expect(evaluateRules(layers, shell(other))).toBeUndefined();
+  });
+
+  test.each([
+    ["git push origin", "git push -u origin x"],
+    ["ls *.ts", "ls -la"],
+    ["npm test && git status", "git status -s && npm test"],
+  ])("of %j covers %j", (approved, other) => {
+    const grants = suggestGrants(shell(approved));
+    expect(evaluateRules({ user: [], workspace: [], grants }, shell(other))).toBe("allow");
   });
 });
 
