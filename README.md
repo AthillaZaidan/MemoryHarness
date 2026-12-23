@@ -120,7 +120,8 @@ To return later, use `mh --continue` for the latest session of the project, or `
 
 Long work does not hold the prompt.
 
-- **Borrow a second model.** `/borrow agy-cli check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
+- **Get a second opinion without a command.** Write "ask Gemini if this plan is sound", and your model asks it. With two providers signed in, it can also do this by itself: before a decision that is costly to reverse, when its fixes keep failing, or before it finishes a risky change. More in the guide: [when it asks another model](docs/GUIDE.md#when-it-asks-another-model).
+- **Borrow a second model.** `/borrow gemini check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
 - **See and talk to everyone in one window.** Ctrl-T opens the [agent window](docs/GUIDE.md#the-agent-window): a timeline of the main model and every agent, with the conversation of the one you select. You can send any of them a message, answer its permission questions or stop it, and the work goes on behind it.
 - **Let go of a slow command.** Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - **Look things up during a turn.** `/stats`, `/tree`, `/tasks`, `/borrow` and other commands that only read or start something run at once.

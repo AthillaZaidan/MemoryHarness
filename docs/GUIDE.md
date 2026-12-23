@@ -149,6 +149,28 @@ Ask an agent on agy-cli to review this diff, and one on claude-cli to write the 
 
 Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` lists them.
 
+### When it asks another model
+
+You do not need a command for this. Name the model in your own words, in any language:
+
+```text
+Ask Gemini whether it agrees with this schema.
+```
+
+When two providers are ready, such as Claude and Gemini, the model can also ask the other one by itself:
+
+- before it settles something that is costly to reverse, such as a stored format, a public API or security;
+- when a problem survives two fixes;
+- before it finishes a large or risky change.
+
+It puts an open question to one agent, decides itself, and tells you whom it asked. Whether it does so is up to the model: large models follow this well, and small ones such as Haiku often decide alone. For one case `mh` does not rely on the model. When the same check fails three times with an edit before each new try, `mh` adds a hint to the output that names the other provider.
+
+The question, and the files that the agent reads for it, go to that provider. To forbid it, add a [permission rule](#permission-rules) to `~/.memoryharness/config.json`:
+
+```json
+{ "permissionRules": { "agent": { "agy-cli*": "deny" } } }
+```
+
 ### The agent window
 
 While agents run, a line for each one is shown above the prompt. Ctrl-T opens a full-screen window with everyone in it, also when no agent runs yet. The session behind it goes on.
@@ -183,7 +205,7 @@ A permission question appears inside the window. It accepts a key only after you
 
 ### Borrow a model
 
-`/borrow agy-cli Is this design sound?` gives another model one task. It runs as an agent in the background, and you can go on at once. It differs from an agent that the model starts:
+`/borrow gemini Is this design sound?` gives another model one task. Plain names work: `gemini`, `claude`, `opus`, `sonnet`, `haiku` and `gpt` pick the lane that is ready. It runs as an agent in the background, and you can go on at once. It differs from an agent that the model starts:
 
 | | `/borrow` | Agent |
 | --- | --- | --- |
