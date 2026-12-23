@@ -733,12 +733,16 @@ export class ReplSession {
   async runOnce(
     prompt: string,
     onEvent: (event: LaneEvent) => void,
-    { suffix = "" } = {},
+    { suffix = "", signal }: { suffix?: string; signal?: AbortSignal } = {},
   ): Promise<PromptResult> {
+    if (signal?.aborted) return { stopReason: "aborted", text: "" };
     await this.prepare();
     const input = (await this.expandSlash(prompt)) ?? (await this.readInput(prompt));
     if (!`${input.text}${suffix}`.trim()) return { stopReason: "end_turn", text: "" };
     const turn = new AbortController();
+    const stop = (): void => turn.abort();
+    if (signal?.aborted) stop();
+    signal?.addEventListener("abort", stop, { once: true });
     this.turn = turn;
     this.busy = true;
     let next: LaneTurnInput = { ...input, text: `${input.text}${suffix}` };
