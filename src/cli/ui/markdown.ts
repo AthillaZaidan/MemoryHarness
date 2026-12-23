@@ -4,6 +4,7 @@ import { displayWidth, StreamSanitizer } from "./width.js";
 
 export const MAX_PROSE_WIDTH = 100;
 export const MAX_HELD_CHARACTERS = 80;
+const MAX_LINK_CHARACTERS = 2_000;
 const MAX_INLINE_MATH_CHARACTERS = 400;
 const MAX_DISPLAY_MATH_CHARACTERS = 8_000;
 
@@ -32,6 +33,9 @@ const LIST_HEAD = /^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]$/;
 const INDENTED_CODE_HEAD = /^(?: {4}|\t)/;
 const CLOSED_CODE = /^(`+)(?!`)([^]*?[^`])\1$/;
 const CLOSED_BOLD = /^\*\*(\S|\S[^]*?\S)\*\*$/;
+const OPEN_LINK = /^\[(?:[^[\]]*|[^[\]]+\](?:\([^\s()]*)?)$/;
+const CLOSED_LINK = /^\[([^[\]]+)\]\(([^\s()]+)\)$/;
+const LINK_TARGET = /^(?:[a-z][a-z+.-]*:|[#/.]|[^/]*[./])/i;
 const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const TABLE_MATH = /(`+)[^`]+\1|(?<![\p{L}\d\\$])\$(?![\s$])((?:[^$\\`|]|\\[^|])*?[^\s\\])\$(?![\p{L}\d$])/gu;
 const NO_STYLES: StyleSet = [];
@@ -52,6 +56,13 @@ function readClosedMath(held: string): ClosedMath | undefined {
   if (!source.trim() || isEscaped) return undefined;
   if (isDollar && !isDisplay && /^\s|\s$/.test(source)) return undefined;
   return { source, isDisplay };
+}
+
+function describeLink(label: string, target: string): { text: string; address?: string } {
+  const text = label.replace(/^`+|`+$/g, "") || target;
+  const line = /#L(\d+)/.exec(target)?.[1];
+  if (/^https?:/i.test(target)) return text === target ? { text } : { text, address: target };
+  return { text: line && !/:\d+$/.test(text) ? `${text}:${line}` : text };
 }
 
 function readFence(head: string): Fence | undefined {
@@ -278,10 +289,14 @@ export class StreamingMarkdownRenderer {
 
   private acceptInline(character: string): void {
     if (!this.held) {
-      const isMarker = this.caps.color && (character === "`" || character === "*");
+      const isMarker = this.caps.color && (character === "`" || character === "*" || character === "[");
       const isMath = (character === "$" && this.canOpenMath()) || (character === "\\" && this.hasMath);
       if (isMarker || isMath) this.held = character;
       else this.addToWord(character, this.lineStyles);
+      return;
+    }
+    if (this.held.startsWith("[")) {
+      this.acceptLink(character);
       return;
     }
     if (this.held.startsWith("$") || this.held.startsWith("\\")) {
@@ -311,6 +326,24 @@ export class StreamingMarkdownRenderer {
       }
     }
     if ([...this.held].length >= MAX_HELD_CHARACTERS) this.releaseHeld();
+  }
+
+  private acceptLink(character: string): void {
+    const next = `${this.held}${character}`;
+    const [, label, target] = CLOSED_LINK.exec(next) ?? [];
+    if (label !== undefined && target !== undefined && LINK_TARGET.test(target)) {
+      const { text, address } = describeLink(label, target);
+      this.held = "";
+      this.addText(text, ["accent"]);
+      if (address) this.addText(` (${address})`, ["muted"]);
+      return;
+    }
+    if (OPEN_LINK.test(next) && next.length < MAX_LINK_CHARACTERS) {
+      this.held = next;
+      return;
+    }
+    this.releaseHeld();
+    this.acceptInline(character);
   }
 
   private acceptMath(character: string): void {
@@ -386,7 +419,7 @@ export class StreamingMarkdownRenderer {
   }
 
   private releaseHeld(): void {
-    const marker = /^(?:\*{1,2}|`+|\${1,2}|\\[([]?)/.exec(this.held)![0];
+    const marker = /^(?:\[|\*{1,2}|`+|\${1,2}|\\[([]?)/.exec(this.held)![0];
     const rest = this.held.slice(marker.length);
     this.held = "";
     this.addText(marker, this.lineStyles);
