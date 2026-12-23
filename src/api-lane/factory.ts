@@ -72,7 +72,7 @@ type ToolTuning = Pick<
 
 export type WorkspaceHooks = Pick<CodingToolsOptions, "beforeEdit" | "afterEdit" | "afterShell">;
 
-export interface LaneExtensions extends Pick<CodingToolsOptions, "startBackground"> {
+export interface LaneExtensions extends Pick<CodingToolsOptions, "startBackground" | "shellHandOff" | "readableRoots"> {
   systemPrompt?: string | (() => string);
   extensions?: () => readonly HarnessTool[];
   isToolEnabled?: (name: string) => boolean;

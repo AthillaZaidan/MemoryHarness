@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -8,6 +8,7 @@ import {
   ftruncateSync,
   openSync,
   renameSync,
+  rmSync,
   writeSync,
 } from "node:fs";
 import {
@@ -29,8 +30,8 @@ import {
   assertWithinWorkspace,
   assertWritableWorkspacePath,
   sanitizeShellEnv,
-} from "../core/permissions.js";
   WorkspaceEscapeError,
+} from "../core/permissions.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { readMedia, type SupportsMedia } from "../core/read-media.js";
 import type {
@@ -254,6 +255,12 @@ export const DEFAULT_OUTPUT_LIMITS: Readonly<ToolOutputLimits> = Object.freeze({
   grepMatches: 100,
 });
 
+export interface ShellHandOff {
+  readonly hasRoom: boolean;
+  onRequest(listener: () => void): () => void;
+  adopt(command: string, shell: { child: ChildProcess; output: Buffer; startedAt: number }): { id: string };
+}
+
 export interface CodingToolsOptions {
   workspaceRoot: string;
   permissions: PermissionPolicy;
@@ -263,6 +270,8 @@ export interface CodingToolsOptions {
   outputLimits?: Partial<ToolOutputLimits>;
   supportsMedia?: SupportsMedia;
   startBackground?: (command: string) => Promise<ToolExecution>;
+  shellHandOff?: ShellHandOff;
+  readableRoots?: readonly string[];
   beginShellCapture?: (command: string) => Promise<ShellCaptureTarget>;
   beforeEdit?: (relPath: string) => Promise<void> | void;
   afterEdit?: (relPath: string) => Promise<void> | void;
@@ -270,8 +279,6 @@ export interface CodingToolsOptions {
 }
 
 class ToolInputError extends Error {}
-  shellHandOff?: ShellHandOff;
-  readableRoots?: readonly string[];
 
 class BinaryFileError extends Error {}
 
@@ -1064,13 +1071,6 @@ export class CodingTools {
     return assertWithinWorkspace(this.options.workspaceRoot, target);
   }
 
-  private relativePath(resolved: string): string {
-    return path.relative(this.resolvePath("."), resolved);
-  }
-
-  private async readRegularFile(
-    resolved: string,
-    maxBytes = MAX_READ_BYTES,
   private resolveReadable(target: string): string {
     try {
       return this.resolvePath(target);
@@ -1088,6 +1088,13 @@ export class CodingTools {
     }
   }
 
+  private relativePath(resolved: string): string {
+    return path.relative(this.resolvePath("."), resolved);
+  }
+
+  private async readRegularFile(
+    resolved: string,
+    maxBytes = MAX_READ_BYTES,
   ): Promise<Buffer> {
     const info = await stat(resolved);
     if (!info.isFile()) throw new ToolInputError("not a regular file");
@@ -1320,11 +1327,22 @@ export class CodingTools {
     const cap = this.options.shellCaptureCapBytes ?? SHELL_CAPTURE_CAP_BYTES;
     const capture = new HeadTailCapture(cap, captureFd);
     let exitCode: number | undefined;
+    const startedAt = Date.now();
 
     try {
       const outcome = await this.spawnShell(command, cwd, timeoutMs, signal, (chunk) =>
         capture.append(chunk),
       );
+      if (outcome.handedOff) {
+        const output = capture.finish(() => []);
+        if (target) rmSync(target.partialPath, { force: true });
+        const { id } = this.options.shellHandOff!.adopt(command, { child: outcome.handedOff, output, startedAt });
+        return {
+          rawText: `The user moved this command to the background as ${id}. It is still running. Read it with shell_output, end it with shell_stop. You are told when it exits.\n${output.toString("utf8")}`,
+          isError: false,
+          command,
+        };
+      }
       exitCode = outcome.exitCode ?? undefined;
       const output = capture.finish((droppedBytes) => [
         ...(droppedBytes > 0
@@ -1370,6 +1388,7 @@ export class CodingTools {
     timedOut: boolean;
     aborted: boolean;
     detachedOutput: boolean;
+    handedOff?: ChildProcess;
   }> {
     return new Promise((resolve, reject) => {
       const child = spawn("/bin/sh", ["-c", command], {
@@ -1382,6 +1401,8 @@ export class CodingTools {
       let timedOut = false;
       let aborted = false;
       let settled = false;
+      let hasExited = false;
+      const { shellHandOff } = this.options;
       let drainTimer: NodeJS.Timeout | undefined;
 
       const killGroup = (): void => {
@@ -1406,23 +1427,40 @@ export class CodingTools {
         clearTimeout(timer);
         clearTimeout(drainTimer);
         signal?.removeEventListener("abort", onAbort);
+        stopListening?.();
+        action();
+      };
+      const discard = (): void => {
         child.stdout.destroy();
         child.stderr.destroy();
-        action();
+      };
+      const handOff = (): void => {
+        if (aborted || timedOut || hasExited || child.pid === undefined || !shellHandOff?.hasRoom) return;
+        settle(() => {
+          for (const stream of [child.stdout, child.stderr]) stream.pause().off("data", receive);
+          unregisterChildProcess(child.pid);
+          resolve({ exitCode: null, signal: null, timedOut, aborted, detachedOutput: false, handedOff: child });
+        });
       };
       const finish = (
         exitCode: number | null,
         exitSignal: NodeJS.Signals | null,
         detachedOutput: boolean,
       ): void =>
-        settle(() => resolve({ exitCode, signal: exitSignal, timedOut, aborted, detachedOutput }));
+        settle(() => {
+          discard();
+          resolve({ exitCode, signal: exitSignal, timedOut, aborted, detachedOutput });
+        });
       const receive = (chunk: Buffer): void => {
         if (settled) return;
         try {
           onData(chunk);
         } catch (error) {
           killGroup();
-          settle(() => reject(error));
+          settle(() => {
+            discard();
+            reject(error);
+          });
         }
       };
 
@@ -1430,15 +1468,22 @@ export class CodingTools {
       if (signal?.aborted) onAbort();
       child.stdout.on("data", receive);
       child.stderr.on("data", receive);
+      const stopListening = shellHandOff?.onRequest(handOff);
       child.on("error", (error) => {
-        unregisterChildProcess(child.pid);
-        settle(() => reject(error));
+        if (!settled) unregisterChildProcess(child.pid);
+        settle(() => {
+          discard();
+          reject(error);
+        });
       });
       child.on("exit", (exitCode, exitSignal) => {
+        if (settled) return;
+        hasExited = true;
         clearTimeout(timer);
         drainTimer = setTimeout(() => finish(exitCode, exitSignal, true), PIPE_DRAIN_GRACE_MS);
       });
       child.on("close", (exitCode, exitSignal) => {
+        if (settled) return;
         unregisterChildProcess(child.pid);
         finish(exitCode, exitSignal, false);
       });
