@@ -5,6 +5,7 @@ import type { Completer } from "./complete.js";
 import { createMemoryHistory, MAX_HISTORY_ENTRIES, type InputHistory } from "./history.js";
 import { SuggestionList, type Suggest } from "./suggest.js";
 import type { TermCaps } from "./ui/caps.js";
+import { FRAME_MS, SHOW_CURSOR } from "./ui/motion.js";
 import { stripAnsi } from "./ui/width.js";
 
 export const ENABLE_BRACKETED_PASTE = "\x1b[?2004h";
@@ -17,6 +18,7 @@ const QUIET_INPUT_MS = 150;
 const MAX_DRAIN_MS = 1_500;
 const MAX_TYPE_AHEAD = 1 << 20;
 const INTERRUPT = "\x03";
+const RESTING_AFTER_MS = 20_000;
 const LINE_BREAK = /\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\r\n|\r|\n/g;
 const TYPED_AHEAD =
   /\x1b\[200~([\s\S]*?)\x1b\[201~|(\x1b\[13;[2-8]u|\x1b\[27;[2-8];13~|\x1b[\r\n]|\n)|(\r\n?)|([\x7f\b])|([^\x1b\r\n\x7f\b]+|\x1b)/g;
@@ -54,10 +56,12 @@ export interface ReadOptions {
   signal?: AbortSignal;
   continuationPrompt?: string;
   keepDraft?: boolean;
+  animate?: (frame: number) => string;
 }
 
 export interface InputController {
   readonly isInteractive: boolean;
+  readonly lastInputAt: number;
   read(prompt: string, options?: ReadOptions): Promise<string | undefined>;
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
   readKey(signal?: AbortSignal): Promise<string | undefined>;
@@ -325,7 +329,45 @@ class ReadlineInputController implements InputController {
     this.rl.on("close", () => this.handleClose());
   }
 
-  read(prompt: string, options: ReadOptions = {}): Promise<string | undefined> {
+  get lastInputAt(): number {
+    return this.filter?.lastInputAt ?? 0;
+  }
+
+  async read(prompt: string, options: ReadOptions = {}): Promise<string | undefined> {
+    const reading = this.readLine(prompt, options);
+    const { waiter } = this;
+    const { animate } = options;
+    if (!animate || !waiter || !this.options.caps?.motion) return reading;
+    const startedAt = Date.now();
+    let frame = 0;
+    let last = "";
+    const timer = setInterval(() => {
+      const isResting = Date.now() - Math.max(startedAt, this.lastInputAt) > RESTING_AFTER_MS;
+      frame += 1;
+      const next = animate(isResting ? -1 : frame);
+      if (next === last || this.waiter !== waiter) return;
+      if (this.repaintPrompt(waiter, next)) last = next;
+    }, FRAME_MS);
+    try {
+      return await reading;
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  private repaintPrompt(waiter: Waiter, prompt: string): boolean {
+    const { rl, options, isClosed, isReleased } = this;
+    if (isClosed || isReleased || waiter.parts.length > 0) return false;
+    const { rows } = rl.getCursorPos();
+    if (rows >= (options.caps?.rows ?? 0) - 1) return false;
+    waiter.prompt = prompt;
+    rl.setPrompt(prompt);
+    const up = rows > 0 ? `\x1b[${rows}A` : "";
+    options.output.write(`\x1b[?2026h\x1b7${up}\r${prompt}\x1b8\x1b[?2026l`);
+    return true;
+  }
+
+  private readLine(prompt: string, options: ReadOptions): Promise<string | undefined> {
     const { signal, continuationPrompt = "... ", keepDraft = false } = options;
     if (!keepDraft || !signal) return this.wait("prompt", prompt, continuationPrompt, signal);
     const pending = this.wait("prompt", prompt, continuationPrompt, undefined);
@@ -668,6 +710,7 @@ class ReadlineInputController implements InputController {
 
   private restore(): void {
     if (!this.isInteractive) return;
+    if (this.options.caps?.motion) this.options.output.write(SHOW_CURSOR);
     this.options.output.write(DISABLE_BRACKETED_PASTE);
     this.options.input.setRawMode?.(false);
   }
