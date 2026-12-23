@@ -100,11 +100,13 @@ Without a choice, `mh` uses the lane in your [configuration](#configuration), th
 
 Type a request and press Enter. Type `/` to search commands, `@` to attach a file, and `!` to run a shell command yourself. You can keep typing while the model works; your message reaches it after the current step.
 
+Long work does not hold the prompt. Ctrl-T opens a tab for each agent, where you can watch it, send it a message or stop it. Ctrl-B moves a running shell command to the background.
+
 | Command | What it does |
 | --- | --- |
 | `/branch [goal]` | Explore a goal in a branch |
 | `/model` | Move the session to another model |
-| `/borrow [lane\|model] [task]` | Get one answer from another model, then return |
+| `/borrow [lane\|model] [task]` | Give another model one task while you keep working |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/tree` | Show the trunk, its branches and how each one ended |
 | `/stats` | Show cache hit rate, cost and tokens |
