@@ -2,6 +2,7 @@
 
 How to use the features of `mh` beyond the [README](../README.md). Everything here works the same on API lanes and on the `claude-cli` and `agy-cli` lanes, except where noted.
 
+- [Commands](#commands)
 - [Sign in](#sign-in)
 - [Files, images and commands in a prompt](#files-images-and-commands-in-a-prompt)
 - [Undo and redo](#undo-and-redo)
@@ -17,6 +18,41 @@ How to use the features of `mh` beyond the [README](../README.md). Everything he
 - [Plugins](#plugins)
 - [SDK](#sdk)
 - [Formulas](#formulas)
+
+## Commands
+
+Type `/` to search commands and skills, or `@` to find a file: the arrows move, Tab completes, Enter chooses and Esc closes the list. A command that needs a choice opens a menu when you leave the choice out, and typing narrows it.
+
+| Command | What it does |
+| --- | --- |
+| `/branch [goal]` | Ask the model to explore a goal in a branch |
+| `/fold` | Close a paused branch with an automatic summary |
+| `/discard [reason]` | Drop a paused branch and record why; files stay as they are |
+| `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
+| `/unfold [ref] [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
+| `/model [lane\|model] [--fresh\|--resume]` | Hand the session to another model; without a name it opens a menu of the models your accounts can use. `/switch` does the same |
+| `/borrow [lane\|model] [task]` | Get one answer from another lane, then return |
+| `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
+| `/compact [focus]` | Summarise the conversation and start a new context from it |
+| `/stats` | Show cache hit rate, cost, tokens and lane warmth; `/cost` does the same |
+| `/permissions` | Show or change the mode and this project's saved approvals |
+| `/tasks [<id> \| stop <id\|all>]` | Show agents and background commands, or stop them |
+| `/login [account]`, `/logout [account]` | Sign in or out, or save or remove an API key |
+| `/mcp` | Show the MCP servers; approve, sign in to or restart them |
+| `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
+| `/skills` | Choose a skill to start |
+| `/clear` | Close this session and start a new one on the same lane |
+| `/sessions [id]` | List this project's sessions, or open one; `/resume` does the same |
+| `/export [path]` | Save the transcript as Markdown |
+| `/doctor` | Check the runtime, configuration and model access |
+| `/bench [S1,S2...]` | Run the offline evaluation suite |
+| `/help` | List the commands |
+| `/exit` | Close the session |
+
+- To pick a lane and a model together, write `<lane>:<model>`, for example `/model anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
+- Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
+- A multi-line paste stays one prompt. You can also type while the model works; your message reaches it after the current step.
+- Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
 ## Sign in
 
