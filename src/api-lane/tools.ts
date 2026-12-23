@@ -29,11 +29,11 @@ import { sniffMediaType, type RawMedia } from "../core/media-store.js";
 import {
   assertWithinWorkspace,
   assertWritableWorkspacePath,
-  sanitizeShellEnv,
   WorkspaceEscapeError,
 } from "../core/permissions.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { readMedia, type SupportsMedia } from "../core/read-media.js";
+import { createUnattendedShellEnv } from "../core/shell-env.js";
 import type {
   PermissionPolicy,
   PermissionRequest,
@@ -1393,7 +1393,7 @@ export class CodingTools {
     return new Promise((resolve, reject) => {
       const child = spawn("/bin/sh", ["-c", command], {
         cwd,
-        env: sanitizeShellEnv(this.options.env ?? process.env),
+        env: createUnattendedShellEnv(this.options.env ?? process.env),
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });

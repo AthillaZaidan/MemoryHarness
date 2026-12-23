@@ -498,6 +498,21 @@ describe("run_shell", () => {
     expect(result.rawText).not.toContain("sk-secret");
   });
 
+  test("fails instead of opening an editor or asking for a password", async () => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+    git("init", "-q");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    const env = { PATH: process.env["PATH"], EDITOR: "vim", FORCE_COLOR: "1" };
+    const commit = await run("run_shell", { command: "git commit --allow-empty" }, { env });
+    expect(commit.isError).toBe(true);
+    const settings = await run("run_shell", { command: "env" }, { env });
+    for (const setting of ["EDITOR=false", "GIT_TERMINAL_PROMPT=0", "PAGER=cat", "NO_COLOR=1"]) {
+      expect(settings.rawText).toContain(setting);
+    }
+    expect(settings.rawText).not.toContain("FORCE_COLOR");
+  });
+
   test("does not run denied commands", async () => {
     await run(
       "run_shell",
