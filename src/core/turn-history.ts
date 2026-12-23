@@ -13,6 +13,10 @@ export interface TurnHistoryOptions {
   capture: (label: string) => Promise<string | undefined>;
 }
 
+export interface RewindOptions {
+  skipsLast?: boolean;
+}
+
 export interface RewindResult extends RestoreResult {
   text: string;
   filesError?: string;
@@ -22,6 +26,7 @@ interface TurnPoint {
   start: TurnStartRecord;
   endSnapshotId?: string;
   undoneTo?: number;
+  undoneBefore?: TurnPoint[];
 }
 
 interface TurnStacks {
@@ -45,11 +50,13 @@ function readStacks(records: readonly SessionRecord[], laneId: string): TurnStac
       done = [];
       undone = [];
     } else if (record.kind === "turn_start" && record.laneId === laneId) {
-      done.push({ start: record });
+      done.push({ start: record, undoneBefore: undone });
       undone = [];
     } else if (record.kind === "turn_finish") {
       const point = done.find(({ start }) => start.turn === record.turn);
       if (point) point.endSnapshotId = record.snapshotId;
+    } else if (record.kind === "rewind" && record.laneId === laneId && record.isDropped) {
+      undone = done.pop()?.undoneBefore ?? [];
     } else if (record.kind === "rewind" && record.laneId === laneId) {
       const [from, to] = record.direction === "undo" ? [done, undone] : [undone, done];
       const point = from.pop();
@@ -82,10 +89,17 @@ export class TurnHistory {
     store.append({ kind: "turn_finish", laneId, turn, snapshotId });
   }
 
-  async undo(laneId: string): Promise<RewindResult | undefined> {
+  async undo(laneId: string, { skipsLast = false }: RewindOptions = {}): Promise<RewindResult | undefined> {
+    const { done } = this.stacks(laneId);
+    const last = done.at(-1);
+    if (!skipsLast) return last && this.takeBack(laneId, last);
+    if (!last || done.length < 2) return undefined;
+    await this.takeBack(laneId, last, true);
+    return this.undo(laneId);
+  }
+
+  private async takeBack(laneId: string, point: TurnPoint, isDropped?: true): Promise<RewindResult> {
     const { store, capture } = this.options;
-    const point = this.stacks(laneId).done.at(-1);
-    if (!point) return undefined;
     const { start } = point;
     let { endSnapshotId } = point;
     if (endSnapshotId === undefined) {
@@ -100,12 +114,20 @@ export class TurnHistory {
       direction: "undo",
       fromSeq: start.seq,
       toSeq: store.getLastSeq(),
+      isDropped,
     });
     return { text: start.text, ...files };
   }
 
-  async redo(laneId: string): Promise<RewindResult | undefined> {
-    const point = this.stacks(laneId).undone.at(-1);
+  async redo(laneId: string, { skipsLast = false }: RewindOptions = {}): Promise<RewindResult | undefined> {
+    const { done, undone } = this.stacks(laneId);
+    const last = done.at(-1);
+    if (skipsLast) {
+      if (!last?.undoneBefore?.length) return undefined;
+      await this.takeBack(laneId, last, true);
+      return this.redo(laneId);
+    }
+    const point = undone.at(-1);
     if (!point) return undefined;
     const { start, endSnapshotId, undoneTo } = point;
     const files = await this.restore(start.snapshotId, endSnapshotId);

@@ -168,6 +168,26 @@ describe("undo and redo in a git workspace", () => {
     unlinkSync(file("link"));
   });
 
+  test("undo and redo asked for in a message leave no trace of that message", async () => {
+    await turn("first");
+    await turn("second");
+    await turn("take that back");
+    expect((await manager.undo({ skipsLast: true }))?.text).toBe("second");
+    expect(visiblePrompts()).toEqual(["first"]);
+    await turn("bring it back");
+    expect((await manager.redo({ skipsLast: true }))?.text).toBe("second");
+    expect(visiblePrompts()).toEqual(["first", "second"]);
+    expect(await manager.redo()).toBeUndefined();
+    expect((await manager.undo())?.text).toBe("second");
+  });
+
+  test("a request with nothing before it to undo or redo stays", async () => {
+    await turn("take that back");
+    expect(await manager.undo({ skipsLast: true })).toBeUndefined();
+    expect(await manager.redo({ skipsLast: true })).toBeUndefined();
+    expect(visiblePrompts()).toEqual(["take that back"]);
+  });
+
   test("a new message clears what could be redone", async () => {
     await turn("first");
     await manager.undo();

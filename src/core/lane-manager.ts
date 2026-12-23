@@ -1,7 +1,7 @@
 import { CapsuleCompiler, HARNESS_TEXT_PREFIX, TAKE_OVER_NOTE, type ModelSection } from "./capsule.js";
 import { ensureSnapshotRecorded, visibleRecords } from "./session-store.js";
 import { truncateText } from "./summarizer.js";
-import { TurnHistory, type RewindResult } from "./turn-history.js";
+import { TurnHistory, type RewindOptions, type RewindResult } from "./turn-history.js";
 import {
   systemClock,
   type ArtifactStore,
@@ -221,22 +221,22 @@ export class LaneManager {
     }
   }
 
-  undo(): Promise<RewindResult | undefined> {
-    return this.rewind("undo");
+  undo(options?: RewindOptions): Promise<RewindResult | undefined> {
+    return this.rewind("undo", options);
   }
 
-  redo(): Promise<RewindResult | undefined> {
-    return this.rewind("redo");
+  redo(options?: RewindOptions): Promise<RewindResult | undefined> {
+    return this.rewind("redo", options);
   }
 
-  private rewind(direction: "undo" | "redo"): Promise<RewindResult | undefined> {
+  private rewind(direction: "undo" | "redo", options?: RewindOptions): Promise<RewindResult | undefined> {
     const { lane } = this.requireActive();
     if (this.busy) throw new Error("A lane is still running a turn");
     if (!lane.reload) {
       throw new Error(`Lane ${lane.id} cannot ${direction}: its vendor CLI holds the transcript`);
     }
     return this.exclusively(async () => {
-      const result = await this.history[direction](lane.id);
+      const result = await this.history[direction](lane.id, options);
       if (result) lane.reload!();
       return result;
     });

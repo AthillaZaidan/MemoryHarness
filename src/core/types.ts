@@ -455,6 +455,7 @@ export interface RewindRecord extends SessionRecordBase {
   direction: "undo" | "redo";
   fromSeq: number;
   toSeq: number;
+  isDropped?: boolean;
 }
 
 export type SessionRecord =
