@@ -141,10 +141,7 @@ async function readDecision(
   question: string,
   { input, write, caps, signal, grants = [] }: PermissionPromptOptions,
 ): Promise<PermissionDecision> {
-  const parse = (answer: string): PermissionDecision | undefined => {
-    const decision = parsePermissionAnswer(answer);
-    return decision === "allow_project" && grants.length === 0 ? undefined : decision;
-  };
+  const parse = (answer: string): PermissionDecision | undefined => parseDecision(answer, grants);
   if (!input.isInteractive) return parse((await input.ask(question, signal)) ?? "") ?? "deny";
   write(question);
   return withPulse(question, { write, caps }, async () => {
@@ -198,6 +195,30 @@ function describeChoices(
     ...(patterns.length > 0 ? [`[p] always in this project (${patterns.join(", ")})`] : []),
     "[n] deny: ",
   ].join("  ");
+}
+
+export interface PermissionCard {
+  lines: readonly string[];
+  question: string;
+  decide(key: string): PermissionDecision | undefined;
+}
+
+function parseDecision(answer: string, grants: readonly PermissionRule[]): PermissionDecision | undefined {
+  const decision = parsePermissionAnswer(answer);
+  return decision === "allow_project" && grants.length === 0 ? undefined : decision;
+}
+
+export function describePermission(
+  request: PermissionRequest,
+  grants: readonly PermissionRule[],
+  caps: TermCaps,
+): PermissionCard {
+  const { notes, question } = renderRichChoices(grants, caps, LOOSE_FRAME);
+  return {
+    lines: `${renderRichRequest(request, caps, LOOSE_FRAME)}\n${notes}`.trimEnd().split("\n"),
+    question: question.trimEnd(),
+    decide: (key) => parseDecision(key, grants),
+  };
 }
 
 function foldRequest(

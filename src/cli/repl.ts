@@ -74,7 +74,7 @@ import type { PluginCommand } from "../plugins/types.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
 import { createAgentHost, listReadyLanes } from "./agent-host.js";
-import { showAgentTabs, type TabsState } from "./agent-tabs.js";
+import { PermissionDesk, showAgentWindow, type WindowState } from "./agent-window.js";
 import { createCompleter } from "./complete.js";
 import { createPathLister } from "./complete-paths.js";
 import { loadConfig, PERMISSION_MODES, readMcpServers, readPermissionRules } from "./config.js";
@@ -101,7 +101,7 @@ import {
 import { login, logout, type LoginTools } from "./login.js";
 import { expandMentions } from "./mentions.js";
 import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
-import { promptPermission } from "./permission-prompt.js";
+import { describePermission, promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
 import { readSecret } from "./secret-input.js";
 import { formatAge, listSessions, renderSessionList } from "./sessions.js";
@@ -110,14 +110,16 @@ import { describeToolCall, renderBranchEvent, renderToolResult, renderToolStart 
 import { renderFooter, type FooterState } from "./ui/footer.js";
 import { pickFromMenu, type MenuItem } from "./menu.js";
 import { listModels, type ModelChoice } from "./models.js";
-import { createSuggest } from "./suggest.js";
+import { createSuggest, type Suggest } from "./suggest.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { BONSAI_MIN_COLUMNS, growBonsai, type Leaf } from "./ui/bonsai.js";
 import { growLogo } from "./ui/logo.js";
 import { CLOSING, OPENING, playSplash } from "./ui/splash.js";
 import { AgentFeed } from "./ui/agent-feed.js";
 import { renderAgentStrip, type HelperView } from "./ui/agent-tabs.js";
+import { fitsCard, type Person } from "./ui/agent-window.js";
 import { LiveScreen } from "./ui/live-screen.js";
+import type { Period } from "./ui/timeline.js";
 import { cascade, easeOut, type Hue, play, renderSap, type Reveal, wipe } from "./ui/motion.js";
 import { InlineScreen, SAP_FRAMES, type Screen } from "./ui/screen.js";
 import { renderTrunkStats } from "./ui/stats.js";
@@ -136,6 +138,8 @@ import {
   renderTypedAhead,
   Trunk,
   type LiveWork,
+  MAX_THOUGHT_CHARS,
+  SHOWN_THOUGHT_MS,
   summarizeThought,
   shortenPath,
   type TrunkBannerState,
@@ -186,15 +190,14 @@ const REF_KINDS: Readonly<Record<string, string>> = {
 const MODEL_LIST_TTL_MS = 300_000;
 const SLOW_COMMAND_MS = 2_000;
 const MAX_TASK_TITLE = 100;
-const WATCH_HINT = "ctrl-t to watch";
+const WATCH_HINT = "ctrl-t to open";
 const STEP_REVEAL_MS = 260;
-const SHOWN_THOUGHT_MS = 2_000;
-const MAX_THOUGHT_CHARS = 4_000;
 const THOUGHT_ENDS: ReadonlySet<LaneEvent["type"]> = new Set(["text", "text_delta", "tool_call"]);
 const FOOTER_REVEAL_MS = 420;
 const LIST_REVEAL_MS = 380;
 const BANNER_MS = 1_100;
 const FAREWELL_MS = 700;
+const LEAVES_WINDOW = /^\/(?:login|logout|mcp|plugins|clear|sessions|resume|exit|quit)\b/;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -228,6 +231,7 @@ export interface ReplIo {
   askSecret?(question: string): Promise<string | undefined>;
   input?: InputController;
   caps?: TermCaps;
+  suggest?: Suggest;
   isHeadless?: boolean;
 }
 
@@ -800,7 +804,13 @@ export class ReplSession {
   private wake: (() => void) | undefined;
   private shellDetach: AbortController | undefined;
   private watcher: AbortController | undefined;
-  private readonly tabs: TabsState = { selected: "", scroll: 0, draft: "" };
+  private readonly window: WindowState = { selected: "", scroll: 0, drafts: new Map() };
+  private isWindowWanted = false;
+  private desk: PermissionDesk | undefined;
+  private queued: (() => void) | undefined;
+  private mirror: AgentFeed | undefined;
+  private readonly periods: Period[] = [];
+  private readonly seenAnswers = new Map<string, number>();
   private promptQueue: Promise<unknown> = Promise.resolve();
   private openPrompts = 0;
   private isClosing = false;
@@ -1131,6 +1141,7 @@ export class ReplSession {
   private async *runLaneTurn(input: LaneTurnInput, signal: AbortSignal): AsyncGenerator<LaneEvent> {
     for await (const event of this.manager.runTurn(input, signal)) {
       this.options.plugins?.emit(event, MAIN_AGENT_ID);
+      if (this.isInteractive) this.feedOf(MAIN_AGENT_ID).record(event);
       yield event;
     }
   }
@@ -1140,6 +1151,10 @@ export class ReplSession {
     if (!text) return "continue";
     if (this.busy) throw new Error("A command is already running");
     this.busy = true;
+    if (LEAVES_WINDOW.test(text)) await this.leaveWindow();
+    const feed = this.feedOf(MAIN_AGENT_ID);
+    feed.say(text);
+    if (/^[/!]/.test(text)) this.mirror = feed;
     try {
       if (text.startsWith("!")) {
         await this.runShellCommand(text.slice(1).trim());
@@ -1162,6 +1177,7 @@ export class ReplSession {
     } finally {
       await this.instant;
       await this.screen.settled?.();
+      this.mirror = undefined;
       this.busy = false;
     }
   }
@@ -1228,6 +1244,7 @@ export class ReplSession {
   }
 
   private async start({ lane, modelId, endpoint }: ReplSessionOptions): Promise<void> {
+    this.feedOf(MAIN_AGENT_ID);
     const { permissionMode } = this.settings;
     const { warnings = [], sources = [] } = this.options.instructions ?? {};
     this.notices.push(...warnings.map((warning) => `Instructions: ${warning}`));
@@ -1314,6 +1331,7 @@ export class ReplSession {
   private takeSteering(): string[] {
     const lines = this.isSteerable ? (this.io.input?.takeQueuedLines() ?? []) : [];
     for (const line of lines) {
+      this.feedOf(MAIN_AGENT_ID).say(line);
       this.print(
         this.view?.trunk?.steer(line) ??
           style(this.screen.caps, "accent", `> ${sanitizeText(line)}`),
@@ -1333,6 +1351,7 @@ export class ReplSession {
 
   private printNote(title: string): void {
     const mark = this.screen.caps.unicode ? "◆" : "*";
+    this.feedOf(MAIN_AGENT_ID).output(style(this.screen.caps, "accent", `${mark} ${title}`));
     this.print(this.view?.trunk?.note(title) ?? style(this.screen.caps, "accent", `${mark} ${title}`));
   }
 
@@ -1346,15 +1365,20 @@ export class ReplSession {
     const elapsed = describeElapsed((agent.endedAt ?? this.clock.now()) - agent.startedAt);
     const outcome = { running: "answers", done: "answers", failed: "could not finish", stopped: "was stopped" };
     const model = style(caps, "bold", friendlyModel(agent.target.modelId));
-    const task = style(caps, "muted", `${source} after ${elapsed}: ${sanitizeLine(agent.description)}`);
+    const task = style(caps, "muted", `${source} after ${elapsed}: ${sanitizeLine(agent.userMessages.at(-1) ?? agent.description)}`);
     const mark = style(caps, "bough", caps.unicode ? "⇄" : "*");
-    this.print(truncateWidth(`${mark} ${model} ${outcome[agent.status]}  ${task}`, caps.columns - 1, "…"));
+    const headline = truncateWidth(`${mark} ${model} ${outcome[agent.status]}  ${task}`, caps.columns - 1, "…");
+    this.feedOf(MAIN_AGENT_ID).output(headline);
+    this.print(headline);
     this.print(`${renderMarkdown(answer ?? "", { caps }).trimEnd()}\n\n`);
   }
 
   private feedOf(id: string): AgentFeed {
-    const feed = this.feeds.get(id) ?? new AgentFeed(() => this.clock.now());
+    const known = this.feeds.get(id);
+    if (known) return known;
+    const feed = new AgentFeed(() => this.clock.now());
     this.feeds.set(id, feed);
+    if (id === MAIN_AGENT_ID) this.replayConversation(feed);
     return feed;
   }
 
@@ -1392,6 +1416,10 @@ export class ReplSession {
 
   acceptTyped(): void {
     const { input } = this.io;
+    if (!this.busy) {
+      this.wake?.();
+      this.queued?.();
+    }
     if (!this.busy || !input) return;
     const isInstant = (line: string): boolean =>
       line.trim().startsWith("/") && this.findCommand(parseSlash(line.trim()).name)?.isInstant === true;
@@ -1405,13 +1433,19 @@ export class ReplSession {
           if (this.view) this.view.betweenTexts(resolve);
           else resolve();
         });
+        const feed = this.feedOf(MAIN_AGENT_ID);
+        const { mirror } = this;
         try {
           this.print(
             this.view?.trunk?.steer(echo) ?? style(this.screen.caps, "accent", `> ${sanitizeText(echo)}`),
           );
+          feed.say(echo);
+          this.mirror = feed;
           await command.run(rest);
         } catch (error) {
           this.printError(error);
+        } finally {
+          this.mirror = mirror;
         }
       });
     }
@@ -1426,57 +1460,215 @@ export class ReplSession {
 
   async watchAgents(id?: string): Promise<void> {
     const { caps } = this.screen;
+    const { input, suggest } = this.io;
     if (this.watcher || !isRich(caps) || !this.isInteractive) return;
-    const agents = this.listHelpers();
-    if (agents.length === 0) return;
-    const { tabs } = this;
-    tabs.selected =
-      id ?? agents.find(({ status }) => status === "running")?.id ?? (tabs.selected || agents.at(-1)!.id);
-    tabs.scroll = 0;
-    let isInterrupted = true;
-    while (isInterrupted) {
+    const { window } = this;
+    window.selected = id ?? this.choosePerson();
+    window.scroll = 0;
+    this.isWindowWanted = true;
+    this.seenAnswers.set(MAIN_AGENT_ID, this.feedOf(MAIN_AGENT_ID).answers);
+    while (this.isWindowWanted) {
       const watcher = new AbortController();
+      const desk = new PermissionDesk();
       this.watcher = watcher;
       try {
         await this.withPrompt(
-          (write) =>
-            showAgentTabs({
-              input: this.io.input!,
+          (write) => {
+            this.desk = desk;
+            return showAgentWindow({
+              input: input!,
               write,
               caps,
               signal: watcher.signal,
-              state: tabs,
-              listAgents: () => this.listHelpers(),
-              transcriptOf: (agentId, frame) => this.renderTranscript(agentId, frame),
-              tell: (agentId, text) => this.tellAgent(agentId, text),
-              stop: (agentId) => void this.agents.stop(agentId).catch((error) => this.printError(error)),
-            }),
+              state: window,
+              desk,
+              suggest,
+              listPeople: () => this.listPeople(),
+              transcriptOf: (personId, frame) => this.renderTranscript(personId, frame),
+              queued: () => (this.busy ? input!.typedAhead.lines : []),
+              status: () => ({
+                mode: this.permissions.mode === "ask" ? undefined : this.permissions.mode,
+                costUsd: this.footerState(undefined).costUsd,
+              }),
+              send: (personId, text) => this.sendFromWindow(personId, text),
+              stop: (personId) => this.stopPerson(personId),
+              background: (personId) => {
+                if (personId === MAIN_AGENT_ID) this.moveToBackground();
+                else this.agents.hurry(personId, "background");
+              },
+            });
+          },
           { isWatching: true },
         );
       } finally {
         this.watcher = undefined;
+        this.desk = undefined;
+        desk.close();
       }
-      isInterrupted = watcher.signal.aborted && !this.isClosing;
+      if (!watcher.signal.aborted || this.isClosing) this.isWindowWanted = false;
     }
+    this.queued?.();
+  }
+
+  async leaveWindow(): Promise<void> {
+    this.isWindowWanted = false;
+    this.watcher?.abort();
+    await this.whenPromptsClose();
+  }
+
+  async readFromWindow(): Promise<string | undefined> {
+    const { input } = this.io;
+    while (this.openPrompts > 0) {
+      if (this.isWatching) {
+        if (this.hasNotices) return undefined;
+        const line = input?.takeQueuedCommand(() => true);
+        if (line !== undefined) {
+          this.screen.commit(`${this.prompt}${sanitizeText(line)}`);
+          return line;
+        }
+      }
+      const queued = new Promise<void>((resolve) => (this.queued = resolve));
+      await Promise.race([this.promptQueue, queued]);
+    }
+    return undefined;
+  }
+
+  private choosePerson(): string {
+    const people = this.listPeople();
+    const isRunning = ({ status }: Person): boolean => status === "running";
+    const last = people.find(({ id }) => id === this.window.selected);
+    const agents = people.slice(1);
+    return ((last && isRunning(last) ? last : agents.findLast(isRunning)) ?? last ?? agents.at(-1) ?? people[0]!).id;
+  }
+
+  private sendFromWindow(id: string, text: string): void {
+    if (id !== MAIN_AGENT_ID && !/^[/!]/.test(text)) return void this.tellAgent(id, text);
+    this.window.selected = MAIN_AGENT_ID;
+    this.io.input!.enqueue(text);
+  }
+
+  private stopPerson(id: string): void {
+    if (id === MAIN_AGENT_ID) this.interrupt();
+    else void this.agents.stop(id).catch((error) => this.printError(error));
+  }
+
+  private listPeople(): Person[] {
+    const { window, desk } = this;
+    const describe = (id: string, lane: Lane | undefined, isRunning: boolean): Partial<Person> & Pick<Person, "marks"> => {
+      const feed = this.feedOf(id);
+      return {
+        marks: feed.marks,
+        isAsking: desk?.isAsking(id),
+        hasNews: !isRunning && id !== window.selected && feed.answers > (this.seenAnswers.get(id) ?? 0),
+        ...(lane
+          ? {
+              contextTokens: lane.estimatedTokens,
+              contextBudgetTokens: lane.contextBudgetTokens,
+              ...(lane.lastActiveAt > 0
+                ? {
+                    warmth: lane.warmth(this.clock.now()),
+                    warmRemainingMs: lane.lastActiveAt + lane.ttlMs - this.clock.now(),
+                  }
+                : {}),
+            }
+          : {}),
+      };
+    };
+    const isBusy = this.view !== undefined;
+    const last = this.periods.at(-1);
+    const { requestCount, totalCostUsd } = this.services.telemetry.getSummary();
+    return [
+      {
+        ...describe(MAIN_AGENT_ID, this.activeLane, isBusy),
+        id: MAIN_AGENT_ID,
+        modelId: this.activeLane.modelId,
+        status: isBusy ? "running" : "done",
+        description: "",
+        activity: "",
+        startedAt: last?.startedAt ?? this.clock.now(),
+        endedAt: last?.endedAt,
+        periods: this.periods,
+        requests: requestCount,
+        costUsd: totalCostUsd > 0 ? totalCostUsd : undefined,
+        laneKind: isCliLaneKind(this.targets.get(this.manager.activeKey!)!.kind) ? "cli" : "api",
+      },
+      ...this.listHelpers().map((helper): Person => {
+        const { id, ownerId, periods, usage, target } = this.agents.find(helper.id)!;
+        return {
+          ...helper,
+          ...describe(id, this.agents.laneOf(id), helper.status === "running"),
+          ownerId,
+          periods,
+          costUsd: usage.costUsd > 0 ? usage.costUsd : undefined,
+          laneKind: isCliLaneKind(target.lane.split(":")[0] as LaneKind) ? "cli" : "api",
+        };
+      }),
+    ];
   }
 
   private renderTranscript(id: string, frame: number): readonly string[] {
     const { caps } = this.screen;
+    const muted = (text: string): string => style(caps, "muted", text);
     const feed = this.feedOf(id);
-    if (!feed.isEmpty) return feed.render(caps, frame);
+    const isMain = id === MAIN_AGENT_ID;
     const agent = this.agents.find(id);
+    const isActive = isMain ? this.view !== undefined : agent?.status === "running";
+    this.seenAnswers.set(id, feed.answers);
+    if (!feed.isEmpty || isActive) return feed.render(caps, frame, { isActive });
     if (agent?.report) return renderMarkdown(agent.report, { caps }).split("\n");
-    if (agent?.status !== "running") return [style(caps, "muted", "nothing to show")];
-    return [`${renderSap(caps, "bough", frame)} ${style(caps, "muted", "waiting for the model")}`];
+    if (!isMain) return [muted("nothing to show")];
+    return [
+      muted("Type a message to talk to this model."),
+      ...(this.agents.list().length > 0
+        ? []
+        : [muted("/borrow <model> <task> starts another model beside it, and you can talk to both here.")]),
+    ];
   }
 
-  private tellAgent(id: string, text: string): void {
+  private async tellAgent(id: string, text: string): Promise<void> {
+    const feed = this.feedOf(id);
+    const { report } = this.agents.find(id)!;
+    if (feed.isEmpty && report) feed.record({ type: "text", text: report });
+    feed.say(text);
     try {
-      this.agents.tell(id, text);
-      this.feedOf(id).say(text);
+      const { context, attached } = await expandMentions(text, {
+        projectRoot: this.store.projectRoot,
+        homeDir: this.options.homeDir,
+        supportsMedia: () => false,
+      });
+      if (attached.length > 0) feed.output(this.describeAttached(attached));
+      this.agents.tell(id, text, context);
     } catch (error) {
-      this.feedOf(id).record({ type: "error", message: describeError(error), retryable: false });
+      feed.record({ type: "error", message: describeError(error), retryable: false });
     }
+  }
+
+  private describeAttached(attached: readonly string[]): string {
+    const names = attached.map((name) => `@${sanitizeLine(name)}`).join(", ");
+    return style(this.screen.caps, "muted", `Attached ${names}`);
+  }
+
+  private replayConversation(feed: AgentFeed): void {
+    this.periods.length = 0;
+    for (const record of visibleRecords(this.store)) {
+      if (record.kind !== "turn_event") continue;
+      const { type, text = "", toolCallId = "", toolName = "" } = record;
+      const at = Date.parse(record.ts);
+      if (type === "user") {
+        if (this.periods.at(-1)?.endedAt === undefined && this.periods.length > 0) this.periods.at(-1)!.endedAt = at;
+        this.periods.push({ startedAt: at });
+        if (!/^\[Harness\b/.test(text)) feed.say(text, at);
+      } else if (type === "assistant_text") feed.record({ type: "text", text }, at);
+      else if (type === "tool_call") {
+        feed.record({ type, toolCall: { id: toolCallId, name: toolName, args: record.toolArgs ?? {} } }, at);
+      } else if (type === "tool_result") {
+        const { toolResult = "", isError = false, artifactRefs } = record;
+        feed.record({ type, toolResult: { toolUseId: toolCallId, content: toolResult, isError, artifactRefs } }, at);
+      } else if (this.periods.length > 0) this.periods.at(-1)!.endedAt = at;
+    }
+    const last = this.periods.at(-1);
+    if (last) last.endedAt ??= last.startedAt;
+    this.seenAnswers.set(MAIN_AGENT_ID, feed.answers);
   }
 
   private async inBackground(label: string, run: (signal: AbortSignal) => Promise<string>): Promise<void> {
@@ -1704,10 +1896,12 @@ export class ReplSession {
   }
 
   private print(text: string): void {
+    this.mirror?.output(text);
     this.screen.commit(text);
   }
 
   private unfurl(reveal: Reveal, durationMs = LIST_REVEAL_MS): void {
+    if (this.screen.reveal) this.mirror?.output(reveal(1));
     if (this.screen.reveal) this.screen.reveal(reveal, durationMs);
     else this.print(reveal(1));
   }
@@ -1740,11 +1934,20 @@ export class ReplSession {
     return result;
   }
 
-  private askPermission(
+  private async askPermission(
     request: PermissionRequest,
     { grants }: PromptDetails,
   ): Promise<PermissionDecision> {
-    const { io, screen } = this;
+    const { io, screen, desk } = this;
+    const signal = request.signal ?? this.turn?.signal;
+    if (desk) {
+      const card = describePermission(request, grants, screen.caps);
+      const startedAt = Date.now();
+      const asker = /^ag_\d+/.exec(request.agent ?? "")?.[0] ?? MAIN_AGENT_ID;
+      const decision = fitsCard(card.lines, screen.caps) ? await desk.ask(asker, card, signal) : undefined;
+      this.view?.excludeWait(Date.now() - startedAt);
+      if (decision) return decision;
+    }
     const input = io.input ?? {
       isInteractive: false,
       ask: (question: string, signal?: AbortSignal) => io.ask(question, signal),
@@ -1756,7 +1959,7 @@ export class ReplSession {
         input,
         write,
         caps: screen.caps,
-        signal: request.signal ?? this.turn?.signal,
+        signal,
         grants,
         frame: this.view?.frame(),
       }),
@@ -1950,6 +2153,8 @@ export class ReplSession {
     }
     const { text, restored, skipped, hasUnknownChanges, filesError } = result;
     const { caps } = this.screen;
+    this.feeds.delete(MAIN_AGENT_ID);
+    this.mirror = this.feedOf(MAIN_AGENT_ID);
     const verb = direction === "undo" ? "Undid" : "Redid";
     const title = sanitizeLine(text.split("\n", 1)[0]!);
     this.print(`${verb}: ${truncateWidth(title, 80, "...")}`);
@@ -2228,6 +2433,10 @@ export class ReplSession {
           isInBranch: this.findOpenBranch() !== undefined,
         })
       : undefined;
+    const { mirror } = this;
+    this.mirror = undefined;
+    const period: Period = { startedAt };
+    this.periods.push(period);
     const view = new TurnView(this.screen, trunk, () =>
       this.listRunningHelpers()
         .map(({ id, activity, description, startedAt }) => ({ id, activity: activity || description, startedAt })),
@@ -2242,6 +2451,8 @@ export class ReplSession {
       this.turn = undefined;
       view.finish();
       this.view = undefined;
+      this.mirror = mirror;
+      period.endedAt = this.clock.now();
       const branch = this.findOpenBranch();
       if (turn.signal.aborted) this.print("Interrupted.");
       if (branch) {
@@ -2424,10 +2635,7 @@ export class ReplSession {
       homeDir: this.options.homeDir,
       supportsMedia: (mediaType) => activeLane.supportsMedia?.(mediaType) ?? false,
     });
-    if (attached.length > 0) {
-      const names = attached.map((name) => `@${sanitizeLine(name)}`).join(", ");
-      this.print(style(this.screen.caps, "muted", `Attached ${names}`));
-    }
+    if (attached.length > 0) this.print(this.describeAttached(attached));
     const contexts = [...this.sideContext.splice(0), context].filter(Boolean);
     return {
       text,
@@ -2452,7 +2660,10 @@ export class ReplSession {
       const { output, exitCode, detached } = await runUserShell(command, {
         cwd: store.projectRoot,
         signal: running.signal,
-        onOutput: (text) => screen.stream(sanitizeText(text)),
+        onOutput: (text) => {
+          screen.stream(sanitizeText(text));
+          this.mirror?.append(sanitizeText(text));
+        },
         detach: detach.signal,
       });
       if (detached) {
@@ -2725,6 +2936,7 @@ export class ReplSession {
         isUserLed: true,
       },
     );
+    this.window.selected = agent.id;
     const carried = summary ? `, handed over about ${count(tokens)} tokens` : "";
     this.print(
       `${style(caps, "bough", caps.unicode ? "⇄" : "*")} ${style(caps, "bold", friendlyModel(target.modelId))} works on it in the background  ${style(caps, "muted", `${agent.id}${carried}`)}`,
@@ -3170,7 +3382,8 @@ async function readLineOrNotice(
   session: ReplSession,
   input: InputController,
 ): Promise<string | null | undefined> {
-  await session.whenPromptsClose();
+  const line = await session.readFromWindow();
+  if (line !== undefined) return line;
   if (session.hasNotices) return null;
   const wake = new AbortController();
   const stopListening = session.onNotice(() => wake.abort());
@@ -3245,6 +3458,13 @@ export async function runRepl(
   };
   const isInteractive =
     (source as { isTTY?: boolean }).isTTY === true && caps.isTTY && process.env["TERM"] !== "dumb";
+  const suggest = createSuggest({
+    commands: () => {
+      if (!configured.createLane) void session?.lookUpModels().catch(() => undefined);
+      return session?.commandList ?? [];
+    },
+    paths: createPathLister(projectRoot),
+  });
   const input = createInputController({
     input: source,
     output,
@@ -3255,13 +3475,7 @@ export async function runRepl(
       if (key === BACKGROUND_KEY) session?.moveToBackground();
       if (key === WATCH_KEY) void session?.watchAgents();
     },
-    suggest: createSuggest({
-      commands: () => {
-        if (!configured.createLane) void session?.lookUpModels().catch(() => undefined);
-        return session?.commandList ?? [];
-      },
-      paths: createPathLister(projectRoot),
-    }),
+    suggest,
     history: isInteractive ? openHistory({ filePath: defaultHistoryPath(homeDir) }) : undefined,
     completer: createCompleter({
       get commands() {
@@ -3280,6 +3494,7 @@ export async function runRepl(
     askSecret: (question) => input.handOver(() => readSecret(question, { input: source, output })),
     input,
     caps,
+    suggest,
   };
   const open = (change: SessionChange = {}): Promise<ReplSession> =>
     ReplSession.open({
@@ -3337,6 +3552,7 @@ export async function runRepl(
       interruptedOnce = false;
       const outcome = await session.handleLine(line);
       interruptedOnce = false;
+      if (outcome !== "continue") await session.leaveWindow();
       if (outcome === "exit") break;
       if (outcome === "continue") continue;
       try {

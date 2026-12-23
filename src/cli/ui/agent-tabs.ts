@@ -8,7 +8,6 @@ import { displayWidth, sanitizeLine, truncateWidth } from "./width.js";
 const MAX_STRIP_ROWS = 3;
 const MAX_WIDTH = 100;
 const MODEL_WIDTH = 14;
-const CHROME_ROWS = 7;
 
 const MARKS: Readonly<Record<Exclude<AgentStatus, "running">, { text: string; color: StyleName }>> = {
   done: { text: "✓", color: "success" },
@@ -27,24 +26,15 @@ export interface HelperView {
   requests: number;
 }
 
-export interface AgentTabsView {
-  agents: readonly HelperView[];
-  selected: string;
-  transcript: readonly string[];
-  scroll: number;
-  draft: string;
-  now: number;
-  frame: number;
-}
-
-function describeSeconds({ startedAt, endedAt }: HelperView, now: number): string {
+export function describeSeconds({ startedAt, endedAt }: HelperView, now: number): string {
   const seconds = Math.max(0, Math.floor(((endedAt ?? now) - startedAt) / 1_000));
   return seconds < 60 ? `${seconds}s` : formatDuration(seconds * 1_000);
 }
 
-function spread(left: string, right: string, width: number): string {
+export function spread(left: string, right: string, width: number): string {
   const head = truncateWidth(left, Math.max(1, width - displayWidth(right) - 2), "…");
-  return `${head}${" ".repeat(Math.max(1, width - displayWidth(head) - displayWidth(right)))}${right}`;
+  const gap = " ".repeat(Math.max(1, width - displayWidth(head) - displayWidth(right)));
+  return truncateWidth(`${head}${gap}${right}`, width, "…");
 }
 
 export function renderAgentStrip(
@@ -66,24 +56,28 @@ export function renderAgentStrip(
   return [...rows, ...(hidden > 0 ? [muted(`     and ${hidden} more`)] : [])].map((row) => `${row}\x1b[K`);
 }
 
-export function transcriptRows(caps: Pick<TermCaps, "rows">): number {
-  return Math.max(1, caps.rows - CHROME_ROWS);
-}
-
-function renderTabs({ agents, selected, now, frame }: AgentTabsView, caps: TermCaps): [string, string] {
+export function renderTabBar(
+  { people, selected, now, frame }: {
+    people: readonly HelperView[];
+    selected: string;
+    now: number;
+    frame: number;
+  },
+  caps: TermCaps,
+): [string, string] {
   const width = caps.columns - 1;
-  const tabs = [
-    { id: "", text: style(caps, "muted", "main") },
-    ...agents.map((agent) => {
-      const mark =
-        agent.status === "running"
-          ? glow(caps, "bough", 0.3 + 0.7 * breathe(frame), "●")
-          : style(caps, MARKS[agent.status].color, MARKS[agent.status].text);
-      const isSelected = agent.id === selected;
-      const name = style(caps, isSelected ? "bold" : "muted", `${agent.id} ${friendlyModel(agent.modelId)}`);
-      return { id: agent.id, text: `${mark} ${name} ${style(caps, "muted", describeSeconds(agent, now))}` };
-    }),
-  ];
+  const tabs = people.map((person, index) => {
+    const mark =
+      person.status === "running"
+        ? glow(caps, index === 0 ? "ember" : "bough", 0.3 + 0.7 * breathe(frame), "●")
+        : index === 0
+          ? style(caps, "muted", "●")
+          : style(caps, MARKS[person.status].color, MARKS[person.status].text);
+    const isSelected = person.id === selected;
+    const name = style(caps, isSelected ? "bold" : "muted", `${person.id} ${friendlyModel(person.modelId)}`);
+    const time = index === 0 ? "" : ` ${style(caps, "muted", describeSeconds(person, now))}`;
+    return { id: person.id, text: `${mark} ${name}${time}` };
+  });
   const widths = tabs.map(({ text }) => displayWidth(text) + 3);
   const at = Math.max(0, tabs.findIndex(({ id }) => id === selected));
   let first = 0;
@@ -98,37 +92,5 @@ function renderTabs({ agents, selected, now, frame }: AgentTabsView, caps: TermC
     style(caps, "ember", "━".repeat(Math.max(0, lit))),
     style(caps, "muted", "─".repeat(Math.max(0, width - before - lit))),
   ].join("");
-  return [truncateWidth(bar, width, "…"), rule];
-}
-
-export function renderAgentTabs(view: AgentTabsView, caps: TermCaps): string[] {
-  const { agents, selected, transcript, draft, frame } = view;
-  const width = caps.columns - 1;
-  const muted = (text: string): string => style(caps, "muted", text);
-  const agent = agents.find(({ id }) => id === selected)!;
-  const rows = transcriptRows(caps);
-  const end = Math.max(Math.min(rows, transcript.length), transcript.length - view.scroll);
-  const body = transcript.slice(Math.max(0, end - rows), end);
-  const hidden = transcript.length - end;
-  const requests = `${agent.requests} request${agent.requests === 1 ? "" : "s"}`;
-  const keys = [
-    "←→ switch",
-    "↑↓ scroll",
-    ...(agent.status === "running" ? ["ctrl-x stop"] : []),
-    "esc back to main",
-  ];
-  const cursor = glow(caps, "ember", 0.3 + 0.7 * breathe(frame), "▏");
-  const typed = draft
-    ? `${truncateWidth(sanitizeLine([...draft].slice(-(width - 4)).join("")), width - 4, "…")}${cursor}`
-    : `${cursor}${muted(`message ${agent.id}`)}`;
-  return [
-    ...renderTabs(view, caps),
-    spread(sanitizeLine(agent.description), muted(requests), width),
-    "",
-    ...body,
-    ...Array.from({ length: rows - body.length }, () => ""),
-    hidden > 0 ? muted(`↓ ${hidden} newer line${hidden === 1 ? "" : "s"}`) : "",
-    `${style(caps, "ember", "❯")} ${typed}`,
-    muted(truncateWidth(keys.join("   "), width, "…")),
-  ].slice(0, caps.rows);
+  return [truncateWidth(bar, width, "…"), truncateWidth(rule, width, "")];
 }

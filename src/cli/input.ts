@@ -81,11 +81,13 @@ export interface InputController {
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
   readKey(signal?: AbortSignal): Promise<string | undefined>;
   readKeys(signal?: AbortSignal): Promise<string | undefined>;
+  streamKeys(signal: AbortSignal, accept: (keys: string) => boolean): Promise<void>;
   drain(): Promise<void>;
   takeQueuedLines(): string[];
   takeQueuedCommand(isWanted: (line: string) => boolean): string | undefined;
   readonly typedAhead: TypedAhead;
   prefill(text: string): void;
+  enqueue(line: string): void;
   interject<T>(run: () => Promise<T>): Promise<T>;
   handOver<T>(run: () => Promise<T>): Promise<T>;
   readonly isHandedOver: boolean;
@@ -98,6 +100,7 @@ type FilterMode = "line" | "key" | "idle";
 interface FilterHandlers {
   onEdit(text: string): string;
   onKey(key: string): void;
+  onKeyPaste(text: string): void;
   onInterrupt(): void;
   onPaste(text: string): string;
   setRawMode(enabled: boolean): void;
@@ -147,6 +150,13 @@ class TerminalInputFilter extends Transform {
     const { typeAhead } = this;
     this.typeAhead = "";
     this.accept(typeAhead);
+  }
+
+  enqueue(line: string): void {
+    const at = this.parse().lines.at(-1)?.end ?? 0;
+    const entry = `${PASTE_START}${line}${PASTE_END}\r`;
+    this.typeAhead = `${this.typeAhead.slice(0, at)}${entry}${this.typeAhead.slice(at)}`;
+    this.handlers.onQueue();
   }
 
   prepend(draft: string): void {
@@ -252,6 +262,7 @@ class TerminalInputFilter extends Transform {
     this.pasted = undefined;
     if (this.mode === "line") this.push(this.handlers.onPaste(text));
     else if (this.mode === "idle") this.keepForLater(`${PASTE_START}${text}${PASTE_END}`);
+    else this.handlers.onKeyPaste(`${PASTE_START}${text}${PASTE_END}`);
   }
 
   private route(text: string): void {
@@ -292,6 +303,7 @@ class TerminalInputFilter extends Transform {
 interface Waiter {
   kind: "prompt" | "answer" | "key";
   acceptsSequences?: boolean;
+  accept?: (keys: string) => boolean;
   prompt: string;
   continuationPrompt: string;
   parts: string[];
@@ -476,6 +488,14 @@ class ReadlineInputController implements InputController {
     return this.isInteractive ? this.wait("key", "", "", signal) : Promise.resolve(undefined);
   }
 
+  async streamKeys(signal: AbortSignal, accept: (keys: string) => boolean): Promise<void> {
+    if (!this.isInteractive) return;
+    const finished = this.wait("key", "", "", signal);
+    const { waiter } = this;
+    if (waiter?.kind === "key") waiter.accept = accept;
+    await finished;
+  }
+
   async readKeys(signal?: AbortSignal): Promise<string | undefined> {
     if (!this.isInteractive) return undefined;
     const keys = this.wait("key", "", "", signal);
@@ -521,6 +541,10 @@ class ReadlineInputController implements InputController {
     this.filter?.prepend(stripAnsi(text).replace(/\r\n?/g, "\n").replace(UNSAFE_PASTED, ""));
   }
 
+  enqueue(line: string): void {
+    this.filter?.enqueue(line);
+  }
+
   get isHandedOver(): boolean {
     return this.isReleased;
   }
@@ -560,6 +584,9 @@ class ReadlineInputController implements InputController {
     return new TerminalInputFilter({
       onEdit: (text) => this.steerSuggestions(text),
       onKey: (key) => this.acceptKey(key),
+      onKeyPaste: (text) => {
+        if (this.waiter?.accept) this.acceptKey(text);
+      },
       onInterrupt: () => this.interruptKey(),
       onPaste: (text) => this.collapsePaste(text),
       onShortcut: (key) => {
@@ -720,6 +747,10 @@ class ReadlineInputController implements InputController {
 
   private acceptKey(key: string): void {
     if (this.waiter?.kind !== "key") return;
+    if (this.waiter.accept) {
+      if (!this.waiter.accept(key)) this.waiter.settle(undefined);
+      return;
+    }
     if (this.waiter.acceptsSequences || [...key].length === 1) this.waiter.settle(key);
   }
 
@@ -783,7 +814,8 @@ class ReadlineInputController implements InputController {
 
   private interruptKey(): void {
     this.options.onInterrupt?.();
-    if (this.waiter?.kind === "key") this.waiter.settle(INTERRUPT);
+    if (this.waiter?.accept) this.acceptKey(INTERRUPT);
+    else if (this.waiter?.kind === "key") this.waiter.settle(INTERRUPT);
   }
 
   private interruptLine(): void {
