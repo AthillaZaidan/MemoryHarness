@@ -357,7 +357,7 @@ test.skipIf(!hasPty)("a multi-line paste in a terminal is one prompt", () => {
   const args = ["--lane", "sim", "--session", "pasted"];
   const result = Bun.spawnSync(
     [Bun.which("python3")!, "-c", PASTE_SCRIPT, process.execPath, ENTRY, ...args],
-    { cwd: work, env: isolatedEnv({ TERM: "xterm-256color" }) },
+    { cwd: work, env: isolatedEnv({ TERM: "xterm-256color", NO_COLOR: "1" }) },
   );
   expect(result.stderr.toString()).toBe("");
   expect(result.exitCode).toBe(0);
