@@ -159,22 +159,22 @@ To keep everything still, use `--no-motion`, `"motion": false` in the configurat
 
 ## Permissions
 
-Set the mode with `--permission` or in your user configuration.
+`mh` starts in `yolo`: it edits files and runs commands without asking. To be asked first, start it with `--permission ask`, use `/permissions mode ask` in a session, or put `"permission": "ask"` in `~/.memoryharness/config.json`.
 
 | Mode | File edits | Shell commands |
 | --- | --- | --- |
-| `ask` (default) | ask | ask |
-| `auto-read` | deny | deny |
+| `yolo` (default) | allow | allow |
 | `allow-session` | allow | ask |
-| `yolo` | allow | allow |
+| `ask` | ask | ask |
+| `auto-read` | deny | deny |
 
-A prompt shows the diff or command first. Answer `y` for once, `s` for the rest of the session, `p` for always in this project, or `n`. [Permission rules](docs/GUIDE.md#permission-rules) allow, ask or deny by pattern, for example `git push *`.
+A prompt shows the diff or command first. Answer `y` for once, `s` for the rest of the session, `p` for always in this project, or `n`. [Permission rules](docs/GUIDE.md#permission-rules) allow, ask or deny by pattern, for example `git push *`. They count in every mode, also in `yolo`.
 
 The modes work the same on every lane. On `claude-cli` and `agy-cli`, `mh` runs the tools and asks for approval. See [CLI integration](docs/CLI_INTEGRATION.md).
 
 ### Security and privacy
 
-- **Permissions are not a sandbox.** An approved command runs with your full access. Use a container or a separate user for code you do not trust.
+- **Permissions are not a sandbox.** A command runs with your full access, and by default nothing asks you first. Use a container or a separate user for code you do not trust.
 - **Your prompts go to the provider you choose**, with the files and outputs the model reads. `mh` itself sends no telemetry.
 - **Web searches go to Exa by default.** You can [choose another service](docs/GUIDE.md#web-search-and-pages).
 - **Sessions stay on your computer**, in `~/.memoryharness/projects/`, readable only by your user. They hold everything the model saw, secrets included.
@@ -188,11 +188,12 @@ The modes work the same on every lane. On `claude-cli` and `agy-cli`, `mh` runs 
 ```sh
 mh -p "Explain the failing test" < test.log
 git diff | mh -p "Review this change" --permission auto-read
-mh -p "Fix the lint errors" --permission yolo --json
+mh -p "Fix the lint errors" --json
 mh -p "Now add a test" --continue
 ```
 
-- Nobody can answer a permission question here, so the default mode denies edits and shell commands.
+- The default mode edits files and runs commands here too. Add `--permission auto-read` when the input comes from someone you do not trust.
+- Nobody can answer a permission question here, so whatever would ask is denied.
 - Piped input can be up to 1 MiB. `mh` waits for the pipe to close, so if your script leaves stdin open, add `< /dev/null`.
 - `-p` never falls back to `sim`. If no lane is ready, it fails.
 - With `--json`, every line is one JSON object with `"v": 1` and a `type`. The first is normally `session` and the last is `result`. If `mh` rejects the command line, it prints only an error on stderr.

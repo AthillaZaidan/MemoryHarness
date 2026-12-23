@@ -723,7 +723,7 @@ describe("terminal session", () => {
       streams.input.write("use tabs\r/stats\r");
       return calls("c1", "run_shell", { command: "sleep 0.1" });
     });
-    const done = runRepl({ projectRoot: root, homeDir: baseDir, createLane }, streams);
+    const done = runRepl({ projectRoot: root, homeDir: baseDir, permissionMode: "ask", createLane }, streams);
     await waitFor("sonnet 5.6 ❯ ");
     streams.input.write("go\r");
     await waitFor("May I run?");
@@ -748,7 +748,7 @@ describe("terminal session", () => {
   test("asks before an expensive switch unless a strategy is given", async () => {
     const { streams, waitFor, text } = terminal();
     const done = runRepl(
-      { projectRoot: root, homeDir: baseDir, createLane: mockLane, switchConfirmTokens: 0 },
+      { projectRoot: root, homeDir: baseDir, permissionMode: "ask", createLane: mockLane, switchConfirmTokens: 0 },
       streams,
     );
     await waitFor("sonnet 5.6 ❯ ");
@@ -773,6 +773,7 @@ test("commands without an argument open a menu", async () => {
       {
         projectRoot: root,
         homeDir: baseDir,
+        permissionMode: "ask",
         createLane: mockLane,
         findModels: async () => [
           { kind: "sim", modelId: "claude-sonnet-5-6" },
@@ -844,6 +845,7 @@ test("Ctrl-C aborts a waiting permission prompt without applying the edit", asyn
     {
       projectRoot: root,
       baseDir: path.join(baseDir, "home"),
+      permissionMode: "ask",
       createLane: scripted(() => steps.shift() ?? { stopReason: "end_turn", text: "resumed" }),
     },
     streams,

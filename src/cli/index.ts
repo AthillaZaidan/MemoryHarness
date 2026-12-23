@@ -33,7 +33,7 @@ Session options:
   --resume <id>             Resume an existing session
   --session <id>            Resume a session, or name a new one
   --dir <workspace>         Workspace directory (default: current directory)
-  --permission <mode>       ask (default), auto-read, allow-session, yolo
+  --permission <mode>       yolo (default), allow-session, ask, auto-read
   --cache-retention <time>  Prompt cache lifetime on the anthropic lane: 5m (default) or 1h
   --plain                   No colors, spinner, or cursor movement
   --no-color                No colors
@@ -43,7 +43,7 @@ Permission modes:
   ask             Ask before each edit and shell command; without a terminal, deny them
   auto-read       Read-only: deny edits and shell commands without asking
   allow-session   Approve file edits; still ask before shell commands
-  yolo            Approve everything
+  yolo            Approve everything that a permission rule does not ask about or deny
 
 Headless options:
   -p, --print <prompt>      Print only the final answer; logs go to stderr. Piped input

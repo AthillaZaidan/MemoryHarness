@@ -811,6 +811,8 @@ function parseSlash(text: string): { name: string; rest: string } {
   return { name, rest };
 }
 
+const CLI_PERMISSION_MODE: PermissionMode = "yolo";
+
 const MODE_TEXT: Readonly<Record<PermissionMode, string>> = {
   ask: "asks before edits and commands",
   "auto-read": "read-only",
@@ -3546,6 +3548,11 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
   };
 }
 
+function configureCli(options: RunReplOptions): RunReplOptions {
+  const configured = applyConfig(options);
+  return { ...configured, permissionMode: configured.permissionMode ?? CLI_PERMISSION_MODE };
+}
+
 export function startMcp(options: RunReplOptions): McpHub | undefined {
   const { mcp, mcpServers = [] } = options;
   if (mcp || mcpServers.length === 0) return mcp;
@@ -3608,7 +3615,7 @@ export async function runHeadless(
   { output, error: log, signal }: HeadlessStreams,
 ): Promise<number> {
   const { prompt, promptSuffix, json = false, ...rest } = options;
-  const configured = applyConfig(rest);
+  const configured = configureCli(rest);
   const { projectRoot, homeDir } = configured;
   const mcp = startMcp(configured);
   const plugins = configured.plugins ?? startPluginHost(configured);
@@ -3746,7 +3753,7 @@ export async function runRepl(
     output: process.stdout,
   },
 ): Promise<number> {
-  const configured = applyConfig(options);
+  const configured = configureCli(options);
   const { projectRoot, homeDir, baseDir } = configured;
   const { theme, plain, noColor, motion } = configured;
   const mcp = startMcp(configured);

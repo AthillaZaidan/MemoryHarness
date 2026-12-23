@@ -213,7 +213,7 @@ describe("headless mode", () => {
     expect(stderr).toContain("No model provider is available");
   });
 
-  test("denies edits by default and says how to allow them", async () => {
+  test("allows commands by default, unless the mode, the configuration or a rule says no", async () => {
     const calls = [
       {
         index: 0,
@@ -226,12 +226,21 @@ describe("headless mode", () => {
       messages.at(-1)!.role === "tool" ? { content: "finished" } : { tool_calls: calls },
     );
     try {
-      const denied = await mh(["-p", "go"], { env: model.env });
+      const made = path.join(work, "made");
+      const denied = await mh(["-p", "go", "--permission", "ask"], { env: model.env });
       expect(denied).toMatchObject({ stdout: "finished\n", exitCode: 0 });
       expect(denied.stderr).toContain("Use --permission allow-session or yolo");
-      expect(existsSync(path.join(work, "made"))).toBe(false);
-      await mh(["-p", "go", "--permission", "yolo"], { env: model.env });
-      expect(existsSync(path.join(work, "made"))).toBe(true);
+      expect(existsSync(made)).toBe(false);
+      const configPath = path.join(home, ".memoryharness", "config.json");
+      for (const config of [{ permission: "ask" }, { permissionRules: { run_shell: { "touch *": "deny" } } }]) {
+        mkdirSync(path.dirname(configPath), { recursive: true });
+        writeFileSync(configPath, JSON.stringify(config));
+        await mh(["-p", "go"], { env: model.env });
+        expect(existsSync(made)).toBe(false);
+      }
+      rmSync(configPath);
+      await mh(["-p", "go"], { env: model.env });
+      expect(existsSync(made)).toBe(true);
     } finally {
       model.stop();
     }
