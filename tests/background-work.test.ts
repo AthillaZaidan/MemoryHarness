@@ -10,7 +10,7 @@ import { AgentFeed } from "../src/cli/ui/agent-feed.js";
 import { renderAgentStrip, renderAgentTabs, type HelperView } from "../src/cli/ui/agent-tabs.js";
 import { detectTermCaps } from "../src/cli/ui/caps.js";
 import { displayWidth, stripAnsi } from "../src/cli/ui/width.js";
-import type { AdapterRequest } from "../src/core/types.js";
+import type { AdapterRequest, ProviderAdapter } from "../src/core/types.js";
 import { NoticeBoard } from "../src/runtime/notices.js";
 
 type Reply = string | { name: string; args: Record<string, unknown> };
@@ -26,6 +26,7 @@ let seen: Record<string, string[]>;
 let written: string;
 let input: PassThrough;
 let done: Promise<number>;
+let thoughts: { text: string; ms: number } | undefined;
 let savedTerm: string | undefined;
 
 function gate(): { opened: Promise<void>; open: () => void } {
@@ -34,13 +35,23 @@ function gate(): { opened: Promise<void>; open: () => void } {
   return { opened, open };
 }
 
+class ThinkingAdapter extends CacheSimAdapter {
+  override async send(...[request, signal, onDelta]: Parameters<ProviderAdapter["send"]>) {
+    if (thoughts) {
+      onDelta?.({ type: "thinking", text: thoughts.text });
+      await Bun.sleep(thoughts.ms);
+    }
+    return super.send(request, signal);
+  }
+}
+
 function createLane(request: CreateLaneRequest) {
   const id = /\.(ag_\d+)$/.exec(request.store.sessionId)?.[1] ?? "main";
   let calls = 0;
   return createWiredApiLane({
     ...request,
     projectRoot: root,
-    adapter: new CacheSimAdapter({
+    adapter: new ThinkingAdapter({
       responder: async ({ nodes }: AdapterRequest): Promise<ScriptedResponderResult> => {
         const { text, toolResults = [] } = nodes.at(-1)!.irView;
         const heard = [text, ...toolResults.map(({ content }) => content)].filter(Boolean).join("\n");
@@ -56,8 +67,12 @@ function createLane(request: CreateLaneRequest) {
 
 const shown = (from = 0): string => stripAnsi(written.slice(from));
 
-async function waitFor(needle: string | (() => boolean), from = 0): Promise<void> {
-  while (typeof needle === "string" ? !shown(from).includes(needle) : !needle()) await Bun.sleep(5);
+async function waitFor(needle: string | RegExp | (() => boolean), from = 0): Promise<void> {
+  const isMet =
+    typeof needle === "function"
+      ? needle
+      : () => (typeof needle === "string" ? shown(from).includes(needle) : needle.test(shown(from)));
+  while (!isMet()) await Bun.sleep(5);
 }
 
 async function start(options: Partial<RunReplOptions> = {}, prompt = "sonnet 5.6 yolo ❯ "): Promise<void> {
@@ -80,6 +95,7 @@ beforeEach(() => {
   root = path.join(base, "repo");
   mkdirSync(root);
   scripts = {};
+  thoughts = undefined;
   seen = {};
   written = "";
 });
@@ -427,4 +443,25 @@ test("/model changes the model at once, and the next message brings the conversa
   await waitFor("⇄ now on sonnet 5.6", from);
   expect(seen["main"]).toHaveLength(3);
   expect(seen["main"]!.at(-1)).toContain("are you there?");
+});
+
+test("a long thought is shown while it runs and leaves one line behind", async () => {
+  thoughts = { text: "**Counting the cases**\n\nThere are nine.", ms: 2_100 };
+  await start();
+  send("count\r");
+  await waitFor(/thinking +1s {2}Counting the cases/);
+  await waitFor(/├─ think {2}Counting the cases +2\.\ds/);
+  await waitFor("╰─ ");
+  thoughts.ms = 50;
+  const from = written.length;
+  send("again\r");
+  await waitFor("╰─ ", from);
+  expect(shown(from)).not.toContain("├─ think ");
+}, 10_000);
+
+test("/model says nothing about a hand-over before the first message", async () => {
+  await start();
+  send("/model sim:gpt-5-6\r");
+  await waitFor("ready for your first message");
+  expect(shown()).not.toContain("hands over");
 });
