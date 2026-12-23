@@ -417,7 +417,7 @@ export interface Lane {
 A switch must succeed even when the outgoing model is unavailable or rate-limited. `CapsuleCompiler` compiles strictly from `turn_event`, `branch_close`, `artifact_register`, and `snapshot_record`:
 
 - **`compileCapsule()`** (~2k–4k tokens, saved as `outputs/cap_N.txt` with `kind: "capsule"`):
-  1. Verbatim user constraints & active objective.
+  1. Verbatim user constraints & active objective. Then the final answer of each earlier turn, newest first within 12,000 characters. When some do not fit, the whole conversation is stored as an artifact and listed for recall. The greeting after a handoff is left out, so a chain of switches still carries the last real answer.
   2. Recent fold summaries (`findings`, `rejected`, `evidence`, `openQuestions`).
   3. Negative memory ledger (`discard` reasons).
   4. Workspace state (files changed since target lane's `lastSeenSeq` + diff ref).
