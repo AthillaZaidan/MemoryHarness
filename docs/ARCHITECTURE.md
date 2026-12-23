@@ -431,6 +431,7 @@ A switch must succeed even when the outgoing model is unavailable or rate-limite
 
 - **Between-turn boundary only:** Switching or borrowing is rejected while a `tool_use` is pending.
 - **Switch Cost Guard:** Before switching, `LaneManager` prints a single-line estimate comparing raw transcript tokens vs capsule/delta tokens, `targetLane.warmth()`, and chosen return strategy, allowing user override.
+- **Interactive borrow:** In a terminal, `/borrow` does not change lanes. It starts a user-led agent with a capsule, so the primary lane stays free and its cache stays untouched. The `A → B → A` transfer below serves piped sessions and the SDK.
 - **Settled sessions:** When the last turn ended normally, `/model` tells the new model that the work is finished and that it must wait. Only an interrupted or failed turn is continued.
 - **`lastSeenSeq` safety:** `targetLane.lastSeenSeq` updates (via persisted `lane_update`) **only after** `targetLane` accepts the turn and emits `turn_end`.
 - **Return policy** (configurable thresholds, user-overridable):
@@ -557,6 +558,9 @@ runRepl / runHeadless / createHarness        one per process: McpHub, PluginHost
 | Undo | `core/turn-history.ts`, `core/snapshot.ts` | The ledger stays append-only: `rewind` records move the head. A file that changed after the turn is never overwritten |
 | Background commands | `runtime/background-shells.ts` | Each runs in its own process group and is stopped with the session. The end arrives as a notice through `runtime/notices.ts` |
 | Agents | `runtime/agents.ts`, `cli/agent-host.ts` | Each has its own store, lane and runtime, at most two levels deep. Permissions are shared with the main agent; an agent file can only narrow them |
+| User-led agents | `runtime/agents.ts`, `cli/repl.ts` | `/borrow`, or a message from the agent tabs. The notice is quiet: the user sees the answer at once, and the model gets it with the next message or step, never through a turn of its own. An agent can read the `outputs/` and `branches/` files of the main session, and nothing else there |
+| Agent tabs | `cli/agent-tabs.ts`, `cli/ui/agent-tabs.ts`, `cli/ui/agent-feed.ts` | A view on the alternate screen that never stops the work behind it. The screen is held while it is open. A prompt closes it, and it opens again afterwards |
+| Waiting | `runtime/notices.ts`, `cli/input.ts` | Nothing may hold the prompt that does not need the lane for itself. `hurry` ends the waits of the main agent when the user types, or presses Ctrl-B. A command marked `isInstant` runs during a turn, between two texts; it must not touch the lane |
 | Code Mode | `runtime/code-mode.ts`, `runtime/code-runner.ts` | The script runs in `node --permission` without file, process or worker access. Every call goes through the same `ToolSet`, hooks and permissions as a direct call |
 | Web | `web/` | Fetched text is data, never instructions. Permission is given per site, and a redirect to another site asks again |
 | Skills, commands, agent files | `customize/` | Project files win over personal ones, and `.memoryharness` over `.agents` and `.claude`. Skill descriptions share a fixed budget in the prompt |
