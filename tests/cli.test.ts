@@ -164,6 +164,20 @@ afterEach(async () => {
 });
 
 describe("arguments", () => {
+  test("parses behavior runs, and wants a lane and a spending limit where money is spent", () => {
+    expect(parseCliArgs(["behavior", "--lane", "claude-cli", "--cases", "undo", "--samples", "3"])).toMatchObject({
+      command: "behavior",
+      lane: "claude-cli",
+      cases: "undo",
+      samples: 3,
+      json: false,
+    });
+    expect(parseCliArgs(["behavior", "--lane", "openai", "--max-spend-usd", "0.5"])).toMatchObject({ maxSpendUsd: 0.5 });
+    for (const invalid of [[], ["--lane", "openai"], ["--lane", "claude-cli", "--samples", "0"]]) {
+      expect(() => parseCliArgs(["behavior", ...invalid])).toThrow(CliUsageError);
+    }
+  });
+
   test("parses sessions and bench runs", () => {
     expect(parseCliArgs([])).toEqual({ command: "repl", dir: process.cwd() });
     expect(

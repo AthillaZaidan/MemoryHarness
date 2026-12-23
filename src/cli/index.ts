@@ -20,6 +20,9 @@ Usage:
   mh plugins [trust]           List plugins, or approve the ones in this repository
   mh doctor                    Check the runtime, configuration, and model access
   mh bench [--scenarios S1,S2] [--arms A,B1,B2,B3] [--no-conformance] [--json]
+  mh behavior --lane <lane> [--model <id>] [--cases undo,cost] [--samples <n>]
+              [--max-spend-usd <n>] [--json]
+                               Ask a real model and check which tools it picks
   mh --help | --version
 
 Session options:
@@ -125,6 +128,16 @@ const BENCH_OPTIONS = {
   json: { type: "boolean" },
 } as const;
 
+const BEHAVIOR_OPTIONS = {
+  ...HELP_OPTION,
+  lane: { type: "string" },
+  model: { type: "string" },
+  cases: { type: "string" },
+  samples: { type: "string" },
+  "max-spend-usd": { type: "string" },
+  json: { type: "boolean" },
+} as const;
+
 export class CliUsageError extends Error {
   constructor(message: string) {
     super(message);
@@ -160,6 +173,15 @@ export type CliCommand =
       scenarios?: string;
       arms?: string;
       includeConformance: boolean;
+      json: boolean;
+    }
+  | {
+      command: "behavior";
+      lane: string;
+      modelId?: string;
+      cases?: string;
+      samples: number;
+      maxSpendUsd?: number;
       json: boolean;
     }
   | ({ command: "doctor" } & DisplayOptions)
@@ -231,6 +253,32 @@ function pickValue<T extends string>(
   return chooseFrom(option, value === undefined ? undefined : [value], known)?.[0];
 }
 
+function readPositive(option: string, value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (Number.isFinite(number) && number > 0) return number;
+  throw new CliUsageError(`--${option} needs a number above 0`);
+}
+
+function parseBehaviorArgs(args: string[]): CliCommand {
+  const values = parseOptions(args, BEHAVIOR_OPTIONS);
+  if (values.help) return { command: "help" };
+  if (!values.lane) throw new CliUsageError("mh behavior needs --lane, because it sends prompts to a real model");
+  const maxSpendUsd = readPositive("max-spend-usd", values["max-spend-usd"]);
+  if (!values.lane.endsWith("-cli") && maxSpendUsd === undefined) {
+    throw new CliUsageError(`mh behavior on ${values.lane} needs --max-spend-usd`);
+  }
+  return {
+    command: "behavior",
+    lane: values.lane,
+    modelId: values.model,
+    cases: values.cases,
+    samples: Math.ceil(readPositive("samples", values.samples) ?? 1),
+    maxSpendUsd,
+    json: values.json ?? false,
+  };
+}
+
 export function parseCliArgs(argv: readonly string[]): CliCommand {
   if (argv[0] === "bench") {
     const values = parseOptions(argv.slice(1), BENCH_OPTIONS);
@@ -244,6 +292,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     };
   }
   const first = argv[0];
+  if (first === "behavior") return parseBehaviorArgs(argv.slice(1));
   if (first === "mcp") return parseMcpArgs(argv.slice(1));
   if (first === "plugins") {
     const isTrust = argv[1] === "trust";
@@ -363,6 +412,36 @@ async function runBench(
   } catch (error) {
     if (interrupted.signal.aborted) return 130;
     throw error;
+  } finally {
+    process.off("SIGINT", onInterrupt);
+  }
+}
+
+async function runBehavior(
+  { lane, modelId, cases, samples, maxSpendUsd, json }: Extract<CliCommand, { command: "behavior" }>,
+  output: NodeJS.WritableStream,
+): Promise<number> {
+  const { DEFAULT_MODELS, isLaneKind, LANE_KINDS, parseList } = await import("./repl.js");
+  const { BEHAVIOR_CASES } = await import("../eval/behavior-cases.js");
+  const { renderBehaviorReport, runBehaviorSuite } = await import("../eval/behavior.js");
+  if (!isLaneKind(lane)) throw new CliUsageError(`Unknown lane "${lane}". Use ${LANE_KINDS.join(", ")}.`);
+  const known = BEHAVIOR_CASES.map(({ id }) => id);
+  const wanted = chooseFrom("cases", cases === undefined ? undefined : parseList(cases), known) ?? known;
+  const interrupted = new AbortController();
+  const onInterrupt = (): void => interrupted.abort();
+  process.once("SIGINT", onInterrupt);
+  try {
+    const report = await runBehaviorSuite({
+      cases: BEHAVIOR_CASES.filter(({ id }) => wanted.includes(id)),
+      lane,
+      modelId: modelId ?? DEFAULT_MODELS[lane],
+      samples,
+      maxSpendUsd,
+      signal: interrupted.signal,
+    });
+    output.write(json ? `${JSON.stringify(report, null, 2)}\n` : `${renderBehaviorReport(report)}\n`);
+    if (interrupted.signal.aborted) return 130;
+    return report.passed ? 0 : 1;
   } finally {
     process.off("SIGINT", onInterrupt);
   }
@@ -531,6 +610,8 @@ async function dispatch(
   switch (command.command) {
     case "bench":
       return runBench(command, streams.output);
+    case "behavior":
+      return runBehavior(command, streams.output);
     case "mcp":
       return runMcp(command, streams);
     case "plugins": {
