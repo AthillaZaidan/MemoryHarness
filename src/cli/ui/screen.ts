@@ -16,9 +16,14 @@ export interface InlineScreenOptions {
   caps: TermCaps;
   now?: () => number;
   every?: (callback: () => void, intervalMs: number) => () => void;
+  frames?: readonly string[];
+  showsElapsed?: boolean;
 }
 
 export const STATUS_INTERVAL_MS = 100;
+
+export const SAP_FRAMES = ["╷", "│", "╽", "┃", "╿", "│", "╵", " "] as const;
+const SHOWN_ELAPSED_MS = 3_000;
 
 const BEGIN_SYNC = "\x1b[?2026h";
 const END_SYNC = "\x1b[?2026l";
@@ -38,7 +43,10 @@ export class InlineScreen implements Screen {
   private readonly output: InlineScreenOptions["output"];
   private readonly now: () => number;
   private readonly every: NonNullable<InlineScreenOptions["every"]>;
+  private readonly frames: readonly string[];
+  private readonly showsElapsed: boolean;
   private status: string | undefined;
+  private statusSince = 0;
   private isStatusVisible = false;
   private isAtLineStart = true;
   private isClosed = false;
@@ -52,6 +60,8 @@ export class InlineScreen implements Screen {
     this.caps = options.caps;
     this.now = options.now ?? Date.now;
     this.every = options.every ?? startInterval;
+    this.frames = options.frames ?? (options.caps.unicode ? UNICODE_FRAMES : ASCII_FRAMES);
+    this.showsElapsed = options.showsElapsed ?? false;
   }
 
   commit(text: string): void {
@@ -72,6 +82,7 @@ export class InlineScreen implements Screen {
       this.clearStatus();
       return;
     }
+    if (next !== this.status) this.statusSince = this.now();
     this.status = next;
     this.stopSpinner ??= this.every(() => this.tick(), STATUS_INTERVAL_MS);
     if (this.now() - this.lastPaintAt >= STATUS_INTERVAL_MS) this.paint();
@@ -121,10 +132,11 @@ export class InlineScreen implements Screen {
 
   private renderStatus(): string {
     if (this.status === undefined || !this.isAtLineStart || this.held) return "";
-    const frames = this.caps.unicode ? UNICODE_FRAMES : ASCII_FRAMES;
-    const spinner = frames[this.frame % frames.length]!;
+    const spinner = this.frames[this.frame % this.frames.length]!;
+    const elapsedMs = this.now() - this.statusSince;
+    const isSlow = this.showsElapsed && elapsedMs >= SHOWN_ELAPSED_MS;
     const text = truncateWidth(
-      this.status,
+      isSlow ? `${this.status}  ${Math.floor(elapsedMs / 1_000)}s` : this.status,
       this.caps.columns - 3,
       this.caps.unicode ? "…" : "...",
     );
