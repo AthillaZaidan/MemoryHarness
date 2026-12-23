@@ -284,6 +284,15 @@ describe("in a session", () => {
     expect(requests).toEqual([]);
   });
 
+  test("keeps the built-in prompt and tools small", async () => {
+    await open();
+    await session.handleLine("hi");
+    const { systemPrompt, tools } = requests[0]!;
+    expect(tools.map(({ name }) => name)).toContain("agent");
+    expect(systemPrompt.length).toBeLessThan(4_500);
+    expect(JSON.stringify(tools).length).toBeLessThan(10_500);
+  });
+
   test("starts a skill by name and lists it", async () => {
     put(root, ".agents/skills/review/SKILL.md", skillFile("review", "Review code", "Be strict."));
     put(root, ".memoryharness/commands/help.md", "shadowed");
