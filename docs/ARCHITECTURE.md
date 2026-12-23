@@ -16,6 +16,8 @@
 3. **Oversized Tool Output Bloat:** Unbounded command logs, grep dumps, and large JSON payloads rapidly saturate the context window. Editing them retroactively busts KV-Cache; truncating them destructively loses root-cause errors (such as mid-log failures).
 4. **Multi-Model Switch Penalties:** KV-Cache is physically isolated per model and provider. Switching models mid-session (same-provider or cross-provider) typically triggers a raw 100k+ token transcript dump, and borrowing a stronger model temporarily corrupts or expires the primary model's warm cache.
 
+Sections 1 to 10 are the original v1 design. What was added on top of it, including some items marked as deferred below, is in [section 11](#11-session-features).
+
 ### In Scope (v1) vs Deferred (v2+)
 
 | Area | In Scope (v1) | Deferred (v2+) |
@@ -506,3 +508,37 @@ Build `src/cli/index.ts` exposing interactive REPL commands:
 - `/switch <model|lane>`, `/borrow <model|lane> <task>`
 - `/stats` (live cache hit %, effective cost USD, avoidable misses, `lane.warmth()`)
 - `/bench [suite]`, `/help`, `/exit`
+
+---
+
+## 11. Session Features
+
+How the features in the [user guide](GUIDE.md) are built, and the rules that a change to them must keep.
+
+```text
+runRepl / runHeadless / createHarness        one per process: McpHub, PluginHost
+        |
+        v
+   ReplSession                               one per session: permissions, undo history
+        |
+        v
+   HarnessRuntime   (src/runtime/)           one per agent: tools, system prompt, notices
+        |
+        v
+   ApiLane + ToolSet                         one per lane: context tree, tool calls
+```
+
+| Area | Where | Rule |
+| :--- | :--- | :--- |
+| Tool list | `api-lane/toolset.ts`, `runtime/harness-runtime.ts` | The list is part of the cached prefix. It is settled in `prepare()` before the first turn, and a change to a description waits until the lane is cold |
+| System prompt | `runtime/system-prompt.ts` | Guidance appears only for tools that exist. It says when to use a direct call, a script, a branch, an agent, or a background command |
+| Permission rules | `core/permission-rules.ts`, `core/permission-policy.ts` | Any deny wins, then a saved approval, then ask. A workspace rule never grants. Shell commands are split and each part is checked |
+| Undo | `core/turn-history.ts`, `core/snapshot.ts` | The ledger stays append-only: `rewind` records move the head. A file that changed after the turn is never overwritten |
+| Background commands | `runtime/background-shells.ts` | Each runs in its own process group and is stopped with the session. The end arrives as a notice through `runtime/notices.ts` |
+| Agents | `runtime/agents.ts`, `cli/agent-host.ts` | Each has its own store, lane and runtime, at most two levels deep. Permissions are shared with the main agent; an agent file can only narrow them |
+| Code Mode | `runtime/code-mode.ts`, `runtime/code-runner.ts` | The script runs in `node --permission` without file, process or worker access. Every call goes through the same `ToolSet`, hooks and permissions as a direct call |
+| Web | `web/` | Fetched text is data, never instructions. Permission is given per site, and a redirect to another site asks again |
+| Skills, commands, agent files | `customize/` | Project files win over personal ones, and `.memoryharness` over `.agents` and `.claude`. Skill descriptions share a fixed budget in the prompt |
+| MCP | `mcp/` | One hub per process. A workspace server starts only when its fingerprint is approved in `core/project-trust.ts`. OAuth tokens are stored per server URL, readable only by the user |
+| Plugins | `plugins/` | Same approval, with a hash of the whole folder. A failing hook is reported and does not end the session |
+| Credentials | `core/credentials.ts`, `cli/login.ts` | Environment first, then `auth.json`. Saved keys are never written to `process.env`, so child processes do not receive them |
