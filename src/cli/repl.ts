@@ -33,6 +33,7 @@ import {
 } from "../core/permission-policy.js";
 import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
+import { KeyStore } from "../core/credentials.js";
 import { ProjectGrants } from "../core/project-grants.js";
 import { FileSessionStore, resolveSessionDir } from "../core/session-store.js";
 import { loadPricingTable } from "../core/telemetry.js";
@@ -92,10 +93,12 @@ import {
   renderMcpTools,
   signInFromTerminal,
 } from "./mcp-commands.js";
+import { login, logout, type LoginTools } from "./login.js";
 import { expandMentions } from "./mentions.js";
 import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
 import { promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
+import { readSecret } from "./secret-input.js";
 import { listSessions, renderSessionList } from "./sessions.js";
 import { detectTermCaps, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
 import { renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
@@ -167,6 +170,7 @@ export type CreateLane = (request: CreateLaneRequest) => Lane;
 export interface ReplIo {
   write(text: string): void;
   ask(question: string, signal?: AbortSignal): Promise<string | undefined>;
+  askSecret?(question: string): Promise<string | undefined>;
   input?: InputController;
   caps?: TermCaps;
   isHeadless?: boolean;
@@ -1064,6 +1068,21 @@ export class ReplSession {
         run: (rest) => this.manageTasks(rest),
       },
       {
+        name: "login",
+        usage: "/login [account]",
+        summary: "Sign in to Claude or Google, or save an API key",
+        run: (rest) => this.signIn(rest.trim() || undefined),
+      },
+      {
+        name: "logout",
+        usage: "/logout <account>",
+        summary: "Sign out, or remove a saved API key",
+        run: async (rest) => {
+          if (!rest.trim()) throw new Error("Usage: /logout <account>");
+          await logout(rest, this.loginTools);
+        },
+      },
+      {
         name: "mcp",
         usage: "/mcp [trust|login|logout|restart|tools <name>]",
         summary: "Show the MCP servers, approve them, or sign in to them",
@@ -1172,8 +1191,7 @@ export class ReplSession {
     const pending = new AbortController();
     this.turn = pending;
     try {
-      const answer = await this.withPrompt(() => this.io.ask(question, pending.signal));
-      return /^y(es)?$/i.test(answer?.trim() ?? "");
+      return await this.withPrompt(() => this.io.ask(question, pending.signal));
     } finally {
       this.turn = undefined;
     }
@@ -2028,8 +2046,8 @@ function describeDetection({ kind, modelId, reason, available, baseUrl }: Detect
   if (kind === "sim" && reason === "no model provider was found") {
     return [
       "No model provider was found, so this session uses the offline sim lane. To reach a real model:",
-      "  - set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY",
-      "  - or sign in with claude or agy",
+      "  - type /login to sign in or to save an API key",
+      "  - or set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY",
       "  - or start Ollama with a chat model",
       "Run mh doctor to check each one.",
     ].join("\n");
@@ -2264,7 +2282,13 @@ export async function runRepl(
       sessionIds: () => listSessions({ projectRoot, baseDir }).map(({ sessionId }) => sessionId),
     }),
   });
-  const io: ReplIo = { write, ask: (question, signal) => input.ask(question, signal), input, caps };
+  const io: ReplIo = {
+    write,
+    ask: (question, signal) => input.ask(question, signal),
+    askSecret: (question) => input.handOver(() => readSecret(question, { input: source, output })),
+    input,
+    caps,
+  };
   const open = (change: SessionChange = {}): Promise<ReplSession> =>
     ReplSession.open({
       ...configured,
