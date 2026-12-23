@@ -136,6 +136,7 @@ import {
   renderTypedAhead,
   Trunk,
   type LiveWork,
+  summarizeThought,
   shortenPath,
   type TrunkBannerState,
   type TrunkFrame,
@@ -187,6 +188,9 @@ const SLOW_COMMAND_MS = 2_000;
 const MAX_TASK_TITLE = 100;
 const WATCH_HINT = "ctrl-t to watch";
 const STEP_REVEAL_MS = 260;
+const SHOWN_THOUGHT_MS = 2_000;
+const MAX_THOUGHT_CHARS = 4_000;
+const THOUGHT_ENDS: ReadonlySet<LaneEvent["type"]> = new Set(["text", "text_delta", "tool_call"]);
 const FOOTER_REVEAL_MS = 420;
 const LIST_REVEAL_MS = 380;
 const BANNER_MS = 1_100;
@@ -467,6 +471,7 @@ class TurnView {
   private readonly running = new Map<string, { name: string; target: string; startedAt: number }>();
   private readonly waits = new Map<string, number>();
   private phase = "waiting";
+  private thought = "";
   private readonly deferred: (() => void)[] = [];
   waitedMs = 0;
   private since = Date.now();
@@ -483,6 +488,7 @@ class TurnView {
           phase: this.phase,
           since: this.since,
           now: Date.now(),
+          thought: summarizeThought(this.thought),
           tools: [...this.running.values()],
           agents: listAgents(),
         },
@@ -515,15 +521,23 @@ class TurnView {
   setPhase(phase: string): void {
     if (!this.trunk || !this.screen.setLive) return this.screen.setStatus(phase);
     if (phase === this.phase) return;
+    const thoughtMs = this.phase === "thinking" ? Date.now() - this.since : 0;
+    const thought = summarizeThought(this.thought);
     this.phase = phase;
     this.since = Date.now();
+    this.thought = "";
+    if (thoughtMs >= SHOWN_THOUGHT_MS) this.grow(this.trunk.thought(thoughtMs, thought), this.trunk.hue);
   }
 
   show(event: LaneEvent): void {
     if (event.type !== "text_delta" && event.type !== "text") this.closeText();
+    if (this.phase === "thinking" && THOUGHT_ENDS.has(event.type)) this.setPhase("waiting");
     switch (event.type) {
       case "status":
         this.showStatus(event);
+        return;
+      case "thinking_delta":
+        this.thought = (this.thought + event.text).slice(-MAX_THOUGHT_CHARS);
         return;
       case "text_delta":
         this.streamText(event);
