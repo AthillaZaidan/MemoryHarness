@@ -19,6 +19,8 @@ interface ScriptedRepl {
   thoughts?: { text: string; ms: number };
 }
 
+export const scriptedRoot = (): string => root;
+
 export const repl: ScriptedRepl = { scripts: {}, seen: {}, written: "" };
 
 let base: string;

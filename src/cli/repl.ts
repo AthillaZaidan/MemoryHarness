@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { AnthropicAdapter } from "../api-lane/adapters/anthropic.js";
 import { PROVIDER_PROFILES } from "../api-lane/adapters/cache-sim-engine.js";
@@ -18,6 +18,7 @@ import {
   type SessionServices,
 } from "../api-lane/factory.js";
 import { interceptToolOutputs } from "../api-lane/output-interceptor.js";
+import { ToolArgumentError } from "../api-lane/toolset.js";
 import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
 import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
@@ -61,6 +62,7 @@ import {
 import { executeUnfold } from "../core/unfold.js";
 import { MAIN_AGENT_ID, type AgentManager, type AgentView } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
+import type { PlannedChange, SessionControl, SessionReportName } from "../runtime/session-tool.js";
 import { describeElapsed } from "../runtime/background-shells.js";
 import { describeNotice, type BackgroundNotice } from "../runtime/notices.js";
 import type { AskUser } from "../runtime/question.js";
@@ -188,6 +190,9 @@ const REF_KINDS: Readonly<Record<string, string>> = {
   ep: "earlier conversation",
 };
 const MODEL_LIST_TTL_MS = 300_000;
+const REPORT_CAPS: TermCaps = { ...detectTermCaps({ stream: {}, plain: true }), columns: 1_000 };
+const ACCOUNTLESS_LANES: ReadonlySet<LaneKind> = new Set(["sim", "ollama"]);
+const MAX_PLANNED_TURNS = 20;
 const SLOW_COMMAND_MS = 2_000;
 const MAX_TASK_TITLE = 100;
 const WATCH_HINT = "ctrl-t to open";
@@ -267,6 +272,11 @@ export type SessionChange = Pick<
   ReplSessionOptions,
   "sessionId" | "lane" | "modelId" | "endpoint"
 >;
+type RewindDirection = "undo" | "redo";
+type PlannedStep =
+  | { line: string; rewinds?: RewindDirection; skipsLast?: boolean }
+  | { input: LaneTurnInput; done: readonly string[]; undone: string[] };
+
 export type CommandOutcome = "continue" | "exit" | SessionChange;
 export type InterruptOutcome = "aborted" | "busy" | "idle";
 
@@ -351,6 +361,22 @@ export function resolveReadyTarget(
   if (text.includes(":") || !sibling || ready.includes(target.kind) || !ready.includes(sibling)) return target;
   const isDefault = target.modelId === DEFAULT_MODELS[target.kind];
   return { kind: sibling, modelId: isDefault ? DEFAULT_MODELS[sibling] : target.modelId };
+}
+
+function readTurnCount(argument: string): number {
+  const count = argument === "" ? 1 : Number(argument);
+  if (Number.isInteger(count) && count >= 1 && count <= MAX_PLANNED_TURNS) return count;
+  throw new ToolArgumentError(`argument must be a number of turns from 1 to ${MAX_PLANNED_TURNS}`);
+}
+
+function continueRequest({
+  input,
+  done,
+  undone,
+}: Extract<PlannedStep, { input: LaneTurnInput }>): LaneTurnInput & { typed: string } {
+  const past = undone.length > 0 ? ` These earlier requests were undone, with their files:\n${undone.join("\n")}\n` : "";
+  const text = `${HARNESS_TEXT_PREFIX}${done.join(", ")} already ran for the message below.${past} Do only the rest of it, without the session tool.\n\n${input.text}`;
+  return { ...input, typed: input.typed ?? input.text, text };
 }
 
 export async function findOllamaModel(target: LaneTarget): Promise<LaneTarget> {
@@ -820,6 +846,8 @@ export class ReplSession {
   private isStarted = false;
   private isSteerable = false;
   private readonly sideContext: string[] = [];
+  private planned: PlannedStep[] = [];
+  private request: LaneTurnInput | undefined;
   private readonly feeds = new Map<string, AgentFeed>();
   private readonly arrivals: (() => void)[] = [];
   private readonly shownNotices = new WeakSet<BackgroundNotice>();
@@ -893,6 +921,7 @@ export class ReplSession {
       search: options.search,
       mcp: options.mcp,
       plugins: options.plugins,
+      sessionControl: options.io.isHeadless ? undefined : this.createSessionControl(),
       askUser: options.io.isHeadless
         ? options.onQuestion
         : (questions, signal) =>
@@ -1170,9 +1199,57 @@ export class ReplSession {
     }
   }
 
+  get hasPlanned(): boolean {
+    return this.planned.length > 0;
+  }
+
+  takeOverPlan(from: ReplSession): void {
+    this.planned = from.planned.splice(0);
+  }
+
+  async runPlanned(): Promise<CommandOutcome> {
+    const step = this.planned.shift()!;
+    if ("input" in step) {
+      this.print(style(this.screen.caps, "muted", "Continuing with the rest of your message."));
+      const input = continueRequest(step);
+      return this.perform(input.typed, async () => {
+        await this.runPrompt(input);
+        return "continue";
+      });
+    }
+    const { line, rewinds, skipsLast } = step;
+    this.screen.commit(`${this.prompt}${sanitizeText(line)}`);
+    if (!rewinds) return this.handleLine(line);
+    return this.perform(line, async () => {
+      await this.rewind(rewinds, { isPlanned: true, skipsLast });
+      return "continue";
+    });
+  }
+
   async handleLine(line: string): Promise<CommandOutcome> {
     const text = line.trim();
-    if (!text) return "continue";
+    return text ? this.perform(text, () => this.runLine(text)) : "continue";
+  }
+
+  private async runLine(text: string): Promise<CommandOutcome> {
+    if (text.startsWith("!")) {
+      await this.runShellCommand(text.slice(1).trim());
+      return "continue";
+    }
+    if (!text.startsWith("/")) {
+      await this.runPrompt(await this.readInput(text));
+      return "continue";
+    }
+    const { name, rest } = parseSlash(text);
+    const command = this.findCommand(name);
+    if (command) return (await command.run(rest)) ?? "continue";
+    const input = await this.expandSlash(text);
+    if (!input) throw new Error(`Unknown command /${name}. Type /help for the list.`);
+    if (input.text.trim()) await this.runPrompt(input);
+    return "continue";
+  }
+
+  private async perform(text: string, run: () => Promise<CommandOutcome>): Promise<CommandOutcome> {
     if (this.busy) throw new Error("A command is already running");
     this.busy = true;
     if (LEAVES_WINDOW.test(text)) await this.leaveWindow();
@@ -1180,22 +1257,9 @@ export class ReplSession {
     feed.say(text);
     if (/^[/!]/.test(text)) this.mirror = feed;
     try {
-      if (text.startsWith("!")) {
-        await this.runShellCommand(text.slice(1).trim());
-        return "continue";
-      }
-      if (!text.startsWith("/")) {
-        await this.runPrompt(await this.readInput(text));
-        return "continue";
-      }
-      const { name, rest } = parseSlash(text);
-      const command = this.findCommand(name);
-      if (command) return (await command.run(rest)) ?? "continue";
-      const input = await this.expandSlash(text);
-      if (!input) throw new Error(`Unknown command /${name}. Type /help for the list.`);
-      if (input.text.trim()) await this.runPrompt(input);
-      return "continue";
+      return await run();
     } catch (error) {
+      this.planned = [];
       this.printError(error);
       return "continue";
     } finally {
@@ -1354,6 +1418,7 @@ export class ReplSession {
 
   private takeSteering(): string[] {
     const lines = this.isSteerable ? (this.io.input?.takeQueuedLines() ?? []) : [];
+    if (lines.length > 0) this.request = { text: lines.join("\n") };
     for (const line of lines) {
       this.feedOf(MAIN_AGENT_ID).say(line);
       this.print(
@@ -2143,11 +2208,14 @@ export class ReplSession {
     if (choice && choice !== `mode ${mode}`) await this.managePermissions(choice);
   }
 
-  private compact(rest: string): void | Promise<void> {
+  private requireCompactable(): ApiLane {
     const lane = this.activeLane;
-    if (!(lane instanceof ApiLane)) {
-      throw new Error(`/compact cannot run on ${lane.id}: its vendor CLI manages the transcript.`);
-    }
+    if (lane instanceof ApiLane) return lane;
+    throw new Error(`/compact cannot run on ${lane.id}: its vendor CLI manages the transcript.`);
+  }
+
+  private compact(rest: string): void | Promise<void> {
+    const lane = this.requireCompactable();
     this.screen.setStatus("compacting");
     return lane
       .compactNow(rest.trim() || undefined)
@@ -2161,13 +2229,108 @@ export class ReplSession {
       .finally(() => this.screen.setStatus(undefined));
   }
 
-  private async rewind(direction: "undo" | "redo"): Promise<void> {
-    if (this.agents.hasRunning) {
-      throw new Error(
-        `Agents are still changing the workspace. Wait for them, or use /tasks stop all, before /${direction}.`,
-      );
+  private createSessionControl(): SessionControl {
+    return {
+      report: (name) => this.report(name),
+      check: (change) => this.checkChange(change),
+      plan: (change) => this.planChange(change),
+    };
+  }
+
+  private report(name: SessionReportName): string | Promise<string> {
+    const { projectRoot, baseDir, homeDir, mcp } = this.options;
+    const caps = REPORT_CAPS;
+    switch (name) {
+      case "stats":
+        return this.renderStats(1, caps);
+      case "tree":
+        return this.renderTree(caps);
+      case "sessions": {
+        const sessions = listSessions({ projectRoot, baseDir });
+        return `This session is ${this.store.sessionId}.\n${renderSessionList(sessions, { caps, now: this.clock.now() })}`;
+      }
+      case "permissions":
+        return this.renderPermissions();
+      case "mcp":
+        return renderMcpServers(mcp?.list() ?? [], caps);
+      case "doctor":
+        return runDoctor({ workspace: projectRoot, homeDir }).then((found) => renderDoctorReport(found, { caps }));
+      case "help":
+        return `The user can also ask for these in plain words: undo, redo, another model, cost, compact, a new or earlier session, export, setup problems, agents.\n\n${this.renderHelp(caps)}`;
     }
-    const result = await this.manager[direction]();
+  }
+
+  private checkChange({ name, argument }: PlannedChange): void {
+    switch (name) {
+      case "undo":
+      case "redo":
+        this.requireQuietWorkspace(name);
+        readTurnCount(argument);
+        return;
+      case "model":
+        return this.checkModel(argument);
+      case "compact":
+        this.requireCompactable();
+        return;
+      case "resume":
+        if (!argument) throw new ToolArgumentError("argument must be a session id; the action sessions lists them");
+        return this.requireOtherSession(argument);
+      case "export": {
+        const { projectRoot } = this.store;
+        const target = path.resolve(projectRoot, argument || ".");
+        const isInside = target === projectRoot || target.startsWith(projectRoot + path.sep);
+        if (!isInside) throw new ToolArgumentError("Only the user can export to a path outside the workspace");
+        if (argument && existsSync(target)) throw new ToolArgumentError(`${argument} exists already`);
+        return;
+      }
+      case "clear":
+        return;
+    }
+  }
+
+  private checkModel(name: string): void {
+    if (!name || /\s/.test(name)) throw new ToolArgumentError("argument must be one model name");
+    const ready = this.options.agentLanes ?? [];
+    const known = [...this.targets.values()];
+    const target = resolveReadyTarget(name, { known, active: this.targets.get(this.manager.activeKey!), ready });
+    const key = laneKey(target);
+    if (key === this.manager.activeKey) throw new Error(`${friendlyModel(target.modelId)} is already the model.`);
+    if (!this.targets.has(key) && !ACCOUNTLESS_LANES.has(target.kind) && !ready.includes(target.kind)) {
+      throw new Error(`${target.kind} is not set up. The user can add it with /login. Ready: ${ready.join(", ")}.`);
+    }
+  }
+
+  private planChange({ name, argument, continues }: PlannedChange): void {
+    const steps = this.planned.filter((step) => "line" in step);
+    if (name === "undo" || name === "redo") {
+      const isFirst = !steps.some(({ rewinds }) => rewinds);
+      const count = readTurnCount(argument);
+      for (let index = 0; index < count; index += 1) {
+        steps.push({ line: `/${name}`, rewinds: name, skipsLast: isFirst && index === 0 });
+      }
+    } else {
+      steps.push({ line: `/${name}${argument ? ` ${argument}` : ""}` });
+    }
+    const isContinued = continues || this.planned.some((step) => "input" in step);
+    this.planned = [...steps];
+    if (isContinued && this.request) {
+      this.planned.push({ input: this.request, done: steps.map(({ line }) => line), undone: [] });
+    }
+  }
+
+  private requireQuietWorkspace(direction: RewindDirection): void {
+    if (!this.agents.hasRunning) return;
+    throw new Error(
+      `Agents are still changing the workspace. Wait for them, or use /tasks stop all, before /${direction}.`,
+    );
+  }
+
+  private async rewind(
+    direction: RewindDirection,
+    { isPlanned = false, skipsLast = false }: { isPlanned?: boolean; skipsLast?: boolean } = {},
+  ): Promise<void> {
+    this.requireQuietWorkspace(direction);
+    const result = await this.manager[direction]({ skipsLast });
     if (!result) {
       throw new Error(
         direction === "undo"
@@ -2177,6 +2340,8 @@ export class ReplSession {
     }
     const { text, restored, skipped, hasUnknownChanges, filesError } = result;
     const { caps } = this.screen;
+    const rest = this.planned.find((step) => "input" in step);
+    if (direction === "undo") rest?.undone.unshift(text);
     this.feeds.delete(MAIN_AGENT_ID);
     this.mirror = this.feedOf(MAIN_AGENT_ID);
     const verb = direction === "undo" ? "Undid" : "Redid";
@@ -2194,7 +2359,10 @@ export class ReplSession {
     ];
     for (const warning of warnings) this.print(style(caps, "warning", warning));
     this.sideContext.length = 0;
-    if (direction === "undo" && this.isInteractive) this.io.input!.prefill(text);
+    if (direction === "undo" && isPlanned && !rest) {
+      this.sideContext.push(`The user had this earlier request undone, with its files. The session tool can redo it.\n${text}`);
+    }
+    if (direction === "undo" && this.isInteractive && !isPlanned) this.io.input!.prefill(text);
   }
 
   private async manageTasks(rest: string): Promise<void> {
@@ -2417,11 +2585,16 @@ export class ReplSession {
       this.print(renderSessionList(sessions, { caps: this.screen.caps, now: this.clock.now() }));
       return;
     }
+    this.requireOtherSession(sessionId);
+    return { sessionId, lane: undefined, modelId: undefined, endpoint: undefined };
+  }
+
+  private requireOtherSession(sessionId: string): void {
+    const { projectRoot, baseDir } = this.options;
     if (sessionId === this.store.sessionId) throw new Error(`Session ${sessionId} is already open.`);
     if (!hasSession(projectRoot, sessionId, baseDir)) {
       throw new Error(`No session ${sessionId} in this project. Use /sessions to list them.`);
     }
-    return { sessionId, lane: undefined, modelId: undefined, endpoint: undefined };
   }
 
   private exportTranscript(rest: string): void {
@@ -2725,20 +2898,27 @@ export class ReplSession {
 
   private async runPrompt(input: LaneTurnInput): Promise<void> {
     if (!(await this.prepare())) return this.print("Interrupted.");
+    this.request = input;
     this.isSteerable = true;
+    let isFinished = false;
     try {
       await this.withTurn(async (signal, view) => {
         for await (const event of this.runLaneTurn(input, signal)) {
           view.show(event);
+          if (event.type === "turn_end") {
+            isFinished = event.stopReason === "end_turn";
+          }
           if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
             this.print(`Turn ended early: ${event.stopReason}`);
           }
           const previous = event.type === "turn_end" && event.stopReason === "error" && this.manager.unprovenSwitchFrom;
           if (previous) this.print(`${this.activeLane.modelId} has not answered yet. /model ${previous} goes back.`);
         }
+        if (signal.aborted) isFinished = false;
       });
     } finally {
       this.isSteerable = false;
+      if (!isFinished) this.planned = [];
     }
   }
 
@@ -3075,7 +3255,7 @@ export class ReplSession {
     this.print([...lines, "", "Start one with /<name> [request]."].join("\n"));
   }
 
-  private renderHelp(): string {
+  private renderHelp(caps = this.screen.caps): string {
     const { commands: custom, skills } = this.customizations;
     const own = custom
       .filter(({ name }) => !this.findCommand(name))
@@ -3083,7 +3263,7 @@ export class ReplSession {
         usage: sanitizeLine(`/${name}${argumentHint ? ` ${argumentHint}` : ""}`),
         summary: truncateWidth(sanitizeLine(description), 100, "..."),
       }));
-    if (isRich(this.screen.caps)) return this.renderCommandGroups(own);
+    if (isRich(caps)) return this.renderCommandGroups(own);
     const width = Math.max(...this.commands.map(({ usage }) => usage.length));
     const list = (entries: readonly { usage: string; summary: string }[]): string[] =>
       entries.map(({ usage, summary }) => `${usage.padEnd(width)}  ${summary}`);
@@ -3130,7 +3310,7 @@ export class ReplSession {
     ).length;
   }
 
-  private renderStats(growth = 1): string {
+  private renderStats(growth = 1, caps = this.screen.caps): string {
     const { telemetry } = this.services;
     const summary = telemetry.getSummary();
     const percent = (rate: number, requests: number): string =>
@@ -3138,7 +3318,7 @@ export class ReplSession {
     const unpriced = this.countUnpricedRequests();
     const agents = this.agents.usage;
     const now = this.clock.now();
-    if (isRich(this.screen.caps)) {
+    if (isRich(caps)) {
       const lanes = this.manager.listLanes().flatMap(({ key, lane }) =>
         lane
           ? [
@@ -3154,7 +3334,7 @@ export class ReplSession {
             ]
           : [],
       );
-      return renderTrunkStats({ summary, unpricedRequests: unpriced, agents, lanes }, this.screen.caps, growth);
+      return renderTrunkStats({ summary, unpricedRequests: unpriced, agents, lanes }, caps, growth);
     }
     const lanes = this.manager.listLanes().flatMap(({ key, lane }) => {
       if (!lane) return [];
@@ -3183,7 +3363,7 @@ export class ReplSession {
     ].join("\n");
   }
 
-  private renderTree(): string {
+  private renderTree(caps = this.screen.caps): string {
     const activeId = this.activeLane.id;
     const accepted = findAcceptedLanes(this.store);
     const lanes = recordsOf(this.store, "lane_create");
@@ -3194,7 +3374,7 @@ export class ReplSession {
       const note = { kind: "note", label: "the vendor CLI holds the transcript" } as const;
       return [{ ...node, children: [...(node.children ?? []), note] }];
     });
-    return renderTree(shown, { caps: this.screen.caps });
+    return renderTree(shown, { caps });
   }
 }
 
@@ -3536,7 +3716,7 @@ export async function runRepl(
       ...change,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
-      agentLanes: listReadyLanes(configured.lane),
+      agentLanes: configured.agentLanes ?? listReadyLanes(configured.lane),
       io,
     });
   process.on("SIGINT", onInterrupt);
@@ -3575,20 +3755,21 @@ export async function runRepl(
     if (isIntroduced.status === "rejected") throw isIntroduced.reason;
     await greet(session, isIntroduced.value);
     for (;;) {
-      const line = await readLineOrNotice(session, input);
+      const line = session.hasPlanned ? undefined : await readLineOrNotice(session, input);
       if (line === null) {
         await session.runNotices();
         continue;
       }
-      if (line === undefined) break;
+      if (line === undefined && !session.hasPlanned) break;
       interruptedOnce = false;
-      const outcome = await session.handleLine(line);
+      const outcome = line === undefined ? await session.runPlanned() : await session.handleLine(line);
       interruptedOnce = false;
       if (outcome !== "continue") await session.leaveWindow();
       if (outcome === "exit") break;
       if (outcome === "continue") continue;
       try {
         const next = await open(outcome);
+        next.takeOverPlan(session);
         await session.close();
         session = next;
         await greet(session);

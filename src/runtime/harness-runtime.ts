@@ -24,6 +24,7 @@ import { BackgroundShells } from "./background-shells.js";
 import { createExecuteTool, EXECUTE_TOOL_NAME, findScriptRuntime } from "./code-mode.js";
 import { NoticeBoard } from "./notices.js";
 import { createQuestionTool, type AskUser } from "./question.js";
+import { createSessionTool, type SessionControl } from "./session-tool.js";
 import { hasSeveralProviders, listOtherProviders, StuckWatch } from "./second-opinion.js";
 import { AGENT_ROLE, buildSystemPrompt, type PromptEnvironment } from "./system-prompt.js";
 
@@ -40,6 +41,7 @@ export interface HarnessRuntimeOptions extends SharedOptions {
   store: SessionStore;
   permissions: PermissionPolicy;
   askUser?: AskUser;
+  sessionControl?: SessionControl;
   agentHost?: AgentHost<HarnessRuntime>;
   baseDir?: string;
 }
@@ -183,13 +185,15 @@ export class HarnessRuntime implements AgentRuntime {
   }
 
   private createTools(): readonly HarnessTool[] {
-    const { permissions, search, askUser } = this.options;
+    const { permissions, search, askUser, sessionControl } = this.options;
     const { skills } = this.customizations;
     const scriptRuntime = findScriptRuntime();
     return [
       ...createWebTools({ permissions, search: new WebSearch({ settings: search }) }),
       ...(scriptRuntime ? [createExecuteTool({ runtime: scriptRuntime, permissions })] : []),
-      ...(this.isMain ? [createQuestionTool(askUser)] : []),
+      ...(this.isMain
+        ? [createQuestionTool(askUser), createSessionTool({ control: sessionControl, permissions })]
+        : []),
       ...(skills.some(({ isModelInvocable }) => isModelInvocable)
         ? [createSkillTool({ skills, permissions })]
         : []),

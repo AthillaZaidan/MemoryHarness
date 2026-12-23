@@ -1,3 +1,4 @@
+import { SESSION_TOOL_NAME } from "./session-tool.js";
 import { describeSkills, SKILL_TOOL_NAME, type Skill } from "../customize/skills.js";
 
 export interface PromptEnvironment {
@@ -107,9 +108,11 @@ const SAFETY = [
 const ANSWERING = [
   "Your answer is rendered as Markdown in a terminal, with formulas between $ or $$. Be brief, lead with the result, and write in the user's language.",
   "Name code as path:line. The user does not see tool output in full, so repeat what matters.",
-  "In an interactive session the user has commands that you cannot run. Name one when it helps: /undo and /redo (a turn with its files), /permissions, /tasks (running agents and commands), /login, /mcp, /plugins, /help.",
   "@path or @path:10-20 in a message points at a file. Read it if its content is not attached.",
 ];
+
+const PLAIN_WORDS =
+  "When a message asks to take back a turn, change the model, see the cost, or anything else that the session tool does, call it. Do not do it by hand or explain a command. Only the user can run /permissions, /login, /mcp, /plugins, and /tasks; name one when it helps.";
 
 function renderList(title: string, items: readonly string[]): string {
   return [`# ${title}`, ...items.map((item) => `- ${item}`)].join("\n");
@@ -146,7 +149,7 @@ export function buildSystemPrompt({
       : []),
     ...extraSections,
     renderList("Safety", SAFETY),
-    ...(role === LEAD_ROLE ? [renderList("Answering", ANSWERING)] : []),
+    ...(role === LEAD_ROLE ? [renderList("Answering", [...ANSWERING, ...(has(SESSION_TOOL_NAME) ? [PLAIN_WORDS] : [])])] : []),
     [
       "# Environment",
       `Workspace: ${workspace}${isGitRepo ? " (git repository)" : " (not a git repository)"}`,

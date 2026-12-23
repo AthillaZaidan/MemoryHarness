@@ -290,7 +290,7 @@ describe("in a session", () => {
     const { systemPrompt, tools } = requests[0]!;
     expect(tools.map(({ name }) => name)).toContain("agent");
     expect(systemPrompt.length).toBeLessThan(4_500);
-    expect(JSON.stringify(tools).length).toBeLessThan(10_500);
+    expect(JSON.stringify(tools).length).toBeLessThan(11_000);
   });
 
   test("starts a skill by name and lists it", async () => {

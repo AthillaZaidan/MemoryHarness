@@ -46,6 +46,7 @@ const VERBS: Readonly<Record<string, Verb>> = {
   agent_stop: { text: "stop", color: TALK },
   question: { text: "ask", color: TALK },
   skill: { text: "skill", color: TALK },
+  session: { text: "mh", color: TALK },
 };
 
 const PHASES: Readonly<Record<string, string>> = { responding: "writing" };

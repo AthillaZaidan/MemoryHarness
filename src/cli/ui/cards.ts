@@ -64,6 +64,9 @@ export function describeToolCall({ name, args }: ToolCall): string {
   if (isUnreadableCall(args)) return "unreadable arguments";
   const question = firstQuestion(args);
   if (question) return question;
+  if (name === "session") {
+    return sanitizeLine([args["action"], args["argument"]].filter((part) => typeof part === "string").join(" "));
+  }
   if (name === "agent" && typeof args["description"] === "string" && typeof args["lane"] === "string") {
     return sanitizeLine(`${args["description"]} (${args["lane"]})`);
   }
