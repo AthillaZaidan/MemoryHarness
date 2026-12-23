@@ -8,7 +8,7 @@ const DARK_RAMPS: Readonly<Record<Hue, readonly number[]>> = {
   ember: [94, 130, 166, 202, 209, 215, 221, 229],
   frost: [60, 61, 67, 68, 110, 111, 153, 189],
   bough: [53, 89, 96, 132, 175, 182, 218, 225],
-  leaf: [58, 94, 100, 136, 178, 220, 221, 229],
+  leaf: [58, 94, 100, 136, 178, 215, 221, 229],
 };
 
 const LIGHT_RAMPS: Readonly<Record<Hue, readonly number[]>> = {
