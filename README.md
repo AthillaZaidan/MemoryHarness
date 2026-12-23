@@ -129,7 +129,7 @@ You start a borrowed model yourself, and it can be on any lane. The model starts
 
 ### What you see
 
-The session is one trunk line, and a branch forks off it and rejoins. The colour of the trunk is the temperature of the prompt cache: coral means warm, so the next turn is cheap, and dusk blue means cold. The footer shows how full the context is, how long the cache stays warm, the cost on API lanes and the time.
+The session is one trunk line, and a branch forks off it and rejoins. The colour of the trunk is the temperature of the prompt cache: coral means warm, so the next turn is cheap, and dusk blue means cold. While the model thinks, the line moves like a wave, with its latest thought beside it when the provider shares one. The footer shows how full the context is, how long the cache stays warm, the cost on API lanes and the time.
 
 `mh` opens with a short full-screen animation while the session loads, and closes with a sunset when you leave. Ghostty and Kitty show both in real pixels; other terminals draw them with characters. Any key skips them, and what you type during the opening goes to the prompt. When you resume or leave a session you see its own tree: a gold leaf is a turn, a plum one a folded branch, and `○` a discarded one.
 
