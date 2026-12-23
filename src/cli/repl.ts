@@ -1379,7 +1379,7 @@ export class ReplSession {
     return (await this.askLine(`${style(this.screen.caps, "bough", "?")} ${question} `))?.trim() || undefined;
   }
 
-  private async pickModel(title: string): Promise<string | undefined> {
+  private async pickModel(title: string, { skipsActive = false } = {}): Promise<string | undefined> {
     const now = this.clock.now();
     if (!this.modelList || now - this.modelList.at > MODEL_LIST_TTL_MS) {
       const found = await this.withStatus("looking up the models you can use", async () => {
@@ -1403,12 +1403,13 @@ export class ReplSession {
     return this.pick(
       title,
       all
+        .filter((model) => !skipsActive || !isActive(model))
         .toSorted((left, right) => order(left.kind) - order(right.kind))
-        .map(({ kind, modelId, detail }) => ({
-          value: `${kind}:${modelId}`,
-          label: `${kind}:${modelId}`,
-          detail,
-          isCurrent: kind === active.kind && modelId === active.modelId,
+        .map((model) => ({
+          value: `${model.kind}:${model.modelId}`,
+          label: `${model.kind}:${model.modelId}`,
+          detail: model.detail,
+          isCurrent: isActive(model),
         })),
     );
   }
@@ -2221,7 +2222,7 @@ export class ReplSession {
   private async borrow(rest: string): Promise<void> {
     const usage = "Usage: /borrow <lane|model> <task>";
     const [, typedName = "", typedTask = ""] = /^(\S*)\s*([\s\S]*)$/.exec(rest)!;
-    const name = typedName || (await this.pickModel("Borrow which model for one task?"));
+    const name = typedName || (await this.pickModel("Borrow which model for one task?", { skipsActive: true }));
     if (!name && this.isInteractive) return;
     const task = typedTask.trim() || (name && (await this.askFor(`What should ${name} do?`, usage)));
     if (!name && !this.isInteractive) throw new Error(usage);
