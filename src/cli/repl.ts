@@ -576,9 +576,20 @@ function parseSlash(text: string): { name: string; rest: string } {
   return { name, rest };
 }
 
+const MODE_TEXT: Readonly<Record<PermissionMode, string>> = {
+  ask: "asks before edits and commands",
+  "auto-read": "read-only",
+  "allow-session": "edits freely, asks before commands",
+  yolo: "does everything without asking",
+};
+
+const COMMAND_GROUPS = ["Models", "Conversation", "Context", "Tools", "Session"] as const;
+type CommandGroup = (typeof COMMAND_GROUPS)[number];
+
 interface Command {
   name: string;
   aliases?: readonly string[];
+  group: CommandGroup;
   usage: string;
   summary: string;
   run(rest: string): Promise<CommandOutcome | void> | CommandOutcome | void;
@@ -708,6 +719,27 @@ export class ReplSession {
     const lane = this.manager.activeLane;
     if (!lane) throw new Error("No lane is active");
     return lane;
+  }
+
+  get continuationPrompt(): string {
+    const { caps } = this.screen;
+    return isRich(caps) ? style(caps, "muted", "┊ ") : "... ";
+  }
+
+  get commandList(): { name: string; detail: string }[] {
+    const { commands, skills } = this.customizations;
+    const order = (group: CommandGroup): number => COMMAND_GROUPS.indexOf(group);
+    return [
+      ...this.commands
+        .toSorted((left, right) => order(left.group) - order(right.group))
+        .map(({ name, summary }) => ({ name, detail: summary })),
+      ...[
+        ...commands,
+        ...(this.options.plugins?.commands ?? []),
+        ...skills,
+        ...(this.options.mcp?.prompts ?? []).map(({ name, server }) => ({ name, description: `prompt from ${server}` })),
+      ].map(({ name, description }) => ({ name, detail: description })),
+    ];
   }
 
   get commandNames(): string[] {
@@ -989,73 +1021,85 @@ export class ReplSession {
     return [
       {
         name: "branch",
+        group: "Context",
         usage: "/branch <goal>",
         summary: "Ask the model to explore a goal in a branch",
         run: (goal) => this.branch(goal),
       },
       {
         name: "fold",
+        group: "Context",
         usage: "/fold",
         summary: "Close the paused branch with an automatic summary",
         run: () => this.closeBranch("fold"),
       },
       {
         name: "discard",
+        group: "Context",
         usage: "/discard <reason>",
         summary: "Drop the paused branch from context; files are not reverted",
         run: (reason) => this.closeBranch("discard", reason),
       },
       {
         name: "tree",
+        group: "Context",
         usage: "/tree",
         summary: "Show each lane's trunk, branches, and recall refs",
         run: () => this.print(this.renderTree()),
       },
       {
         name: "unfold",
+        group: "Context",
         usage: "/unfold <ref> [query]",
         summary: "Read or search a stored artifact (out_N, br_N, cap_N, ep_N)",
         run: (rest) => this.unfold(rest),
       },
       {
-        name: "switch",
-        aliases: ["model"],
-        usage: "/switch <lane|model> [--fresh|--resume]",
-        summary: "Hand the session to another lane (alias /model)",
+        name: "model",
+        group: "Models",
+        aliases: ["switch"],
+        usage: "/model [lane|model] [--fresh|--resume]",
+        summary: "Switch to another model and keep the session (alias /switch)",
         run: (rest) => this.switchLane(rest),
       },
       {
         name: "borrow",
-        usage: "/borrow <lane|model> <task>",
+        group: "Models",
+        usage: "/borrow [lane|model] [task]",
         summary: "Get one answer from another lane, then return",
         run: (rest) => this.borrow(rest),
       },
       {
         name: "compact",
+        group: "Context",
         usage: "/compact [focus]",
         summary: "Summarize the conversation into a new epoch",
         run: (focus) => this.compact(focus),
       },
       {
         name: "undo",
+        group: "Conversation",
         usage: "/undo",
         summary: "Take back the last message and the file changes it caused",
         run: () => this.rewind("undo"),
       },
       {
         name: "redo",
+        group: "Conversation",
         usage: "/redo",
         summary: "Bring back what /undo removed",
         run: () => this.rewind("redo"),
       },
       {
         name: "permissions",
+        group: "Tools",
         usage: "/permissions [mode <mode> | remove <n>]",
         summary: "Show or change the permission mode and this project's saved approvals",
         run: (rest) => this.managePermissions(rest),
       },
       {
         name: "stats",
+        group: "Session",
         aliases: ["cost"],
         usage: "/stats",
         summary: "Show cache hit rate, cost, tokens, and lane warmth (alias /cost)",
@@ -1063,18 +1107,21 @@ export class ReplSession {
       },
       {
         name: "tasks",
+        group: "Tools",
         usage: "/tasks [<id> | stop <id|all>]",
         summary: "Show agents and background commands, or stop them",
         run: (rest) => this.manageTasks(rest),
       },
       {
         name: "login",
+        group: "Models",
         usage: "/login [account]",
         summary: "Sign in to Claude or Google, or save an API key",
         run: (rest) => this.signIn(rest.trim() || undefined),
       },
       {
         name: "logout",
+        group: "Models",
         usage: "/logout <account>",
         summary: "Sign out, or remove a saved API key",
         run: async (rest) => {
@@ -1084,30 +1131,35 @@ export class ReplSession {
       },
       {
         name: "mcp",
+        group: "Tools",
         usage: "/mcp [trust|login|logout|restart|tools <name>]",
         summary: "Show the MCP servers, approve them, or sign in to them",
         run: (rest) => this.manageMcp(rest),
       },
       {
         name: "plugins",
+        group: "Tools",
         usage: "/plugins [trust]",
         summary: "Show the plugins, or approve the ones in this repository",
         run: (rest) => this.managePlugins(rest),
       },
       {
         name: "skills",
+        group: "Tools",
         usage: "/skills",
         summary: "List the skills that the model and you can start",
         run: () => this.listSkills(),
       },
       {
         name: "clear",
+        group: "Conversation",
         usage: "/clear",
         summary: "Close this session and start a new one on the same lane",
         run: () => this.startOver(),
       },
       {
         name: "sessions",
+        group: "Conversation",
         aliases: ["resume"],
         usage: "/sessions [id]",
         summary: "List this project's sessions, or open one (alias /resume)",
@@ -1115,29 +1167,33 @@ export class ReplSession {
       },
       {
         name: "export",
+        group: "Conversation",
         usage: "/export [path]",
         summary: "Save the transcript as Markdown",
         run: (filePath) => this.exportTranscript(filePath),
       },
       {
         name: "doctor",
+        group: "Session",
         usage: "/doctor",
         summary: "Check the runtime, configuration, and model access",
         run: () => this.diagnose(),
       },
       {
         name: "bench",
+        group: "Session",
         usage: "/bench [S1,S2...]",
         summary: "Run the offline evaluation suite",
         run: (rest) => this.bench(rest),
       },
       {
         name: "help",
+        group: "Session",
         usage: "/help",
         summary: "Show this list",
         run: () => this.print(this.renderHelp()),
       },
-      { name: "exit", usage: "/exit", summary: "Close the session", run: () => "exit" },
+      { name: "exit", group: "Session", usage: "/exit", summary: "Close the session", run: () => "exit" },
     ];
   }
 
@@ -1919,6 +1975,7 @@ export class ReplSession {
         usage: sanitizeLine(`/${name}${argumentHint ? ` ${argumentHint}` : ""}`),
         summary: truncateWidth(sanitizeLine(description), 100, "..."),
       }));
+    if (isRich(this.screen.caps)) return this.renderCommandGroups(own);
     const width = Math.max(...this.commands.map(({ usage }) => usage.length));
     const list = (entries: readonly { usage: string; summary: string }[]): string[] =>
       entries.map(({ usage, summary }) => `${usage.padEnd(width)}  ${summary}`);
@@ -1930,6 +1987,30 @@ export class ReplSession {
       `Lanes: ${LANE_KINDS.join(", ")}. Pick a model with <lane>:<model>.`,
       "Attach files with @path or @path:10-20, and run a shell command yourself with !command.",
       "Ctrl-C stops the current turn and pauses an open branch. Press it twice when idle to quit.",
+    ].join("\n");
+  }
+
+  private renderCommandGroups(own: readonly { usage: string; summary: string }[]): string {
+    const { caps } = this.screen;
+    const muted = (text: string): string => style(caps, "muted", text);
+    const width = Math.max(...this.commands.map(({ name }) => name.length)) + 3;
+    const row = (name: string, summary: string): string =>
+      truncateWidth(`${muted("├─")} ${style(caps, "accent", name.padEnd(width))}${summary}`, caps.columns - 1);
+    const section = (title: string, rows: readonly string[]): string[] =>
+      rows.length > 0 ? [`${style(caps, "ember", "◉")} ${style(caps, "bold", title)}`, ...rows, ""] : [];
+    return [
+      ...COMMAND_GROUPS.flatMap((group) =>
+        section(
+          group,
+          this.commands
+            .filter((command) => command.group === group)
+            .map(({ name, summary }) => row(`/${name}`, summary)),
+        ),
+      ),
+      ...section("Yours", own.map(({ usage, summary }) => row(usage, summary))),
+      muted("Type / to search commands and skills, @ for files, ! for a shell command."),
+      muted("A command without its argument opens a menu. Ctrl-C stops a turn, twice quits."),
+      `${style(caps, "ember", "━━")} ${muted("trunk is warm, the next turn is cheap")}   ${style(caps, "frost", "━━")} ${muted("cache is cold")}   ${style(caps, "bough", "━━")} ${muted("a branch")}`,
     ].join("\n");
   }
 
