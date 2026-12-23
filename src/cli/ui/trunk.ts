@@ -356,7 +356,17 @@ export function renderTrunkPrompt({ modelId, warmth, mode, pausedBranchId }: Tru
   ].join(" ");
 }
 
-function shortenPath(directory: string): string {
+export function renderLivePrompt(
+  state: TrunkPromptState & { remaining?: number },
+  caps: TermCaps,
+  frame: number,
+): string {
+  const { remaining } = state;
+  const bud = remaining === undefined ? glow(caps, "leaf", frame < 0 ? 0.6 : 0.3 + 0.6 * breathe(frame), "◉") : renderEmber(caps, remaining, frame, "◉");
+  return `${bud}${renderTrunkPrompt(state, caps).replace(/^[^◉]*◉(?:\x1b\[39m)?/, "")}`;
+}
+
+export function shortenPath(directory: string): string {
   if (displayWidth(directory) <= MAX_PATH_WIDTH) return directory;
   return `…/${directory.split("/").slice(-2).join("/")}`;
 }
@@ -369,12 +379,36 @@ export interface TrunkBannerState {
   notes: readonly string[];
 }
 
+export function describeKeys(caps: TermCaps): string {
+  const key = (name: string, text: string): string =>
+    `${style(caps, "accent", name)} ${style(caps, "muted", text)}`;
+  return [key("/", "commands"), key("@", "files"), key("!", "shell"), key("/model", "switch model")].join("   ");
+}
+
+export function renderTrunkNotes(notes: readonly string[], caps: TermCaps): string {
+  const trunk = (shape: string): string => style(caps, "ember", shape);
+  const width = caps.columns - 1;
+  return [
+    trunk("│"),
+    ...notes.flatMap((note) =>
+      wrapProse(sanitizeLine(note), Math.min(MAX_WIDTH, width) - 5)
+        .split("\n")
+        .map((line, index) =>
+          index === 0
+            ? `${trunk("├─")}${style(caps, "warning", "◆")}  ${style(caps, "muted", line)}`
+            : `${trunk("│")}    ${style(caps, "muted", line)}`,
+        ),
+    ),
+    ...(notes.length > 0 ? [trunk("│")] : []),
+  ]
+    .map((line) => truncateWidth(line, width, "…"))
+    .join("\n");
+}
+
 export function renderTrunkBanner({ modelId, source, directory, mode, notes }: TrunkBannerState, caps: TermCaps): string {
   const trunk = (shape: string): string => style(caps, "ember", shape);
   const bough = (shape: string): string => style(caps, "bough", shape);
   const muted = (text: string): string => style(caps, "muted", text);
-  const key = (name: string, text: string): string => `${style(caps, "accent", name)} ${muted(text)}`;
-  const width = caps.columns - 1;
   return [
     "",
     trunk("│"),
@@ -382,19 +416,10 @@ export function renderTrunkBanner({ modelId, source, directory, mode, notes }: T
     `${trunk("│")} ${bough("◉")}  ${style(caps, "bold", friendlyModel(modelId))} ${muted(`through ${sanitizeLine(source)}`)}`,
     `${trunk("├─")}${bough("╯")}  ${muted(`${shortenPath(sanitizeLine(directory))}  ·  ${mode}`)}`,
     trunk("│"),
-    `${trunk("│")}    ${[key("/", "commands"), key("@", "files"), key("!", "shell"), key("/model", "switch model")].join("   ")}`,
-    ...notes.flatMap((note) =>
-      wrapProse(sanitizeLine(note), Math.min(MAX_WIDTH, width) - 5)
-        .split("\n")
-        .map((line, index) =>
-          index === 0
-            ? `${trunk("├─")}${style(caps, "warning", "◆")}  ${muted(line)}`
-            : `${trunk("│")}    ${muted(line)}`,
-        ),
-    ),
-    trunk("│"),
+    `${trunk("│")}    ${describeKeys(caps)}`,
+    renderTrunkNotes(notes, caps),
     "",
   ]
-    .map((line) => truncateWidth(line, width, "…"))
+    .map((block) => block.split("\n").map((line) => truncateWidth(line, caps.columns - 1, "…")).join("\n"))
     .join("\n");
 }
