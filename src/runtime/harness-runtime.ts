@@ -9,6 +9,7 @@ import { NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { createSkillTool } from "../customize/skills.js";
 import { findGitRoot } from "../customize/sources.js";
 import { MCP_READY_TIMEOUT_MS, type McpHub } from "../mcp/hub.js";
+import type { PluginHost } from "../plugins/host.js";
 import { WebSearch, type SearchSettings } from "../web/search.js";
 import { createWebTools } from "../web/web-tools.js";
 import { createAgentTools } from "./agent-tools.js";
@@ -30,6 +31,7 @@ interface SharedOptions {
   customizations?: Customizations;
   workspaceHooks?: WorkspaceHooks;
   mcp?: McpHub;
+  plugins?: PluginHost;
   clock?: Clock;
 }
 
@@ -97,30 +99,35 @@ export class HarnessRuntime implements AgentRuntime {
   }
 
   get isPreparing(): boolean {
-    return this.options.mcp?.isConnecting ?? false;
+    const { mcp, plugins } = this.options;
+    return (mcp?.isConnecting ?? false) || (plugins?.isLoading ?? false);
   }
 
   async prepare(): Promise<void> {
-    await this.options.mcp?.ready(MCP_READY_TIMEOUT_MS);
+    const { mcp, plugins } = this.options;
+    await Promise.all([mcp?.ready(MCP_READY_TIMEOUT_MS), plugins?.ready()]);
   }
 
   get tools(): readonly HarnessTool[] {
-    const { mcp, permissions } = this.options;
+    const { mcp, plugins, permissions } = this.options;
     const own = [...this.shells.tools(), ...this.sharedTools];
-    const reserved = [...CORE_TOOL_DEFINITIONS, ...own.map(({ definition }) => definition)].map(
-      ({ name }) => name,
-    );
-    return [...own, ...(mcp?.tools(permissions, reserved) ?? [])].filter(({ definition }) =>
+    const namesOf = (tools: readonly HarnessTool[]): string[] =>
+      tools.map(({ definition }) => definition.name);
+    const reserved = [...CORE_TOOL_DEFINITIONS.map(({ name }) => name), ...namesOf(own)];
+    const added = plugins?.tools(permissions, reserved) ?? [];
+    const remote = mcp?.tools(permissions, [...reserved, ...namesOf(added)]) ?? [];
+    return [...own, ...added, ...remote].filter(({ definition }) =>
       this.isToolEnabled(definition.name),
     );
   }
 
   get laneExtensions(): LaneExtensions {
-    const { workspaceHooks } = this.options;
+    const { workspaceHooks, plugins } = this.options;
     return {
       extensions: () => this.tools,
       isToolEnabled: (name) => this.isToolEnabled(name),
       startBackground: this.shells.start,
+      toolHooks: plugins?.hooksFor(this.membership?.seat.id ?? MAIN_AGENT_ID),
       systemPrompt: () => this.renderSystemPrompt(),
       workspaceHooks: this.isMain || !workspaceHooks ? [] : [workspaceHooks],
     };
@@ -180,12 +187,12 @@ export class HarnessRuntime implements AgentRuntime {
       .map(({ name }) => name)
       .filter((name) => this.isToolEnabled(name));
     const prompt = this.membership?.definition?.prompt;
-    const mcpNotes = this.options.mcp?.instructions;
+    const { mcp, plugins } = this.options;
     return buildSystemPrompt({
       toolNames: new Set(names),
       environment: this.environment,
       skills: this.customizations.skills,
-      extraSections: mcpNotes ? [mcpNotes] : [],
+      extraSections: [plugins?.systemPrompt ?? "", mcp?.instructions ?? ""].filter(Boolean),
       ...(this.isMain ? {} : { role: [AGENT_ROLE, prompt].filter(Boolean).join("\n\n") }),
     });
   }
