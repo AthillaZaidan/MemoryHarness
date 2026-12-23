@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.gif" alt="mh opens with its logo, looks for a bug in a branch, asks before it edits the file, and explains the fix" width="764">
+  <img src="assets/demo.gif" alt="mh finds a bug, a borrowed model writes a test beside it, and both are followed and messaged in the agent window until the bug is fixed" width="860">
 </p>
 
 MemoryHarness controls what enters the model's context and never rewrites what is already there. Its command is `mh`. It works with your Claude or Google subscription through the official `claude` and `agy` commands, with API keys for Anthropic, Gemini and OpenAI-compatible servers, and with local models in Ollama. You can move a session from one to another.
@@ -121,11 +121,11 @@ To return later, use `mh --continue` for the latest session of the project, or `
 Long work does not hold the prompt.
 
 - **Borrow a second model.** `/borrow agy-cli check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
-- **Watch the agents.** A strip above the prompt shows who is working. Ctrl-T opens a tab for each agent, where you can follow it, send it a message or stop it.
+- **See and talk to everyone in one window.** Ctrl-T opens the [agent window](docs/GUIDE.md#the-agent-window): a timeline of the main model and every agent, with the conversation of the one you select. You can send any of them a message, answer its permission questions or stop it, and the work goes on behind it.
 - **Let go of a slow command.** Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - **Look things up during a turn.** `/stats`, `/tree`, `/tasks`, `/borrow` and other commands that only read or start something run at once.
 
-You start a borrowed model yourself, and it can be on any lane. The model starts its own agents when a task has parts that can run side by side. Both get their own tab. More in the guide: [borrow a model](docs/GUIDE.md#borrow-a-model), [agent tabs](docs/GUIDE.md#watch-the-agents), [background commands](docs/GUIDE.md#background-commands).
+You start a borrowed model yourself, and it can be on any lane. The model starts its own agents when a task has parts that can run side by side. Both get their own line in the window. More in the guide: [borrow a model](docs/GUIDE.md#borrow-a-model), [the agent window](docs/GUIDE.md#the-agent-window), [background commands](docs/GUIDE.md#background-commands).
 
 ### What you see
 
@@ -143,7 +143,7 @@ To keep everything still, use `--no-motion`, `"motion": false` in the configurat
 | Take back a turn with its file changes | [`/undo`, `/redo`](docs/GUIDE.md#undo-and-redo) |
 | Permission rules by pattern, and approvals saved for a project | [Permission rules](docs/GUIDE.md#permission-rules) |
 | Servers and long jobs in the background, with a notice when they end; Ctrl-B moves a running one there | [Background commands](docs/GUIDE.md#background-commands) |
-| Agents with their own context, on any lane, that can message each other | [Agents](docs/GUIDE.md#agents), [tabs](docs/GUIDE.md#watch-the-agents) |
+| Agents with their own context, on any lane, that can message each other | [Agents](docs/GUIDE.md#agents), [the window for all of them](docs/GUIDE.md#the-agent-window) |
 | Web search and page reading | [Web](docs/GUIDE.md#web-search-and-pages) |
 | Questions with choices from the model | [Questions](docs/GUIDE.md#questions-from-the-model) |
 | Many tool calls in one script | [Code Mode](docs/GUIDE.md#code-mode) |

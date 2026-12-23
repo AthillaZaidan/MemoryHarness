@@ -54,7 +54,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 - Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
 - You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/tree`, `/unfold`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
-- Ctrl-T opens the [agent tabs](#watch-the-agents). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
+- Ctrl-T opens the [agent window](#the-agent-window). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
 ## Sign in
@@ -149,19 +149,37 @@ Ask an agent on agy-cli to review this diff, and one on claude-cli to write the 
 
 Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` lists them.
 
-### Watch the agents
+### The agent window
 
-While agents run, a line for each one is shown above the prompt. Ctrl-T opens a full-screen view with a tab for each agent: its steps, its text and its report, live. The session behind it goes on.
+While agents run, a line for each one is shown above the prompt. Ctrl-T opens a full-screen window with everyone in it, also when no agent runs yet. The session behind it goes on.
+
+The top is a timeline. The main model is the first line, and each agent forks off the line of the one that started it:
+
+| Sign | Meaning |
+| --- | --- |
+| `●` | A step, in the colour of its tool. The one at the end of a line pulses while the model works |
+| `◆` | A message from you |
+| A wave | The model thinks |
+| `✓` and a line back | The agent is done, and its answer is on its way to the one that started it |
+| `✗`, `■` | The agent failed, or was stopped |
+| `?` | It waits for your permission |
+| `•` | It has an answer that you have not opened yet |
+
+Below it is the conversation of the selected model, and a prompt that writes to that model. A message to an agent that is done starts it again, and `@file` works too. Commands and `!` shell lines always go to the main session, so `/borrow` starts another agent from any line.
 
 | Key | What it does |
 | --- | --- |
-| ← → or Tab | Change the tab |
-| ↑ ↓, Page Up, Page Down | Scroll |
-| Text, then Enter | Send that agent a message; a finished agent continues |
-| Ctrl-X | Stop the agent |
-| Esc | Return to the session |
+| ↑ ↓, Tab or a click | Select a model |
+| Text, then Enter | Send it a message. Alt-Enter starts a new line |
+| Page Up, Page Down or the mouse wheel | Scroll the conversation |
+| The mouse wheel on the timeline | Scroll the list of agents |
+| Shift-← Shift-→ | Go back and forward in time |
+| Shift-↑ Shift-↓ | Zoom in and out |
+| Ctrl-X | Stop the selected model |
+| Ctrl-B | Move its running command to the background |
+| Esc | Return to the session. A half-written message is kept |
 
-When an agent needs a permission, the view closes for the question and then opens again.
+A permission question appears inside the window. It accepts a key only after you stop typing for a moment, so a letter of your message never answers it. If you close the window first, the question moves to the prompt. A terminal below 72 columns or 18 rows shows tabs in place of the timeline.
 
 ### Borrow a model
 
