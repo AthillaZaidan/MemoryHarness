@@ -24,6 +24,7 @@ export interface WorkspaceConfig {
   effort?: string;
   contextBudgetTokens?: number;
   theme?: Theme;
+  motion?: boolean;
   permissionRules?: Record<string, unknown>;
   mcpServers?: Record<string, unknown>;
 }
@@ -116,6 +117,7 @@ const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
       Number.isInteger(value) && (value as number) >= 1_000 && (value as number) <= 10_000_000,
   },
   theme: oneOf(THEMES),
+  motion: { expected: "true or false", accepts: (value) => typeof value === "boolean" },
   permissionRules: {
     expected: "tools mapped to ask or deny, or to patterns that map to ask or deny",
     accepts: (value) => parsePermissionRules(value) !== undefined,
