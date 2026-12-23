@@ -42,6 +42,13 @@ export function createAgentTools<R extends AgentRuntime>({
     agent.status === "running"
       ? `${manager.describe(agent)}: ${agent.description}${agent.activity ? ` (now: ${agent.activity})` : ""}`
       : `${manager.describe(agent)}: ${agent.description}\n${agent.report}`;
+  const describeWait = (agent: AgentView): { rawText: string; isError: boolean } => ({
+    rawText:
+      agent.status === "running"
+        ? `The user did not want to wait, so ${agent.id} continues in the background. Its report arrives when it finishes.`
+        : describeResult(agent),
+    isError: agent.status === "failed",
+  });
   const isMain = seat.id === MAIN_AGENT_ID;
 
   const send: HarnessTool = {
@@ -70,7 +77,7 @@ export function createAgentTools<R extends AgentRuntime>({
         return { rawText: `Sent to ${id}.${note}`, isError: false };
       }
       const [answered] = await manager.wait(seat, [id], { signal });
-      return { rawText: describeResult(answered!), isError: answered!.status === "failed" };
+      return describeWait(answered!);
     },
   };
   if (seat.depth >= MAX_AGENT_DEPTH) return [send];
@@ -134,7 +141,7 @@ export function createAgentTools<R extends AgentRuntime>({
         await manager.stop(agent.id);
         throw error;
       }
-      return { rawText: describeResult(agent), isError: agent.status === "failed" };
+      return describeWait(agent);
     },
   };
 
@@ -157,7 +164,7 @@ export function createAgentTools<R extends AgentRuntime>({
     execute: async (args, { signal }) => {
       const timeoutMs =
         readOptionalInteger(args, "timeoutMs", { max: MAX_WAIT_MS }) ?? DEFAULT_WAIT_MS;
-      const running = manager.ownedBy(seat.id).filter(({ status }) => status === "running");
+      const running = manager.ownedBy(seat.id).filter(({ status, isUserLed }) => status === "running" && !isUserLed);
       const ids = readIds(args) ?? running.map(({ id }) => id);
       if (ids.length === 0) return { rawText: "No agents are running.", isError: false };
       const agents = await manager.wait(seat, ids, { signal, timeoutMs, stopOnNotice: true });
