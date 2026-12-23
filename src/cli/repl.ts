@@ -329,6 +329,30 @@ export function resolveLaneTarget(
   return { kind: staysOnCli ? active.kind : family.api, modelId: text };
 }
 
+const SIBLING_LANES: Readonly<Partial<Record<LaneKind, LaneKind>>> = {
+  anthropic: "claude-cli",
+  gemini: "agy-cli",
+};
+const NICKNAMES: readonly { pattern: RegExp; target: LaneTarget }[] = [
+  { pattern: /^(?:claude|sonnet)$/i, target: { kind: "anthropic", modelId: "claude-sonnet-5-6" } },
+  { pattern: /^opus$/i, target: { kind: "anthropic", modelId: "claude-opus-5-6" } },
+  { pattern: /^haiku$/i, target: { kind: "anthropic", modelId: "claude-haiku-5-5" } },
+  { pattern: /^(?:google|gemini)$/i, target: { kind: "gemini", modelId: DEFAULT_MODELS.gemini } },
+  { pattern: /^(?:gpt|chatgpt)$/i, target: { kind: "openai", modelId: DEFAULT_MODELS.openai } },
+];
+
+export function resolveReadyTarget(
+  text: string,
+  { known, active, ready }: { known?: readonly LaneTarget[]; active?: LaneTarget; ready: readonly string[] },
+): LaneTarget {
+  const nickname = NICKNAMES.find(({ pattern }) => pattern.test(text))?.target;
+  const target = nickname ?? resolveLaneTarget(text, known, active);
+  const sibling = SIBLING_LANES[target.kind];
+  if (text.includes(":") || !sibling || ready.includes(target.kind) || !ready.includes(sibling)) return target;
+  const isDefault = target.modelId === DEFAULT_MODELS[target.kind];
+  return { kind: sibling, modelId: isDefault ? DEFAULT_MODELS[sibling] : target.modelId };
+}
+
 export async function findOllamaModel(target: LaneTarget): Promise<LaneTarget> {
   const modelId = pickOllamaModel(await probeOllama());
   return modelId === undefined ? target : { ...target, modelId };
@@ -2796,7 +2820,11 @@ export class ReplSession {
   ): Promise<string | undefined> {
     const active = this.activeLane;
     const known = [...this.targets.values()];
-    let target = resolveLaneTarget(name, known, this.targets.get(this.manager.activeKey!));
+    let target = resolveReadyTarget(name, {
+      known,
+      active: this.targets.get(this.manager.activeKey!),
+      ready: this.options.agentLanes ?? [],
+    });
     if (name === "ollama" && !this.targets.has(laneKey(target))) {
       target = await findOllamaModel(target);
     }
@@ -2911,7 +2939,11 @@ export class ReplSession {
   private async lend(name: string, task: string): Promise<void> {
     const { caps } = this.screen;
     const active = this.targets.get(this.manager.activeKey!)!;
-    let target = resolveLaneTarget(name, [...this.targets.values()], active);
+    let target = resolveReadyTarget(name, {
+      known: [...this.targets.values()],
+      active,
+      ready: this.options.agentLanes ?? [],
+    });
     if (name === "ollama") target = await findOllamaModel(target);
     const summary = await this.summarizeForAgent();
     const tokens = Math.ceil(summary.length / 4);

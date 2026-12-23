@@ -7,6 +7,7 @@ import { findApiVariable } from "./detect-lane.js";
 import {
   findOllamaModel,
   resolveLaneTarget,
+  resolveReadyTarget,
   type CreateLane,
   type LaneKind,
   type LaneSettings,
@@ -59,7 +60,7 @@ export function createAgentHost(options: AgentHostOptions): AgentHost<HarnessRun
     mainTarget: () => toAgentTarget(activeTarget()),
     resolveTarget: async (lane, spawner) => {
       if (lane === undefined) return spawner;
-      const target = resolveLaneTarget(lane, [], resolveLaneTarget(spawner.lane));
+      const target = resolveReadyTarget(lane, { active: resolveLaneTarget(spawner.lane), ready: lanes });
       return toAgentTarget(lane === "ollama" ? await findOllamaModel(target) : target);
     },
     createLane: ({ target, laneId, store, permissions: policy, runtime, takeUpdates, readableRoots }) => {
