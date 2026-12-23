@@ -1,7 +1,7 @@
 import { ContextNodeTree } from "../../api-lane/node-tree.js";
 import { visibleRecords } from "../../core/session-store.js";
 import type { BranchExit, ContextNode, SessionRecord, SessionStore } from "../../core/types.js";
-import { layoutWidth, style, type StyleName, type TermCaps } from "./caps.js";
+import { isRich, layoutWidth, style, type StyleName, type TermCaps } from "./caps.js";
 import { ellipsisFor } from "./cards.js";
 import { sanitizeLine, truncateWidth } from "./width.js";
 
@@ -139,16 +139,31 @@ export function buildSessionTree(store: SessionStore, activeLaneId?: string): Tr
   });
 }
 
+const RICH_MARKS: Readonly<Record<TreeNodeKind, readonly [string, StyleName]>> = {
+  lane: ["◉", "muted"],
+  epoch: ["◇", "accent"],
+  prompt: ["❯", "ember"],
+  branch: ["╮", "bough"],
+  artifact: ["▪", "accent"],
+  note: ["·", "muted"],
+};
+
+function renderMark(caps: TermCaps, { kind, isActive }: TreeNode): string {
+  if (!isRich(caps)) return isActive ? `${style(caps, "accent", "*")} ` : "";
+  const [glyph, color] = RICH_MARKS[kind];
+  return `${style(caps, isActive ? "ember" : color, glyph)} `;
+}
+
 function renderNode(caps: TermCaps, node: TreeNode, prefix: string, childPrefix: string): string[] {
   const { kind, tag, refs = [], children = [] } = node;
   const labelStyle = KIND_STYLES[kind];
   const label = sanitizeLine(node.label);
-  const marker = node.isActive ? `${style(caps, "accent", "*")} ` : "";
+  const marker = renderMark(caps, node);
   const arrow = caps.unicode ? "→" : "->";
   const suffix = refs.length > 0 ? ` ${arrow} ${refs.map(sanitizeLine).join(", ")}` : "";
   const width = layoutWidth(caps);
-  const head = `${style(caps, "muted", prefix)}${marker}${tag ? `${style(caps, TAG_STYLES[tag] ?? "success", `[${tag}]`)} ` : ""}`;
-  const room = Math.max(8, width - prefix.length - (tag ? tag.length + 3 : 0) - suffix.length);
+  const head = `${style(caps, isRich(caps) ? "ember" : "muted", prefix)}${marker}${tag ? `${style(caps, TAG_STYLES[tag] ?? "success", `[${tag}]`)} ` : ""}`;
+  const room = Math.max(8, width - prefix.length - (isRich(caps) ? 2 : 0) - (tag ? tag.length + 3 : 0) - suffix.length);
   const text = truncateWidth(label, room, ellipsisFor(caps));
   const line = `${head}${labelStyle ? style(caps, labelStyle, text) : text}${style(caps, "accent", suffix)}`;
   const [tee, elbow, pipe] = caps.unicode ? ["├─ ", "└─ ", "│  "] : ["|- ", "`- ", "|  "];
