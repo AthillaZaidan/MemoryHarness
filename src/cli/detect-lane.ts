@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { describeCredential, findCredential } from "../core/credentials.js";
 import type { UserConfig, WorkspaceConfig } from "./config.js";
 import { DEFAULT_MODELS, isLaneKind, resolveLaneTarget, type LaneKind } from "./repl.js";
 
@@ -109,10 +110,6 @@ export const runCommand: RunCommand = (command, args, { timeoutMs, env }) =>
     child.stdin?.end();
   });
 
-function firstSet(env: NodeJS.ProcessEnv, names: readonly string[]): string | undefined {
-  return names.find((name) => env[name]?.trim());
-}
-
 const API_VARIABLES = {
   anthropic: ["ANTHROPIC_API_KEY"],
   gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
@@ -123,7 +120,7 @@ type ApiKind = keyof typeof API_VARIABLES;
 const API_KINDS = ["anthropic", "gemini", "openai"] as const satisfies readonly ApiKind[];
 
 export function findApiVariable(kind: ApiKind, env: NodeJS.ProcessEnv): string | undefined {
-  return firstSet(env, API_VARIABLES[kind]);
+  return findCredential(API_VARIABLES[kind], env);
 }
 
 export async function probeClaude(dependencies: ProbeDependencies = {}): Promise<boolean> {
@@ -224,7 +221,7 @@ export async function detectLane(options: DetectLaneOptions = {}): Promise<Detec
   });
   for (const kind of API_KINDS) {
     const variable = findApiVariable(kind, env);
-    if (variable) return detected(kind, `${variable} is set`);
+    if (variable) return detected(kind, describeCredential(variable, env));
   }
   const agySignedIn = probeAgy(dependencies);
   if (await probeClaude(dependencies)) return detected("claude-cli", "claude is signed in");
