@@ -1,4 +1,4 @@
-import { CapsuleCompiler, HARNESS_TEXT_PREFIX, type ModelSection } from "./capsule.js";
+import { CapsuleCompiler, HARNESS_TEXT_PREFIX, TAKE_OVER_NOTE, type ModelSection } from "./capsule.js";
 import { ensureSnapshotRecorded, visibleRecords } from "./session-store.js";
 import { truncateText } from "./summarizer.js";
 import { TurnHistory, type RewindResult } from "./turn-history.js";
@@ -10,6 +10,7 @@ import {
   type LaneEvent,
   type LaneSwitchRecord,
   type LaneTurnInput,
+  type SessionRecord,
   type SessionStore,
   type SnapshotService,
   type Warmth,
@@ -76,6 +77,11 @@ export interface TransferResult {
   text: string;
   capsuleRef?: string;
   error?: string;
+}
+
+export interface DeferredSwitch {
+  laneId: string;
+  returnStrategy: ReturnStrategy;
 }
 
 export interface BorrowResult {
@@ -202,10 +208,11 @@ export class LaneManager {
     if (this.busy) throw new Error("A lane is still running a turn");
     this.busy = true;
     try {
+      const handOver = await this.composeHandOver(lane, input);
       const turn = await this.history.begin(lane.id, input.typed ?? input.text);
       let isCaptured = false;
       try {
-        isCaptured = (yield* this.drive(lane, input, signal)).accepted;
+        isCaptured = (yield* this.drive(lane, { ...input, ...handOver }, signal)).accepted;
       } finally {
         await this.history.finish(lane.id, turn, isCaptured ? this.latestSnapshotId() : undefined);
       }
@@ -257,7 +264,7 @@ export class LaneManager {
       await this.compiler.previewDeltaText({
         ...sources,
         sinceSeq: lane?.lastSeenSeq ?? 0,
-        sinceSnapshotId: lane && this.lastActiveSnapshotId(lane),
+        sinceSnapshotId: lane && this.lastActiveSnapshotId(lane, lane.lastSeenSeq),
         excludeLaneIds: lane ? [lane.id] : [],
       }),
     );
@@ -301,6 +308,35 @@ export class LaneManager {
     });
   }
 
+  async switchBeforeNextTurn(
+    targetKey: string,
+    { forceStrategy }: Pick<SwitchOptions, "forceStrategy"> = {},
+  ): Promise<DeferredSwitch | undefined> {
+    const { slot, primary } = this.prepareTransfer(targetKey);
+    return this.exclusively(async () => {
+      const returnStrategy = forceStrategy ?? this.recommend(slot.lane);
+      const previous = slot.lane;
+      const { lane, resumes } = await this.chooseLane(slot, returnStrategy);
+      if (!lane.reload) return undefined;
+      this.adopt(lane);
+      slot.lane = lane;
+      if (slot.candidate === lane) slot.candidate = undefined;
+      const strategy: ReturnStrategy = resumes ? "resume_delta" : "fresh_capsule";
+      this.store.append({
+        kind: "lane_switch",
+        fromLaneId: primary.lane.id,
+        toLaneId: lane.id,
+        mode: previous && previous !== lane ? "fresh_after_switch" : "switch",
+        returnStrategy: strategy,
+        lastSeenSeq: lane.lastSeenSeq,
+        snapshotId: this.latestSnapshotId() ?? "none",
+        isDeferred: true,
+      });
+      this.activeKeyValue = targetKey;
+      return { laneId: lane.id, returnStrategy: strategy };
+    });
+  }
+
   async borrow(borrowKey: string, task: string, opts: TransferOptions = {}): Promise<BorrowResult> {
     if (!task.trim()) throw new Error("borrow requires a non-empty task");
     const { slot, primary } = this.prepareTransfer(borrowKey);
@@ -340,8 +376,7 @@ export class LaneManager {
     const { slot, from, strategy, text } = plan;
     const { artifacts, snapshots } = this.options;
     const previous = slot.lane;
-    const resumes = strategy === "resume_delta" && previous !== undefined;
-    const returnStrategy: ReturnStrategy = resumes ? "resume_delta" : "fresh_capsule";
+    const returnStrategy: ReturnStrategy = strategy === "resume_delta" && previous !== undefined ? "resume_delta" : "fresh_capsule";
     if (opts.signal?.aborted) {
       return {
         accepted: false,
@@ -352,23 +387,11 @@ export class LaneManager {
         error: "Aborted before the lane started",
       };
     }
-    const lane =
-      resumes || (previous && isUnused(previous))
-        ? previous
-        : (slot.candidate ??= await this.createFresh(slot));
-    const sources = { store: this.store, artifacts, snapshots, targetKind: lane.kind };
-
+    const { lane, resumes } = await this.chooseLane(slot, strategy);
     const input: LaneTurnInput = { text };
-    if (resumes) {
-      const delta = await this.compiler.compileDelta({
-        ...sources,
-        sinceSeq: lane.lastSeenSeq,
-        sinceSnapshotId: this.lastActiveSnapshotId(lane),
-        excludeLaneIds: [lane.id, ...(plan.excludeLaneIds ?? [])],
-      });
-      input.deltaText = delta.text;
-      if (delta.changedFiles !== "unknown") input.changedFiles = delta.changedFiles;
-    } else {
+    if (resumes) Object.assign(input, await this.composeDelta(lane, lane.lastSeenSeq, plan.excludeLaneIds));
+    else {
+      const sources = { store: this.store, artifacts, snapshots, targetKind: lane.kind };
       const canEnrich = from.warmth(this.clock.now()) === "likely_warm";
       const capsule = await this.compiler.compileCapsule({
         ...sources,
@@ -413,6 +436,59 @@ export class LaneManager {
       returnStrategy,
       capsuleRef: input.capsuleRef,
     };
+  }
+
+  private async chooseLane(
+    slot: LaneSlot,
+    strategy: ReturnStrategy,
+  ): Promise<{ lane: Lane; resumes: boolean }> {
+    const previous = slot.lane;
+    if (previous && strategy === "resume_delta") return { lane: previous, resumes: true };
+    if (previous && isUnused(previous)) return { lane: previous, resumes: false };
+    return { lane: (slot.candidate ??= await this.createFresh(slot)), resumes: false };
+  }
+
+  private async composeDelta(
+    lane: Lane,
+    sinceSeq: number,
+    excludeLaneIds: readonly string[] = [],
+  ): Promise<Pick<LaneTurnInput, "deltaText" | "changedFiles">> {
+    const { artifacts, snapshots } = this.options;
+    const { text, changedFiles } = await this.compiler.compileDelta({
+      store: this.store,
+      artifacts,
+      snapshots,
+      targetKind: lane.kind,
+      sinceSeq,
+      sinceSnapshotId: this.lastActiveSnapshotId(lane, sinceSeq),
+      excludeLaneIds: [lane.id, ...excludeLaneIds],
+    });
+    return { deltaText: text, ...(changedFiles === "unknown" ? {} : { changedFiles }) };
+  }
+
+  private async composeHandOver(lane: Lane, { context }: LaneTurnInput): Promise<Partial<LaneTurnInput>> {
+    const records = visibleRecords(this.store);
+    const at = records.findLastIndex(
+      (record) => record.kind === "lane_switch" && record.toLaneId === lane.id,
+    );
+    const change = records[at];
+    if (change?.kind !== "lane_switch" || !change.isDeferred) return {};
+    const isMessage = (record: SessionRecord, isOwn: boolean): boolean =>
+      record.kind === "turn_event" && record.type === "user" && (record.laneId === lane.id) === isOwn;
+    if (records.slice(at + 1).some((record) => isMessage(record, true))) return {};
+    const resumes = change.returnStrategy === "resume_delta";
+    const since = resumes ? change.lastSeenSeq : 0;
+    if (!records.some((record) => record.seq > since && isMessage(record, false))) return {};
+    const note = { context: [TAKE_OVER_NOTE, context].filter(Boolean).join("\n\n") };
+    if (resumes) return { ...(await this.composeDelta(lane, since)), ...note };
+    const { artifacts, snapshots } = this.options;
+    const { ref } = await this.compiler.compileCapsule({
+      store: this.store,
+      artifacts,
+      snapshots,
+      targetKind: lane.kind,
+    });
+    return { capsuleRef: ref, ...note };
   }
 
   private settleRejected(slot: LaneSlot, lane: Lane): void {
@@ -564,7 +640,7 @@ export class LaneManager {
     lane.vendorSessionId ??= progress.vendorSessionId;
   }
 
-  private lastActiveSnapshotId(lane: Lane): string | undefined {
+  private lastActiveSnapshotId(lane: Lane, sinceSeq: number): string | undefined {
     let latest: string | undefined;
     let known: string | undefined;
     let awaitingSnapshot = false;
@@ -574,7 +650,7 @@ export class LaneManager {
         if (awaitingSnapshot) known = latest;
         awaitingSnapshot = false;
       } else if (record.kind === "turn_event") {
-        awaitingSnapshot = record.laneId === lane.id && record.seq <= lane.lastSeenSeq;
+        awaitingSnapshot = record.laneId === lane.id && record.seq <= sinceSeq;
         if (awaitingSnapshot) known = latest;
       }
     }
