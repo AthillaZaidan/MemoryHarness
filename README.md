@@ -218,38 +218,38 @@ Together they may use 32 KB. If they are longer, the most general ones are cut f
 
 ## Benchmark
 
-These are the results of `bun run bench` in this repository on 2026-12-22. All offline gates passed. Replies are scripted and caching is simulated, so the numbers show how the harness behaves, not how well a real model uses it. Costs are simulated at Claude Sonnet 5.6 prices.
+These are the results of `bun run bench` in this repository on 2026-12-23. All offline gates passed. Replies are scripted and caching is simulated, so the numbers show how the harness behaves, not how well a real model uses it. Costs are simulated at Claude Sonnet 5.6 prices.
 
 `A` is a normal linear agent with correct caching. `B1` adds branches, `B2` adds output offloading, and `B3` has both.
 
 | Scenario | Arm | Hit rate | Cost (USD) | Cache write tokens | Peak trunk context | Recall | Task |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| S1 | A | 98.4% | $0.8127 | 92,381 | 92,381 | n/a | n/a |
-| S1 | B1 | 97.4% | $0.5798 | 92,564 | 51,727 | n/a | n/a |
-| S1 | B2 | 98.4% | $0.5155 | 58,033 | 58,033 | n/a | n/a |
-| S1 | B3 | 98.3% | $0.4888 | 58,216 | 51,727 | n/a | n/a |
-| S2 | A | 86.2% | $0.0106 | 2,301 | 2,301 | n/a | PASS |
-| S2 | B1 | 86.9% | $0.0121 | 2,543 | 2,133 | n/a | PASS |
-| S2 | B2 | 86.1% | $0.0108 | 2,354 | 2,354 | n/a | PASS |
-| S2 | B3 | 86.8% | $0.0122 | 2,596 | 2,165 | n/a | PASS |
-| S3 | A | 80.0% | $0.7396 | 254,239 | 254,239 | 100.0% | n/a |
-| S3 | B1 | 12.2% | $0.6470 | 255,222 | 2,390 | 100.0% | n/a |
-| S3 | B2 | 89.7% | $0.0294 | 7,749 | 7,749 | 100.0% | n/a |
-| S3 | B3 | 84.6% | $0.0331 | 8,733 | 2,390 | 100.0% | n/a |
-| S4 | A | 90.8% | $0.0277 | 7,282 | 7,282 | 100.0% | n/a |
-| S4 | B1 | 85.3% | $0.0433 | 10,421 | 4,951 | 57.1% | n/a |
-| S4 | B2 | 92.8% | $0.0414 | 9,649 | 9,649 | 100.0% | n/a |
-| S4 | B3 | 86.5% | $0.0679 | 15,104 | 7,832 | 57.1% | n/a |
-| S5 | A | 88.6% | $0.4604 | 138,367 | 138,367 | n/a | PASS |
-| S5 | B1 | 42.5% | $0.3674 | 139,138 | 33,511 | n/a | PASS |
-| S5 | B2 | 89.7% | $0.0468 | 11,849 | 11,849 | n/a | PASS |
-| S5 | B3 | 90.6% | $0.0532 | 12,663 | 10,541 | n/a | PASS |
+| S1 | A | 98.4% | $0.8119 | 92,295 | 92,295 | n/a | n/a |
+| S1 | B1 | 97.4% | $0.5790 | 92,478 | 51,641 | n/a | n/a |
+| S1 | B2 | 98.4% | $0.5148 | 57,947 | 57,947 | n/a | n/a |
+| S1 | B3 | 98.3% | $0.4880 | 58,130 | 51,641 | n/a | n/a |
+| S2 | A | 86.1% | $0.0103 | 2,215 | 2,215 | n/a | PASS |
+| S2 | B1 | 86.7% | $0.0117 | 2,457 | 2,047 | n/a | PASS |
+| S2 | B2 | 86.0% | $0.0105 | 2,268 | 2,268 | n/a | PASS |
+| S2 | B3 | 86.6% | $0.0119 | 2,510 | 2,079 | n/a | PASS |
+| S3 | A | 80.0% | $0.7393 | 254,153 | 254,153 | 100.0% | n/a |
+| S3 | B1 | 11.7% | $0.6466 | 255,136 | 2,304 | 100.0% | n/a |
+| S3 | B2 | 89.7% | $0.0291 | 7,663 | 7,663 | 100.0% | n/a |
+| S3 | B3 | 84.2% | $0.0327 | 8,647 | 2,304 | 100.0% | n/a |
+| S4 | A | 90.8% | $0.0274 | 7,196 | 7,196 | 100.0% | n/a |
+| S4 | B1 | 85.0% | $0.0429 | 10,335 | 4,865 | 57.1% | n/a |
+| S4 | B2 | 92.7% | $0.0410 | 9,563 | 9,563 | 100.0% | n/a |
+| S4 | B3 | 86.3% | $0.0675 | 15,018 | 7,746 | 57.1% | n/a |
+| S5 | A | 88.6% | $0.4600 | 138,281 | 138,281 | n/a | PASS |
+| S5 | B1 | 42.0% | $0.3670 | 139,052 | 33,425 | n/a | PASS |
+| S5 | B2 | 89.6% | $0.0465 | 11,763 | 11,763 | n/a | PASS |
+| S5 | B3 | 90.5% | $0.0528 | 12,577 | 10,455 | n/a | PASS |
 
 `S6` tests cache-bug detection and is not part of the comparison: all 5 deliberate bugs were reported, with no false alarms. Every arm in the table had 0 avoidable cache misses and 0 malformed requests.
 
 What the numbers say:
 
-- **Large outputs gain most.** In `S3`, `B3` cuts peak trunk context by 99.1% and cost by 96%. In `S5`, a small repository task, it cuts them by 92.4% and 88%.
+- **Large outputs gain most.** In `S3`, `B3` cuts peak trunk context by 99.1% and cost by 96%. In `S5`, a small repository task, it cuts them by 92.4% and 88.5%.
 - **Branches cost more on small work.** In `S2`, `B1` and `B3` cost more than `A`. Exploring 40,000 tokens pays back after about 3 later requests, 10,000 after about 11, and 2,000 only after about 53.
 - **A fold can lose detail.** In `S4`, `B1` and `B3` recall 57.1%. They answer every question that uses the notes' own words and none that are paraphrased, because `unfold` matches literal text. They also cost more than `A`.
 - **Hit rate alone misleads.** In `S5`, `B1` has less than half of `A`'s hit rate and still costs less.
