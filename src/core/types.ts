@@ -256,6 +256,7 @@ export interface AgentStartRecord extends SessionRecordBase {
   definition: string;
   lane: string;
   modelId: string;
+  isUserLed?: boolean;
 }
 
 export interface AgentFinishRecord extends SessionRecordBase {

@@ -10,7 +10,7 @@ import type {
 } from "../core/types.js";
 import type { AgentDefinition } from "../customize/agents.js";
 import { describeElapsed } from "./background-shells.js";
-import { describeNotice, type NoticeBoard } from "./notices.js";
+import { describeNotice, type BackgroundNotice, type NoticeBoard } from "./notices.js";
 
 export const MAIN_AGENT_ID = "main";
 export const MAX_AGENT_DEPTH = 2;
@@ -89,6 +89,7 @@ export interface AgentView extends AgentSeat {
 }
 
 export interface StartAgentOptions {
+  readonly isUserLed: boolean;
   description: string;
   prompt: string;
   definition?: string;
@@ -96,6 +97,7 @@ export interface StartAgentOptions {
 }
 
 interface OpenSession<R extends AgentRuntime> {
+  isUserLed?: boolean;
   store: FileSessionStore;
   lane: Lane;
   runtime: R;
@@ -112,6 +114,7 @@ interface AgentRun<R extends AgentRuntime> extends AgentView {
   isAnnounced: boolean;
   controller: AbortController;
   session: OpenSession<R> | undefined;
+  isUserLed: boolean;
   finished: Promise<void>;
 }
 
@@ -205,6 +208,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       isAnnounced: false,
       controller,
       session: undefined,
+      isUserLed: options.isUserLed ?? false,
       finished: Promise.resolve(),
     };
     this.runs.set(id, run);
@@ -227,6 +231,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     });
     this.launch(run, this.composeBrief(run, options.prompt));
     return run;
+      ...(run.isUserLed ? { isUserLed: true } : {}),
   }
 
   async send(seat: AgentSeat, id: string, message: string): Promise<AgentView | undefined> {
@@ -247,17 +252,15 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       run.session!.runtime.notices.post({ source: seat.id, title: `Message from ${source}`, text });
       return run;
     }
-    this.requireRoom();
-    this.openSession(run);
-    Object.assign(run, {
-      ownerId: seat.id,
-      status: "running",
-      startedAt: this.now(),
-      endedAt: undefined,
-      isAnnounced: false,
-      controller: new AbortController(),
-    });
-    this.launch(run, describeNotice({ source: seat.id, title: "", text }));
+    this.resume(run, { ownerId: seat.id, isUserLed: false, notice: { source: seat.id, title: "", text } });
+    return run;
+  }
+
+  tell(id: string, text: string): AgentView {
+    const run = this.require(id);
+    const notice = { source: "user", title: "Message from the user", text, isTyped: true };
+    if (run.status === "running") run.session!.runtime.notices.post(notice);
+    else this.resume(run, { ownerId: MAIN_AGENT_ID, isUserLed: true, notice });
     return run;
   }
 
@@ -298,7 +301,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     try {
       await Promise.race([Promise.all(runs.map(({ finished }) => finished)), interrupted]);
       signal?.throwIfAborted();
-      for (const run of runs) if (run.status !== "running") run.isAnnounced = true;
+      for (const run of runs) if (run.status !== "running" && !run.isUserLed) run.isAnnounced = true;
       return runs;
     } finally {
       for (const cleanup of cleanups) cleanup();
@@ -353,6 +356,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       const last = own.at(-1);
       const startedAt = Date.parse(record.ts);
       this.runs.set(agentId, {
+      const { isUserLed = false } = record;
         id: agentId,
         depth,
         ownerId,
@@ -370,6 +374,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         controller: new AbortController(),
         session: undefined,
         finished: Promise.resolve(),
+        isUserLed,
       });
       this.nextNumber = Math.max(this.nextNumber, Number(/\d+$/.exec(agentId)?.[0] ?? 0) + 1);
     }
@@ -410,7 +415,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   }
 
   private composeBrief(run: AgentRun<R>, prompt: string): string {
-    const owner = run.ownerId === MAIN_AGENT_ID ? "the main agent" : run.ownerId;
+    const parent = run.ownerId === MAIN_AGENT_ID ? "the main agent" : run.ownerId;
+    const owner = run.isUserLed ? "the user" : parent;
     const peers = this.running
       .filter(({ id }) => id !== run.id)
       .map(({ id, description, target }) => `${id} on ${target.lane}: ${description}`);
@@ -490,6 +496,24 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     run.finished = this.drive(run, text)
       .catch((error: unknown) => {
         run.report = error instanceof Error ? error.message : String(error);
+  private resume(
+    run: AgentRun<R>,
+    { ownerId, isUserLed, notice }: { ownerId: string; isUserLed: boolean; notice: BackgroundNotice },
+  ): void {
+    this.requireRoom();
+    this.openSession(run);
+    Object.assign(run, {
+      ownerId,
+      isUserLed,
+      status: "running",
+      startedAt: this.now(),
+      endedAt: undefined,
+      isAnnounced: false,
+      controller: new AbortController(),
+    });
+    this.launch(run, describeNotice(notice));
+  }
+
         return "failed" as const;
       })
       .then((status) => this.settle(run, status));
@@ -615,7 +639,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     this.boardOf(ownerId)?.post({
       source: run.id,
       title: `${state}: ${run.description}`,
-      text: `Agent ${state}. Task: ${run.description}\nIts report:\n${run.report}`,
+      text: run.isUserLed
+        ? `Agent ${state}. The user gave it this task directly and has already seen the answer. Task: ${run.description}\nIts answer:\n${run.report}`
+        : `Agent ${state}. Task: ${run.description}\nIts report:\n${run.report}`,
+      ...(run.isUserLed ? { isQuiet: true, answer: run.report } : {}),
     });
   }
 }
