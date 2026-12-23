@@ -264,17 +264,17 @@ export function createExecuteTool({
     definition: {
       name: EXECUTE_TOOL_NAME,
       description: [
-        "Run JavaScript that calls your other tools, and get back only what the script returns or prints.",
-        "Call a tool as `await tools.grep({ pattern: \"TODO\" })`, with the plain tool name and the same arguments as a direct call. It resolves to the tool's output as text and throws when the tool fails. Use `await Promise.all([...])` to run calls at the same time.",
-        "The code is the body of an async function: use `return value` or `console.log`. It has no files, network, or processes of its own; reach them through tools. Every call follows the same permissions as a direct one. branch, fold, discard, unfold, and question cannot be called from a script. Nothing is kept between scripts.",
+        "Run JavaScript that calls your other tools, and get back only what it returns or logs.",
+        "`await tools.grep({ pattern: \"TODO\" })` takes the arguments of a direct call, resolves to the output as text, and throws when the tool fails. Use Promise.all for calls at the same time.",
+        "The script reaches files, network, and processes only through tools, under the same permissions. It cannot call branch, fold, discard, unfold, or question. Nothing is kept between scripts.",
       ].join("\n"),
       inputSchema: objectSchema(
         {
-          description: { type: "string", description: "What the script does, in a few words." },
-          code: { type: "string", description: "JavaScript function body. Top-level await works." },
+          description: { type: "string", description: "A few words." },
+          code: { type: "string", description: "Body of an async function." },
           timeoutMs: {
             type: "integer",
-            description: `Limit for the script's own running time, without its tool calls. Default ${DEFAULT_TIMEOUT_MS}.`,
+            description: `Limit without the time of tool calls. Defaults to ${DEFAULT_TIMEOUT_MS}.`,
           },
         },
         ["code"],
