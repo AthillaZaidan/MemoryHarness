@@ -9,7 +9,7 @@ import {
   readTextArgument,
   type HarnessTool,
 } from "../api-lane/toolset.js";
-import type { ToolExecution } from "../api-lane/tools.js";
+import type { ShellHandOff, ToolExecution } from "../api-lane/tools.js";
 import { sanitizeShellEnv } from "../core/permissions.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import type { NoticeBoard } from "./notices.js";
@@ -46,6 +46,12 @@ export interface BackgroundShellsOptions {
   onExit?: (job: ShellJobView) => void;
 }
 
+export interface AdoptedShell {
+  child: ChildProcess;
+  output: Buffer;
+  startedAt: number;
+}
+
 class ShellJob implements ShellJobView {
   readonly id: string;
   readonly command: string;
@@ -55,6 +61,7 @@ class ShellJob implements ShellJobView {
   exitCode: number | null = null;
   endedAt: number | undefined;
   isAnnounced = false;
+  isUserLed = false;
   readonly closed: Promise<void>;
   private readonly child: ChildProcess;
   private readonly fd: number;
@@ -65,21 +72,24 @@ class ShellJob implements ShellJobView {
   private dropped = 0;
   private tail = Buffer.alloc(0);
 
-  constructor(id: string, command: string, options: BackgroundShellsOptions) {
+  constructor(id: string, command: string, options: BackgroundShellsOptions, adopted?: AdoptedShell) {
     this.id = id;
     this.command = command;
     this.now = options.now ?? Date.now;
-    this.startedAt = this.now();
+    this.startedAt = adopted?.startedAt ?? this.now();
     this.logPath = path.join(options.logDir, `${id}.log`);
     mkdirSync(options.logDir, { recursive: true, mode: 0o700 });
     this.fd = openSync(this.logPath, "w+", 0o600);
-    this.child = spawn("/bin/sh", ["-c", command], {
-      cwd: options.cwd,
-      env: sanitizeShellEnv(options.env ?? process.env),
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    });
+    this.child =
+      adopted?.child ??
+      spawn("/bin/sh", ["-c", command], {
+        cwd: options.cwd,
+        env: sanitizeShellEnv(options.env ?? process.env),
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      });
     registerChildProcess(this.child.pid);
+    if (adopted) this.append(adopted.output);
     this.child.stdout!.on("data", (chunk: Buffer) => this.append(chunk));
     this.child.stderr!.on("data", (chunk: Buffer) => this.append(chunk));
     this.closed = new Promise((resolve) => {
@@ -98,6 +108,8 @@ class ShellJob implements ShellJobView {
       });
       this.child.on("close", finish);
     });
+    this.child.stdout!.resume();
+    this.child.stderr!.resume();
   }
 
   get pid(): number | undefined {
@@ -254,14 +266,39 @@ export class BackgroundShells {
     return [...this.jobs.values()];
   }
 
+  get hasRoom(): boolean {
+    return !this.isClosed && this.list().filter(({ status }) => status === "running").length < MAX_JOBS;
+  }
+
+  get handOff(): ShellHandOff {
+    const { notices } = this.options;
+    const { adopt } = this;
+    const hasRoom = (): boolean => this.hasRoom;
+    return {
+      get hasRoom() {
+        return hasRoom();
+      },
+      onRequest: (listener) =>
+        notices.onHurry((reason) => {
+          if (reason === "background") listener();
+        }),
+      adopt,
+    };
+  }
+
+  readonly adopt = (command: string, shell: AdoptedShell, { isUserLed = false } = {}): ShellJobView => {
+    const job = this.open(command, shell);
+    job.isUserLed = isUserLed;
+    job.takeNewOutput();
+    return job;
+  };
+
   readonly start = async (command: string): Promise<ToolExecution> => {
     if (this.isClosed) throw new Error("The session is closing");
-    if (this.list().filter(({ status }) => status === "running").length >= MAX_JOBS) {
+    if (!this.hasRoom) {
       throw new Error(`${MAX_JOBS} background commands are already running; stop one first`);
     }
-    const job = new ShellJob(`bg_${this.firstNumber + this.jobs.size}`, command, this.options);
-    this.jobs.set(job.id, job);
-    void job.closed.then(() => this.settle(job));
+    const job = this.open(command);
     const early = new Promise<void>((resolve) => {
       setTimeout(resolve, this.options.earlyExitMs ?? EARLY_EXIT_MS);
     });
@@ -385,6 +422,13 @@ export class BackgroundShells {
     };
   }
 
+  private open(command: string, adopted?: AdoptedShell): ShellJob {
+    const job = new ShellJob(`bg_${this.firstNumber + this.jobs.size}`, command, this.options, adopted);
+    this.jobs.set(job.id, job);
+    void job.closed.then(() => this.settle(job));
+    return job;
+  }
+
   private require(id: string): ShellJob {
     const job = this.jobs.get(id);
     if (!job) throw new Error(`No background command ${id} in this session`);
@@ -402,6 +446,7 @@ export class BackgroundShells {
         source: job.id,
         title: `${job.id} ${state}: ${job.command}`,
         text: `Background command ${job.id} (${job.command}) ${state}.${output ? ` Last output:\n${output}` : ""}`,
+        ...(job.isUserLed ? { isQuiet: true } : {}),
       });
     }, 0);
   }
