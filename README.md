@@ -33,7 +33,7 @@ It is written from scratch in TypeScript and has no runtime dependencies.
 | Context rot | Dead ends, stack traces and repeated reads pile up and distract the model | The model explores in a **branch**. Only a summary (`fold`) or the reason it failed (`discard`) returns to the main conversation, called the trunk |
 | Lost prompt cache | Editing or compacting earlier turns makes the provider process them again at full price | History is an append-only tree. A branch splits off at a tool result, so everything before it stays byte-identical and cached |
 | Oversized tool output | One large log fills the context, and cutting it can hide the real error | Outputs over 16 KB go to disk **before** they enter history. The model sees a preview of up to 8 KB and searches the rest with `unfold` |
-| Switching models | Another model needs the whole transcript, and the first model's cache can expire meanwhile | A compact **capsule** replaces the transcript. `/model` and `/borrow` show the estimated cost first |
+| Switching models | Another model needs the whole transcript, and the first model's cache can expire meanwhile | A compact **capsule** replaces the transcript, and the full conversation stays in a file that the new model can search. `mh` shows the estimated cost first |
 
 A small branch is merged whole, because a summary would save nothing. Discarding a branch drops it from context only. It never reverts files; the model is told which files changed.
 
@@ -100,12 +100,10 @@ Without a choice, `mh` uses the lane in your [configuration](#configuration), th
 
 Type a request and press Enter. Type `/` to search commands, `@` to attach a file, and `!` to run a shell command yourself. You can keep typing while the model works; your message reaches it after the current step.
 
-Long work does not hold the prompt. Ctrl-T opens a tab for each agent, where you can watch it, send it a message or stop it. Ctrl-B moves a running shell command to the background.
-
 | Command | What it does |
 | --- | --- |
 | `/branch [goal]` | Explore a goal in a branch |
-| `/model` | Move the session to another model |
+| `/model [lane\|model]` | Move the session to another model. It changes at once, and your next message brings the summary along |
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/tree` | Show the trunk, its branches and how each one ended |
