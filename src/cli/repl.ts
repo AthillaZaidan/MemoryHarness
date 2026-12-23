@@ -61,6 +61,8 @@ import { renderCommand, splitArguments, type CustomCommand } from "../customize/
 import { renderSkill, type Skill } from "../customize/skills.js";
 import type { McpServerConfig } from "../mcp/config.js";
 import type { McpHub, McpServerView } from "../mcp/hub.js";
+import type { PluginHost } from "../plugins/host.js";
+import type { PluginCommand } from "../plugins/types.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
 import { createAgentHost, listReadyLanes } from "./agent-host.js";
@@ -694,7 +696,12 @@ export class ReplSession {
     const { commands, skills } = this.customizations;
     return [
       ...this.commands.flatMap(({ name, aliases = [] }) => [name, ...aliases]),
-      ...[...commands, ...skills, ...(this.options.mcp?.prompts ?? [])].map(({ name }) => name),
+      ...[
+        ...commands,
+        ...skills,
+        ...(this.options.plugins?.commands ?? []),
+        ...(this.options.mcp?.prompts ?? []),
+      ].map(({ name }) => name),
     ];
   }
 
@@ -730,6 +737,7 @@ export class ReplSession {
   ): Promise<PromptResult> {
     await this.prepare();
     const input = (await this.expandSlash(prompt)) ?? (await this.readInput(prompt));
+    if (!`${input.text}${suffix}`.trim()) return { stopReason: "end_turn", text: "" };
     const turn = new AbortController();
     this.turn = turn;
     this.busy = true;
@@ -787,7 +795,7 @@ export class ReplSession {
       if (command) return (await command.run(rest)) ?? "continue";
       const input = await this.expandSlash(text);
       if (!input) throw new Error(`Unknown command /${name}. Type /help for the list.`);
-      await this.runPrompt(input);
+      if (input.text.trim()) await this.runPrompt(input);
       return "continue";
     } catch (error) {
       this.print(style(this.screen.caps, "error", `error: ${describeError(error)}`));
@@ -1428,7 +1436,27 @@ export class ReplSession {
     if (command) return this.expandCommand(command, rest, typed);
     const skill = skills.find((candidate) => candidate.name === name);
     if (skill) return this.expandSkill(skill, rest, typed);
+    const pluginCommand = await this.findPluginCommand(name);
+    if (pluginCommand) return this.runPluginCommand(pluginCommand, rest, typed);
     return this.expandMcpPrompt(name, rest, typed);
+  }
+
+  private async findPluginCommand(name: string): Promise<PluginCommand | undefined> {
+    const { plugins } = this.options;
+    if (plugins?.isLoading) await this.prepare();
+    return plugins?.commands.find((command) => command.name === name);
+  }
+
+  private async runPluginCommand(
+    command: PluginCommand,
+    argumentText: string,
+    typed: string,
+  ): Promise<LaneTurnInput> {
+    const { projectRoot: workspace } = this.store;
+    const result = (await command.run(argumentText.trim(), { workspace })) ?? {};
+    const { prompt = "", message } = typeof result === "string" ? { prompt: result } : result;
+    if (message) this.print(sanitizeText(message));
+    return { text: prompt, typed };
   }
 
   private async expandMcpPrompt(
