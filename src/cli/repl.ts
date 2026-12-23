@@ -40,7 +40,7 @@ import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
 import { KeyStore } from "../core/credentials.js";
 import { ProjectGrants } from "../core/project-grants.js";
-import { FileSessionStore, resolveSessionDir } from "../core/session-store.js";
+import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
 import { loadPricingTable } from "../core/telemetry.js";
 import {
   systemClock,
@@ -111,19 +111,29 @@ import { pickFromMenu, type MenuItem } from "./menu.js";
 import { listModels, type ModelChoice } from "./models.js";
 import { createSuggest } from "./suggest.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
+import { BONSAI_MIN_COLUMNS, growBonsai, type Leaf } from "./ui/bonsai.js";
+import { LiveScreen } from "./ui/live-screen.js";
+import { cascade, easeOut, type Hue, play, type Reveal, wipe } from "./ui/motion.js";
 import { InlineScreen, SAP_FRAMES, type Screen } from "./ui/screen.js";
 import { renderTrunkStats } from "./ui/stats.js";
 import { buildSessionTree, renderTree } from "./ui/tree.js";
 import {
   describeActivity,
+  describeKeys,
   friendlyModel,
   heatStyle,
+  renderLivePrompt,
   renderMeter,
   renderTrunkBanner,
+  renderTrunkNotes,
   renderTrunkFooter,
   renderTrunkPrompt,
   Trunk,
+  type LiveWork,
+  shortenPath,
+  type TrunkBannerState,
   type TrunkFrame,
+  type TrunkPromptState,
 } from "./ui/trunk.js";
 import { sanitizeLine, sanitizeText, stripAnsi, truncateWidth } from "./ui/width.js";
 import { runUserShell } from "./user-shell.js";
@@ -167,6 +177,11 @@ const REF_KINDS: Readonly<Record<string, string>> = {
   ep: "earlier conversation",
 };
 const MODEL_LIST_TTL_MS = 300_000;
+const STEP_REVEAL_MS = 260;
+const FOOTER_REVEAL_MS = 420;
+const LIST_REVEAL_MS = 380;
+const BANNER_MS = 1_100;
+const FAREWELL_MS = 700;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -441,7 +456,7 @@ class TurnView {
 
   readonly trunk: Trunk | undefined;
 
-  constructor(screen: Screen, trunk?: Trunk) {
+  constructor(screen: Screen, trunk?: Trunk, listAgents: () => LiveWork["agents"] = () => []) {
     this.screen = screen;
     this.trunk = trunk;
     if (!trunk || !screen.setLive) return;
@@ -515,11 +530,11 @@ class TurnView {
         this.showToolResult(event);
         return;
       case "branch_progress":
-        this.screen.setStatus(`${event.branchId} step ${event.step}/${event.maxSteps}`);
+        this.setPhase(`${event.branchId} step ${event.step}/${event.maxSteps}`);
         return;
       case "branch_event":
         this.showBranch(event);
-        this.screen.setStatus("waiting");
+        this.setPhase("waiting");
         return;
       case "error":
         this.showError(event);
@@ -540,25 +555,29 @@ class TurnView {
     this.screen.commit(text);
   }
 
+  private grow(text: string, hue: Hue): void {
+    if (this.screen.reveal) this.screen.reveal(wipe(this.screen.caps, hue, text), STEP_REVEAL_MS);
+    else this.commit(text);
+  }
+
   private beginText(): void {
     if (this.trunk) this.commit(this.trunk.beginText());
   }
 
   private showBranch(event: EventOf<"branch_event">): void {
     const goal = event.action === "open" ? this.branchGoal : undefined;
-    this.commit(
-      this.trunk?.branch(event, goal) ?? renderBranchEvent(event, { caps: this.screen.caps, goal }),
-    );
+    if (this.trunk) this.grow(this.trunk.branch(event, goal), "bough");
+    else this.commit(renderBranchEvent(event, { caps: this.screen.caps, goal }));
   }
 
   private showStatus({ phase, retryInMs }: EventOf<"status">): void {
     const wait = retryInMs === undefined ? "" : ` in ${(retryInMs / 1_000).toFixed(1)}s`;
-    this.screen.setStatus(`${phase}${wait}`);
+    this.setPhase(`${phase}${wait}`);
   }
 
   private streamText({ messageId, text }: EventOf<"text_delta">): void {
     if (!this.markdown) {
-      this.screen.setStatus(undefined);
+      if (!this.trunk || !this.screen.setLive) this.screen.setStatus(undefined);
       this.beginText();
     }
     this.markdown ??= new StreamingMarkdownRenderer({ caps: this.screen.caps });
@@ -584,7 +603,10 @@ class TurnView {
     const call = this.calls.get(toolCallId);
     if (this.trunk) {
       const target = call ? describeToolCall(call.toolCall) : "";
-      this.screen.setStatus(`${describeActivity(toolName)} ${target}`);
+      if (this.screen.setLive) {
+        this.running.set(toolCallId, { name: toolName, target, startedAt: Date.now() });
+        this.screen.flush();
+      } else this.screen.setStatus(`${describeActivity(toolName)} ${target}`);
       return;
     }
     if (call) this.commit(renderToolStart(call.toolCall, { caps: this.screen.caps }));
@@ -593,6 +615,8 @@ class TurnView {
 
   private showToolResult({ toolResult }: EventOf<"tool_result">): void {
     const call = this.calls.get(toolResult.toolUseId);
+    this.running.delete(toolResult.toolUseId);
+    if (this.running.size === 0) this.since = Date.now();
     if (call?.toolCall.name === "branch" && toolResult.content.startsWith("Entered branch")) return;
     if (this.trunk && call && isUnreadableCall(call.toolCall.args)) return;
     if (this.trunk && SELF_SHOWN_TOOLS.has(call?.toolCall.name ?? "") && !toolResult.isError) return;
@@ -729,11 +753,13 @@ export class ReplSession {
     this.io = options.io;
     this.options = options;
     const caps = options.io.caps ?? detectTermCaps({ stream: {}, plain: true });
-    this.screen = new InlineScreen({
-      output: options.io,
-      caps,
-      ...(isRich(caps) ? { frames: SAP_FRAMES, showsElapsed: true } : {}),
-    });
+    this.screen = caps.motion
+      ? new LiveScreen({ output: options.io, caps })
+      : new InlineScreen({
+          output: options.io,
+          caps,
+          ...(isRich(caps) ? { frames: SAP_FRAMES, showsElapsed: true } : {}),
+        });
     this.store = store;
     this.clock = options.clock ?? systemClock;
     this.createLane = options.createLane ?? createDefaultLane;
@@ -869,38 +895,115 @@ export class ReplSession {
   get prompt(): string {
     const lane = this.activeLane;
     const branch = lane instanceof ApiLane ? lane.activeBranch : null;
-    if (isRich(this.screen.caps)) {
-      const { mode } = this.permissions;
-      return renderTrunkPrompt(
-        {
-          modelId: lane.modelId,
-          warmth: lane.lastActiveAt > 0 ? lane.warmth(this.clock.now()) : undefined,
-          mode: mode === "ask" ? undefined : mode,
-          pausedBranchId: branch?.branchId,
-        },
-        this.screen.caps,
-      );
-    }
+    if (isRich(this.screen.caps)) return renderTrunkPrompt(this.promptState, this.screen.caps);
     return `mh:${this.manager.activeKey}${branch ? `[${branch.branchId} paused]` : ""}> `;
+  }
+
+  private get promptState(): TrunkPromptState {
+    const lane = this.activeLane;
+    const { mode } = this.permissions;
+    return {
+      modelId: lane.modelId,
+      warmth: lane.lastActiveAt > 0 ? lane.warmth(this.clock.now()) : undefined,
+      mode: mode === "ask" ? undefined : mode,
+      pausedBranchId: lane instanceof ApiLane ? lane.activeBranch?.branchId : undefined,
+    };
+  }
+
+  animatePrompt(frame: number): string {
+    const { lastActiveAt, ttlMs } = this.activeLane;
+    const remaining = lastActiveAt > 0 ? (lastActiveAt + ttlMs - this.clock.now()) / ttlMs : undefined;
+    return renderLivePrompt({ ...this.promptState, remaining }, this.screen.caps, frame);
+  }
+
+  private get leaves(): Leaf[] {
+    return visibleRecords(this.store).flatMap((record): Leaf[] => {
+      if (record.kind === "branch_close") return [record.exit === "discard" ? "discard" : "fold"];
+      const isPrompt =
+        record.kind === "turn_event" &&
+        record.type === "user" &&
+        !record.text?.startsWith(HARNESS_TEXT_PREFIX);
+      return isPrompt ? ["turn"] : [];
+    });
+  }
+
+  async greet(isSkipped: () => boolean): Promise<void> {
+    const { caps } = this.screen;
+    const write = (text: string): void => this.io.write(text);
+    if (!isRich(caps) || caps.columns < BONSAI_MIN_COLUMNS) return write(this.banner);
+    const { source, directory, mode, notes } = this.describeSession();
+    const muted = (text: string): string => style(caps, "muted", text);
+    const tree = growBonsai(
+      {
+        seed: this.store.sessionId,
+        leaves: this.leaves,
+        text: [
+          style(caps, "bold", "MemoryHarness"),
+          `${style(caps, "bold", friendlyModel(this.activeLane.modelId))} ${muted(`through ${source}`)}`,
+          muted(`${directory}  ·  ${mode}`),
+          "",
+          describeKeys(caps),
+        ],
+      },
+      caps,
+    );
+    const ground = renderTrunkNotes(notes, caps);
+    await play((progress) => (progress < 1 ? `\n${tree(progress)}` : `\n${tree(1)}\n${ground}`), {
+      write,
+      caps,
+      durationMs: BANNER_MS,
+      isSkipped,
+    });
+  }
+
+  async sayGoodbye(isSkipped: () => boolean): Promise<void> {
+    const { caps } = this.screen;
+    const { sessionId } = this.store;
+    const write = (text: string): void => this.io.write(text);
+    const { leaves } = this;
+    if (!isRich(caps) || caps.columns < BONSAI_MIN_COLUMNS || leaves.length === 0) {
+      return write(`\nSession saved. Resume it with --session ${sessionId}\n`);
+    }
+    const turns = leaves.filter((leaf) => leaf === "turn").length;
+    const branches = leaves.length - turns;
+    const muted = (text: string): string => style(caps, "muted", text);
+    const grown = [plural(turns, "turn"), ...(branches > 0 ? [`${branches} ${branches === 1 ? "branch" : "branches"}`] : [])];
+    const tree = growBonsai(
+      {
+        seed: sessionId,
+        leaves,
+        isRooted: false,
+        text: [
+          style(caps, "bold", "Session saved"),
+          muted(`it grew ${grown.join(" and ")}`),
+          "",
+          muted("pick it up again with"),
+          `mh --resume ${sessionId}`,
+        ],
+      },
+      caps,
+    );
+    await play((progress) => `\n${tree(progress)}`, { write, caps, durationMs: FAREWELL_MS, isSkipped });
+  }
+
+  private describeSession(): Omit<TrunkBannerState, "modelId"> {
+    const { kind } = this.targets.get(this.manager.activeKey!)!;
+    const home = this.options.homeDir ?? homedir();
+    const { projectRoot } = this.store;
+    const directory = projectRoot.startsWith(`${home}/`) ? `~${projectRoot.slice(home.length)}` : projectRoot;
+    return {
+      source: kind === "sim" ? "the offline simulator" : kind,
+      directory: shortenPath(sanitizeLine(directory)),
+      mode: MODE_TEXT[this.permissions.mode],
+      notes: this.startupNotes.flatMap((note) => note.split("\n")),
+    };
   }
 
   get banner(): string {
     const lane = this.activeLane;
-    const kind = this.targets.get(this.manager.activeKey!)!.kind;
-    const isSimulated = kind === "sim";
+    const isSimulated = this.targets.get(this.manager.activeKey!)!.kind === "sim";
     if (isRich(this.screen.caps)) {
-      const home = this.options.homeDir ?? homedir();
-      const { projectRoot } = this.store;
-      return renderTrunkBanner(
-        {
-          modelId: lane.modelId,
-          source: isSimulated ? "the offline simulator" : kind,
-          directory: projectRoot.startsWith(`${home}/`) ? `~${projectRoot.slice(home.length)}` : projectRoot,
-          mode: MODE_TEXT[this.permissions.mode],
-          notes: this.startupNotes.flatMap((note) => note.split("\n")),
-        },
-        this.screen.caps,
-      );
+      return renderTrunkBanner({ modelId: lane.modelId, ...this.describeSession() }, this.screen.caps);
     }
     return [
       `MemoryHarness session ${this.store.sessionId} in ${this.store.projectRoot}`,
@@ -998,6 +1101,7 @@ export class ReplSession {
       this.printError(error);
       return "continue";
     } finally {
+      await this.screen.settled?.();
       this.busy = false;
     }
   }
@@ -1147,7 +1251,7 @@ export class ReplSession {
   }
 
   private showAgentActivity({ id, activity }: AgentView, event: LaneEvent): void {
-    if (event.type !== "tool_call" || !this.turn) return;
+    if (event.type !== "tool_call" || !this.turn || this.screen.setLive) return;
     this.screen.setStatus(sanitizeLine(`${id} ${activity}`));
   }
 
@@ -1185,7 +1289,7 @@ export class ReplSession {
         group: "Context",
         usage: "/tree",
         summary: "Show each lane's trunk, branches, and recall refs",
-        run: () => this.print(this.renderTree()),
+        run: () => this.unfurl(cascade(this.screen.caps, "bough", this.renderTree())),
       },
       {
         name: "unfold",
@@ -1243,7 +1347,7 @@ export class ReplSession {
         aliases: ["cost"],
         usage: "/stats",
         summary: "Show cache hit rate, cost, tokens, and lane warmth (alias /cost)",
-        run: () => this.print(this.renderStats()),
+        run: () => this.unfurl((growth) => this.renderStats(easeOut(growth))),
       },
       {
         name: "tasks",
@@ -1332,7 +1436,7 @@ export class ReplSession {
         group: "Session",
         usage: "/help",
         summary: "Show this list",
-        run: () => this.print(this.renderHelp()),
+        run: () => this.unfurl(cascade(this.screen.caps, "ember", this.renderHelp())),
       },
       { name: "exit", group: "Session", usage: "/exit", summary: "Close the session", run: () => "exit" },
     ];
@@ -1345,6 +1449,11 @@ export class ReplSession {
 
   private print(text: string): void {
     this.screen.commit(text);
+  }
+
+  private unfurl(reveal: Reveal, durationMs = LIST_REVEAL_MS): void {
+    if (this.screen.reveal) this.screen.reveal(reveal, durationMs);
+    else this.print(reveal(1));
   }
 
   private get isInteractive(): boolean {
@@ -1442,6 +1551,8 @@ export class ReplSession {
     const all: ModelChoice[] = [...known.map(({ kind, modelId }) => ({ kind, modelId })), ...this.modelList.found];
     const order = (kind: LaneKind): number =>
       kind === active.kind ? -1 : kind === "sim" ? LANE_KINDS.length : LANE_KINDS.indexOf(kind);
+    const isActive = ({ kind, modelId }: ModelChoice): boolean =>
+      kind === active.kind && modelId === active.modelId;
     return this.pick(
       title,
       all
@@ -1843,10 +1954,16 @@ export class ReplSession {
           isInBranch: this.findOpenBranch() !== undefined,
         })
       : undefined;
-    const view = new TurnView(this.screen, trunk);
+    const view = new TurnView(this.screen, trunk, () =>
+      this.agents
+        .list()
+        .filter(({ status }) => status === "running")
+        .map(({ id, activity, description, startedAt }) => ({ id, activity: activity || description, startedAt })),
+    );
     this.view = view;
     this.turn = turn;
-    this.screen.setStatus("waiting");
+    view.setPhase("waiting");
+    if (!this.screen.setLive) this.screen.setStatus("waiting");
     try {
       return await run(turn.signal, view);
     } finally {
@@ -2408,7 +2525,7 @@ export class ReplSession {
     ).length;
   }
 
-  private renderStats(): string {
+  private renderStats(growth = 1): string {
     const { telemetry } = this.services;
     const summary = telemetry.getSummary();
     const percent = (rate: number, requests: number): string =>
@@ -2432,7 +2549,7 @@ export class ReplSession {
             ]
           : [],
       );
-      return renderTrunkStats({ summary, unpricedRequests: unpriced, agents, lanes }, this.screen.caps);
+      return renderTrunkStats({ summary, unpricedRequests: unpriced, agents, lanes }, this.screen.caps, growth);
     }
     const lanes = this.manager.listLanes().flatMap(({ key, lane }) => {
       if (!lane) return [];
@@ -2486,6 +2603,7 @@ export type RunReplOptions = Omit<ReplSessionOptions, "io" | "instructions"> & {
   theme?: Theme;
   plain?: boolean;
   noColor?: boolean;
+  motion?: boolean;
 };
 
 export function applyConfig(options: RunReplOptions): RunReplOptions {
@@ -2500,6 +2618,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     effort: options.effort ?? config.effort,
     contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
     theme: options.theme ?? config.theme,
+    motion: options.motion ?? config.motion,
     search: options.search ?? user.search,
     mcpServers: options.mcpServers ?? mcp.servers,
     permissionRules: options.permissionRules ?? {
@@ -2698,6 +2817,7 @@ async function readLineOrNotice(
       signal: wake.signal,
       keepDraft: true,
       continuationPrompt: session.continuationPrompt,
+      animate: (frame) => session.animatePrompt(frame),
     });
     return line === undefined && wake.signal.aborted ? null : line;
   } finally {
@@ -2714,10 +2834,10 @@ export async function runRepl(
 ): Promise<number> {
   const configured = applyConfig(options);
   const { projectRoot, homeDir, baseDir } = configured;
-  const { theme, plain, noColor } = configured;
+  const { theme, plain, noColor, motion } = configured;
   const mcp = startMcp(configured);
   const plugins = configured.plugins ?? startPluginHost(configured);
-  const caps = detectTermCaps({ stream: output, theme, plain, noColor });
+  const caps = detectTermCaps({ stream: output, theme, plain, noColor, motion });
   let session: ReplSession | undefined;
   let interruptedOnce = false;
   let exitCode = 0;
@@ -2803,8 +2923,12 @@ export async function runRepl(
   };
   closed?.addEventListener("abort", onClosed, { once: true });
   try {
+    const greet = (opened: ReplSession): Promise<void> => {
+      const { lastInputAt } = input;
+      return opened.greet(() => input.lastInputAt !== lastInputAt || exitCode !== 0);
+    };
     session = await open();
-    write(session.banner);
+    await greet(session);
     for (;;) {
       const line = await readLineOrNotice(session, input);
       if (line === null) {
@@ -2821,12 +2945,12 @@ export async function runRepl(
         const next = await open(outcome);
         await session.close();
         session = next;
-        write(session.banner);
+        await greet(session);
       } catch (error) {
         write(`error: ${describeError(error)}\n`);
       }
     }
-    write(`\nSession saved. Resume it with --session ${session.store.sessionId}\n`);
+    await session.sayGoodbye(() => exitCode !== 0);
     return exitCode;
   } finally {
     process.off("SIGINT", onInterrupt);
