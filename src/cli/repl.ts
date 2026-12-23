@@ -80,8 +80,7 @@ import {
   ollamaSupportsImages,
   pickOllamaModel,
   probeOllama,
-  type DetectedLane,
-} from "./detect-lane.js";
+  type DetectedLane, probeAgy, probeClaude } from "./detect-lane.js";
 import { renderDoctorReport, runDoctor } from "./doctor.js";
 import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
@@ -157,6 +156,14 @@ const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
 const SWITCH_CONFIRM_TOKENS = 10_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const MAX_STARTUP_PROBLEMS = 3;
+const SELF_SHOWN_TOOLS: ReadonlySet<string> = new Set(["branch", "fold", "discard", "question"]);
+const REF_KINDS: Readonly<Record<string, string>> = {
+  out: "large tool output",
+  br: "closed branch",
+  cap: "handoff to another model",
+  ep: "earlier conversation",
+};
+const MODEL_LIST_TTL_MS = 300_000;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -194,6 +201,7 @@ export interface ReplIo {
 }
 
 export interface ReplSessionOptions extends LaneSettings {
+  findModels?: () => Promise<ModelChoice[]>;
   projectRoot: string;
   io: ReplIo;
   lane?: LaneKind;
@@ -669,6 +677,8 @@ export class ReplSession {
   private readonly customizations: Customizations;
   private turn: AbortController | undefined;
   private busy = false;
+  private view: TurnView | undefined;
+  private modelList: { at: number; found: ModelChoice[] } | undefined;
   private isStarted = false;
   private isSteerable = false;
   private readonly shellOutputs: string[] = [];
@@ -732,6 +742,11 @@ export class ReplSession {
               await this.io.input?.drain();
               return promptQuestions(questions, {
                 ask: (question, stop) => this.io.ask(question, stop),
+                pick:
+                  this.isInteractive && caps.cursor
+                    ? (title, items, stop) =>
+                        pickFromMenu(title, items, { input: this.io.input!, write, caps, signal: stop })
+                    : undefined,
                 write,
                 caps,
                 signal: signal ?? this.turn?.signal,
@@ -1208,8 +1223,9 @@ export class ReplSession {
         usage: "/logout <account>",
         summary: "Sign out, or remove a saved API key",
         run: async (rest) => {
-          if (!rest.trim()) throw new Error("Usage: /logout <account>");
-          await logout(rest, this.loginTools);
+          if (!rest.trim() && !this.isInteractive) throw new Error("Usage: /logout <account>");
+          await logout(rest.trim() || undefined, this.loginTools);
+          this.modelList = undefined;
         },
       },
       {
@@ -1339,6 +1355,59 @@ export class ReplSession {
     } finally {
       this.turn = undefined;
     }
+  }
+
+  private async pick<T>(title: string, items: readonly MenuItem<T>[]): Promise<T | undefined> {
+    const { input } = this.io;
+    if (!input?.isInteractive || items.length === 0) return undefined;
+    const pending = new AbortController();
+    this.turn = pending;
+    try {
+      return await this.withPrompt((write) =>
+        pickFromMenu(title, items, { input, write, caps: this.screen.caps, signal: pending.signal }),
+      );
+    } finally {
+      this.turn = undefined;
+    }
+  }
+
+  private async askFor(question: string, usage: string): Promise<string | undefined> {
+    if (!this.isInteractive) throw new Error(usage);
+    return (await this.askLine(`${style(this.screen.caps, "bough", "?")} ${question} `))?.trim() || undefined;
+  }
+
+  private async pickModel(title: string): Promise<string | undefined> {
+    const now = this.clock.now();
+    if (!this.modelList || now - this.modelList.at > MODEL_LIST_TTL_MS) {
+      const found = await this.withStatus("looking up the models you can use", async () => {
+        if (this.options.findModels) return this.options.findModels();
+        const [claude, agy, ollama] = await Promise.all([probeClaude(), probeAgy(), probeOllama()]);
+        const ready = listReadyLanes().filter(
+          (kind) => (kind !== "claude-cli" || claude) && (kind !== "agy-cli" || agy),
+        );
+        return listModels([...ready, ...(ollama.isReachable ? (["ollama"] as const) : []), "sim"]);
+      });
+      this.modelList = { at: now, found };
+    }
+    const active = this.targets.get(this.manager.activeKey!)!;
+    const known = [...this.targets.values()].filter(
+      ({ kind, modelId }) =>
+        !this.modelList!.found.some((model) => model.kind === kind && model.modelId === modelId),
+    );
+    const all: ModelChoice[] = [...known.map(({ kind, modelId }) => ({ kind, modelId })), ...this.modelList.found];
+    const order = (kind: LaneKind): number =>
+      kind === active.kind ? -1 : kind === "sim" ? LANE_KINDS.length : LANE_KINDS.indexOf(kind);
+    return this.pick(
+      title,
+      all
+        .toSorted((left, right) => order(left.kind) - order(right.kind))
+        .map(({ kind, modelId, detail }) => ({
+          value: `${kind}:${modelId}`,
+          label: `${kind}:${modelId}`,
+          detail,
+          isCurrent: kind === active.kind && modelId === active.modelId,
+        })),
+    );
   }
 
   private async confirm(question: string): Promise<boolean> {
@@ -1474,6 +1543,9 @@ export class ReplSession {
     if (first === "stop") throw new Error("Usage: /tasks [<id> | stop <id|all>]");
     if (first) return this.showTask(first);
     const { shells } = this.runtime;
+    if (this.isInteractive && this.agents.list().length + shells.list().length > 0) {
+      return this.pickTask();
+    }
     const lines = [
       ...this.agents.list().map((agent) => {
         const { description, activity } = agent;
@@ -1522,6 +1594,7 @@ export class ReplSession {
     const [action, name] = rest.trim().split(/\s+/);
     const show = (servers: readonly McpServerView[]): void =>
       this.print(renderMcpServers(servers, caps));
+    if (!action && mcp && mcp.list().length > 0 && this.isInteractive) return this.pickMcpServer(mcp);
     if (!action) return show(mcp?.list() ?? []);
     if (!mcp || !name) throw new Error(MCP_USAGE);
     switch (action) {
@@ -1555,6 +1628,7 @@ export class ReplSession {
       caps: screen.caps,
       print: (text) => this.print(text),
       ask: isInteractive ? (question) => this.askLine(question) : undefined,
+      pick: isInteractive ? (title, items) => this.pick(title, items) : undefined,
       askSecret:
         isInteractive && io.askSecret
           ? (question) => this.withPrompt(() => io.askSecret!(question))
@@ -1571,6 +1645,7 @@ export class ReplSession {
 
   private async signIn(name: string | undefined): Promise<void> {
     const account = await login(name, this.loginTools);
+    this.modelList = undefined;
     const active = this.targets.get(this.manager.activeKey!)?.kind;
     if (!account?.lane || account.lane === active) return;
     if (active === "sim") await this.switchLane(account.lane);
@@ -1585,6 +1660,13 @@ export class ReplSession {
     const approved = action ? await this.withStatus("loading plugins", async () => plugins?.trust()) : [];
     if (action && !approved?.length) throw new Error("No plugin is waiting for approval.");
     this.print(renderPlugins(plugins?.list() ?? [], this.screen.caps));
+    const isWaiting = !action && plugins?.list().some(({ status }) => status === "untrusted");
+    if (!isWaiting) return;
+    const choice = await this.pick("Plugins in this repository want to run code with your access", [
+      { value: "later", label: "Not now", detail: "read them first" },
+      { value: "trust", label: "Approve and load them" },
+    ]);
+    if (choice === "trust") await this.managePlugins("trust");
   }
 
   private async signInToMcp(mcp: McpHub, name: string): Promise<McpServerView> {
@@ -1630,6 +1712,7 @@ export class ReplSession {
     }
     if (action) throw new Error("Usage: /permissions [mode <mode> | remove <n>]");
     this.print(this.renderPermissions());
+    await this.pickPermission();
   }
 
   private renderPermissions(): string {
@@ -1657,6 +1740,18 @@ export class ReplSession {
   private openSession(rest: string): SessionChange | void {
     const sessionId = rest.trim();
     const { projectRoot, baseDir } = this.options;
+    const others = (): MenuItem<string>[] =>
+      listSessions({ projectRoot, baseDir })
+        .filter(({ sessionId: id }) => id !== this.store.sessionId)
+        .map(({ sessionId: value, title, updatedAt, modelId, turns }) => ({
+          value,
+          label: title,
+          detail: [formatAge(updatedAt, this.clock.now()), plural(turns, "turn"), modelId && friendlyModel(modelId)]
+            .filter(Boolean)
+            .join("  "),
+        }));
+    const items = rest.trim() || !this.isInteractive ? [] : others();
+    const sessionId = rest.trim() || (await this.pick("Continue a session", items));
     if (!sessionId) {
       const sessions = listSessions({ projectRoot, baseDir });
       this.print(renderSessionList(sessions, { caps: this.screen.caps, now: this.clock.now() }));
@@ -1962,8 +2057,8 @@ export class ReplSession {
   }
 
   private async branch(rest: string): Promise<void> {
-    const goal = rest.trim();
-    if (!goal) throw new Error("Usage: /branch <goal>");
+    const goal = rest.trim() || (await this.askFor("What should the branch find out?", "Usage: /branch <goal>"));
+    if (!goal) return;
     const lane = this.activeLane;
     if (lane.kind === "cli") {
       throw new Error(
@@ -1983,6 +2078,10 @@ export class ReplSession {
     if (exit === "discard" && !reason) throw new Error("Usage: /discard <reason>");
     const open = this.findOpenBranch();
     if (!open) throw new Error("No branch is paused. Press Ctrl-C inside a branch to pause it.");
+    const reason =
+      rest.trim() ||
+      (exit === "discard" ? await this.askFor("Why did this lead nowhere?", "Usage: /discard <reason>") : "");
+    if (exit === "discard" && !reason) return;
     const outcome = await open.lane.closePausedBranch(exit, reason || undefined);
     this.print(`Branch ${outcome.branchId} closed: ${outcome.exit}`);
     this.print(sanitizeText(outcome.toolResult.content));
@@ -1991,7 +2090,15 @@ export class ReplSession {
   private async unfold(rest: string): Promise<void> {
     const [, ref = "", startLine, charOffset, query = ""] =
       /^(\S*)(?:\s+--from\s+(\d+)(?::(\d+))?(?=\s|$))?\s*([\s\S]*)$/.exec(rest)!;
-    if (!ref) throw new Error("Usage: /unfold <ref> [query]");
+    if (!ref) {
+      const items = this.services.artifacts.list().toReversed();
+      if (!this.isInteractive || items.length === 0) throw new Error("Usage: /unfold <ref> [query]");
+      const chosen = await this.pick(
+        "Stored outputs",
+        items.map((item) => ({ value: item.ref, label: item.ref, detail: REF_KINDS[item.ref.split("_", 1)[0]!] })),
+      );
+      return chosen === undefined ? undefined : this.unfold(chosen);
+    }
     const result = await executeUnfold(this.services.artifacts, {
       ref,
       pattern: query.trim() || undefined,
@@ -2053,6 +2160,12 @@ export class ReplSession {
     const words = rest.split(/\s+/).filter(Boolean);
     const names = words.filter((word) => !word.startsWith("--"));
     const flags = new Set(words.filter((word) => word.startsWith("--")));
+    if (names.length === 0 && this.isInteractive) {
+      const chosen = await this.pickModel("Switch to which model?");
+      const active = this.targets.get(this.manager.activeKey!)!;
+      if (chosen === undefined || chosen === `${active.kind}:${active.modelId}`) return;
+      names.push(chosen);
+    }
     const isValid =
       names.length === 1 &&
       flags.size <= 1 &&
@@ -2104,8 +2217,13 @@ export class ReplSession {
   }
 
   private async borrow(rest: string): Promise<void> {
-    const [, name = "", task = ""] = /^(\S*)\s*([\s\S]*)$/.exec(rest)!;
-    if (!name || !task.trim()) throw new Error("Usage: /borrow <lane|model> <task>");
+    const usage = "Usage: /borrow <lane|model> <task>";
+    const [, typedName = "", typedTask = ""] = /^(\S*)\s*([\s\S]*)$/.exec(rest)!;
+    const name = typedName || (await this.pickModel("Borrow which model for one task?"));
+    if (!name && this.isInteractive) return;
+    const task = typedTask.trim() || (name && (await this.askFor(`What should ${name} do?`, usage)));
+    if (!name && !this.isInteractive) throw new Error(usage);
+    if (!name || !task) return;
     const key = await this.prepareTransfer(name, "borrow");
     if (key === undefined) return;
     const primary = this.activeLane;
@@ -2157,6 +2275,14 @@ export class ReplSession {
 
   private listSkills(): void {
     const { skills } = this.customizations;
+    if (this.isInteractive && skills.length > 0) {
+      const name = await this.pick(
+        "Start a skill",
+        skills.map((skill) => ({ value: skill.name, label: skill.name, detail: skill.description })),
+      );
+      if (name) this.io.input!.prefill(`/${name} `);
+      return;
+    }
     if (skills.length === 0) {
       this.print(
         "No skills. Add one as .memoryharness/skills/<name>/SKILL.md, here or in your home directory.",
