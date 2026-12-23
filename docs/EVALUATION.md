@@ -74,6 +74,42 @@ Token counts are estimates of four characters per token. Costs use the Claude So
 
 Hit rate alone can mislead. In `S5`, `B1` has a much lower hit rate than `A` and still costs less, because it sends far fewer tokens. Compare cost and context first.
 
+## Results
+
+These are the results of `bun run bench` in this repository on 2026-12-23. All offline gates passed. Replies are scripted and caching is simulated, so the numbers show how the harness behaves, not how well a real model uses it. Costs are simulated at Claude Sonnet 5.6 prices.
+
+| Scenario | Arm | Hit rate | Cost (USD) | Cache write tokens | Peak trunk context | Recall | Task |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| S1 | A | 98.4% | $0.8119 | 92,295 | 92,295 | n/a | n/a |
+| S1 | B1 | 97.4% | $0.5790 | 92,478 | 51,641 | n/a | n/a |
+| S1 | B2 | 98.4% | $0.5148 | 57,947 | 57,947 | n/a | n/a |
+| S1 | B3 | 98.3% | $0.4880 | 58,130 | 51,641 | n/a | n/a |
+| S2 | A | 86.1% | $0.0103 | 2,215 | 2,215 | n/a | PASS |
+| S2 | B1 | 86.7% | $0.0117 | 2,457 | 2,047 | n/a | PASS |
+| S2 | B2 | 86.0% | $0.0105 | 2,268 | 2,268 | n/a | PASS |
+| S2 | B3 | 86.6% | $0.0119 | 2,510 | 2,079 | n/a | PASS |
+| S3 | A | 80.0% | $0.7393 | 254,153 | 254,153 | 100.0% | n/a |
+| S3 | B1 | 11.7% | $0.6466 | 255,136 | 2,304 | 100.0% | n/a |
+| S3 | B2 | 89.7% | $0.0291 | 7,663 | 7,663 | 100.0% | n/a |
+| S3 | B3 | 84.2% | $0.0327 | 8,647 | 2,304 | 100.0% | n/a |
+| S4 | A | 90.8% | $0.0274 | 7,196 | 7,196 | 100.0% | n/a |
+| S4 | B1 | 85.0% | $0.0429 | 10,335 | 4,865 | 57.1% | n/a |
+| S4 | B2 | 92.7% | $0.0410 | 9,563 | 9,563 | 100.0% | n/a |
+| S4 | B3 | 86.3% | $0.0675 | 15,018 | 7,746 | 57.1% | n/a |
+| S5 | A | 88.6% | $0.4600 | 138,281 | 138,281 | n/a | PASS |
+| S5 | B1 | 42.0% | $0.3670 | 139,052 | 33,425 | n/a | PASS |
+| S5 | B2 | 89.6% | $0.0465 | 11,763 | 11,763 | n/a | PASS |
+| S5 | B3 | 90.5% | $0.0528 | 12,577 | 10,455 | n/a | PASS |
+
+`S6` tests cache-bug detection and is not part of the comparison: all 5 deliberate bugs were reported, with no false alarms. Every arm in the table had 0 avoidable cache misses and 0 malformed requests.
+
+What the numbers say:
+
+- **Large outputs gain most.** In `S3`, `B3` cuts peak trunk context by 99.1% and cost by 96%. In `S5`, a small repository task, it cuts them by 92.4% and 88.5%.
+- **Branches cost more on small work.** In `S2`, `B1` and `B3` cost more than `A`. Exploring 40,000 tokens pays back after about 3 later requests, 10,000 after about 11, and 2,000 only after about 53.
+- **A fold can lose detail.** In `S4`, `B1` and `B3` recall 57.1%. They answer every question that uses the notes' own words and none that are paraphrased, because `unfold` matches literal text. They also cost more than `A`.
+- **Hit rate alone misleads.** In `S5`, `B1` has less than half of `A`'s hit rate and still costs less.
+
 ## Simulated providers
 
 The simulator hashes the exact bytes of each request and applies each provider's caching rules.
