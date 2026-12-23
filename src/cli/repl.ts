@@ -1042,6 +1042,12 @@ export class ReplSession {
         run: (rest) => this.manageMcp(rest),
       },
       {
+        name: "plugins",
+        usage: "/plugins [trust]",
+        summary: "Show the plugins, or approve the ones in this repository",
+        run: (rest) => this.managePlugins(rest),
+      },
+      {
         name: "skills",
         usage: "/skills",
         summary: "List the skills that the model and you can start",
@@ -1275,6 +1281,16 @@ export class ReplSession {
       default:
         throw new Error(MCP_USAGE);
     }
+  }
+
+  private async managePlugins(rest: string): Promise<void> {
+    const { plugins } = this.options;
+    const action = rest.trim();
+    if (action && action !== "trust") throw new Error("Usage: /plugins [trust]");
+    await this.prepare();
+    const approved = action ? await this.withStatus("loading plugins", async () => plugins?.trust()) : [];
+    if (action && !approved?.length) throw new Error("No plugin is waiting for approval.");
+    this.print(renderPlugins(plugins?.list() ?? [], this.screen.caps));
   }
 
   private async signInToMcp(mcp: McpHub, name: string): Promise<McpServerView> {
