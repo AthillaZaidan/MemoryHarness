@@ -12,6 +12,8 @@ const OUTPUT_LINES = 3;
 const ERROR_LINES = 8;
 const DIFF_LINES = 8;
 const SHOWN_DURATION_MS = 1_000;
+export const SHOWN_THOUGHT_MS = 2_000;
+export const MAX_THOUGHT_CHARS = 4_000;
 const METER_CELLS = 10;
 const MAX_PATH_WIDTH = 48;
 
@@ -72,6 +74,10 @@ export function heatStyle(warmth: Warmth | undefined): StyleName {
 
 export function describeActivity(toolName: string): string {
   return VERBS[toolName]?.text ?? sanitizeLine(toolName);
+}
+
+export function stepColor(toolName: string): StyleName {
+  return VERBS[toolName]?.color ?? "accent";
 }
 
 export interface LiveWork {
@@ -405,7 +411,7 @@ export function renderMeter(caps: TermCaps, tokens: number, budget: number, colo
   return renderBar(caps, ratio, shade);
 }
 
-function describeWarmth({ warmth, warmRemainingMs }: FooterState): string | undefined {
+export function describeWarmth({ warmth, warmRemainingMs }: Pick<FooterState, "warmth" | "warmRemainingMs">): string | undefined {
   if (warmth === "likely_cold") return "cold";
   if (warmth !== "likely_warm") return undefined;
   if (warmRemainingMs === undefined) return "warm";

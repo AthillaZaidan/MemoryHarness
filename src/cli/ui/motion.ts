@@ -93,16 +93,16 @@ function waveCell(column: number, cells: number, frame: number, openness: number
   return height < WAVE_FLAT ? "─" : String.fromCodePoint(0x2800 + bits);
 }
 
-export function renderWave(caps: TermCaps, hue: Hue, frame: number, cells: number, openness: number): string {
+export function waveCells(frame: number, cells: number, openness: number): { text: string; level: number }[] {
   const head = ((frame * WAVE_LIGHT_SPEED) % (cells + WAVE_LIGHT_REACH * 2)) - WAVE_LIGHT_REACH;
-  return paintCells(
-    caps,
-    hue,
-    Array.from({ length: cells }, (_, column) => ({
-      text: waveCell(column, cells, frame, openness),
-      level: 0.3 + 0.7 * clamp(1 - Math.abs(head - column) / WAVE_LIGHT_REACH),
-    })),
-  );
+  return Array.from({ length: cells }, (_, column) => ({
+    text: waveCell(column, cells, frame, openness),
+    level: 0.3 + 0.7 * clamp(1 - Math.abs(head - column) / WAVE_LIGHT_REACH),
+  }));
+}
+
+export function renderWave(caps: TermCaps, hue: Hue, frame: number, cells: number, openness: number): string {
+  return paintCells(caps, hue, waveCells(frame, cells, openness));
 }
 
 export function shimmer(caps: TermCaps, hue: Hue, frame: number, text: string): string {
