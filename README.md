@@ -105,6 +105,7 @@ Type a request and press Enter. Type `/` to search commands, `@` to attach a fil
 | `/branch [goal]` | Explore a goal in a branch |
 | `/model [lane\|model]` | Move the session to another model. It changes at once, and your next message brings the summary along |
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working |
+| `/tasks` | Show agents and background commands, or stop them |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/tree` | Show the trunk, its branches and how each one ended |
 | `/stats` | Show cache hit rate, cost and tokens |
@@ -141,8 +142,8 @@ To keep everything still, use `--no-motion`, `"motion": false` in the configurat
 | Attach files, line ranges, images and PDFs | [`@path`, `@path:10-20`](docs/GUIDE.md#files-images-and-commands-in-a-prompt) |
 | Take back a turn with its file changes | [`/undo`, `/redo`](docs/GUIDE.md#undo-and-redo) |
 | Permission rules by pattern, and approvals saved for a project | [Permission rules](docs/GUIDE.md#permission-rules) |
-| Servers and long jobs in the background, with a notice when they end | [Background commands](docs/GUIDE.md#background-commands) |
-| Agents with their own context, on any lane, that can message each other | [Agents](docs/GUIDE.md#agents) |
+| Servers and long jobs in the background, with a notice when they end; Ctrl-B moves a running one there | [Background commands](docs/GUIDE.md#background-commands) |
+| Agents with their own context, on any lane, that can message each other | [Agents](docs/GUIDE.md#agents), [tabs](docs/GUIDE.md#watch-the-agents) |
 | Web search and page reading | [Web](docs/GUIDE.md#web-search-and-pages) |
 | Questions with choices from the model | [Questions](docs/GUIDE.md#questions-from-the-model) |
 | Many tool calls in one script | [Code Mode](docs/GUIDE.md#code-mode) |
