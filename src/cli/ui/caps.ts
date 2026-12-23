@@ -38,6 +38,7 @@ const SGR = {
   italic: [3, 23],
   underline: [4, 24],
   inverse: [7, 27],
+  strike: [9, 29],
   black: [30, 39],
   red: [31, 39],
   green: [32, 39],
