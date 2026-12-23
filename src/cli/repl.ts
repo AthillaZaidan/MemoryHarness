@@ -112,6 +112,8 @@ import { listModels, type ModelChoice } from "./models.js";
 import { createSuggest } from "./suggest.js";
 import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { BONSAI_MIN_COLUMNS, growBonsai, type Leaf } from "./ui/bonsai.js";
+import { growLogo } from "./ui/logo.js";
+import { playSplash } from "./ui/splash.js";
 import { LiveScreen } from "./ui/live-screen.js";
 import { cascade, easeOut, type Hue, play, type Reveal, wipe } from "./ui/motion.js";
 import { InlineScreen, SAP_FRAMES, type Screen } from "./ui/screen.js";
@@ -927,32 +929,30 @@ export class ReplSession {
     });
   }
 
-  async greet(isSkipped: () => boolean): Promise<void> {
+  async greet(isSkipped: () => boolean, { isIntroduced = false } = {}): Promise<void> {
     const { caps } = this.screen;
     const write = (text: string): void => this.io.write(text);
     if (!isRich(caps) || caps.columns < BONSAI_MIN_COLUMNS) return write(this.banner);
     const { source, directory, mode, notes } = this.describeSession();
     const muted = (text: string): string => style(caps, "muted", text);
-    const tree = growBonsai(
-      {
-        seed: this.store.sessionId,
-        leaves: this.leaves,
-        text: [
-          style(caps, "bold", "MemoryHarness"),
-          `${style(caps, "bold", friendlyModel(this.activeLane.modelId))} ${muted(`through ${source}`)}`,
-          muted(`${directory}  ·  ${mode}`),
-          "",
-          describeKeys(caps),
-        ],
-      },
-      caps,
-    );
+    const { leaves } = this;
+    const isNew = leaves.length === 0;
+    const text = [
+      style(caps, "bold", "MemoryHarness"),
+      `${style(caps, "bold", friendlyModel(this.activeLane.modelId))} ${muted(`through ${source}`)}`,
+      muted(`${directory}  ·  ${mode}`),
+      "",
+      describeKeys(caps),
+    ];
+    const drawing = isNew
+      ? growLogo(text, caps)
+      : growBonsai({ seed: this.store.sessionId, leaves, text }, caps);
     const ground = renderTrunkNotes(notes, caps);
-    await play((progress) => (progress < 1 ? `\n${tree(progress)}` : `\n${tree(1)}\n${ground}`), {
+    await play((progress) => (progress < 1 ? `\n${drawing(progress)}` : `\n${drawing(1)}\n${ground}`), {
       write,
       caps,
       durationMs: BANNER_MS,
-      isSkipped,
+      isSkipped: () => (isNew && isIntroduced) || isSkipped(),
     });
   }
 
@@ -2841,7 +2841,8 @@ export async function runRepl(
   let session: ReplSession | undefined;
   let interruptedOnce = false;
   let exitCode = 0;
-  const write = (text: string): void => void output.write(text);
+  let held: string[] | undefined;
+  const write = (text: string): void => void (held ? held.push(text) : output.write(text));
   const quitNow = (): void => {
     killAllChildProcesses("SIGKILL");
     input.close();
@@ -2923,12 +2924,32 @@ export async function runRepl(
   };
   closed?.addEventListener("abort", onClosed, { once: true });
   try {
-    const greet = (opened: ReplSession): Promise<void> => {
+    const greet = (opened: ReplSession, isIntroduced = false): Promise<void> => {
       const { lastInputAt } = input;
-      return opened.greet(() => input.lastInputAt !== lastInputAt || exitCode !== 0);
+      return opened.greet(() => input.lastInputAt !== lastInputAt || exitCode !== 0, { isIntroduced });
     };
-    session = await open();
-    await greet(session);
+    let hasFailed = false;
+    held = [];
+    const opening = open().catch((error: unknown) => {
+      hasFailed = true;
+      throw error;
+    });
+    const [opened, isIntroduced] = await Promise.allSettled([
+      opening,
+      isInteractive &&
+        playSplash({
+          write: (text) => void output.write(text),
+          caps,
+          isSkipped: () => input.lastInputAt > 0 || exitCode !== 0 || hasFailed,
+        }),
+    ]);
+    const heldText = held.join("");
+    held = undefined;
+    if (heldText) write(heldText);
+    if (opened.status === "rejected") throw opened.reason;
+    session = opened.value;
+    if (isIntroduced.status === "rejected") throw isIntroduced.reason;
+    await greet(session, isIntroduced.value);
     for (;;) {
       const line = await readLineOrNotice(session, input);
       if (line === null) {
