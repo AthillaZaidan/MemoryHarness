@@ -351,6 +351,7 @@ describe("agents", () => {
       "unfold",
       "shell_output",
       "shell_stop",
+      "execute",
       "agent_send",
     ]);
   });

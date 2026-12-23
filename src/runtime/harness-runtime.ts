@@ -20,6 +20,7 @@ import {
   type AgentSeat,
 } from "./agents.js";
 import { BackgroundShells } from "./background-shells.js";
+import { createExecuteTool, EXECUTE_TOOL_NAME, findScriptRuntime } from "./code-mode.js";
 import { NoticeBoard } from "./notices.js";
 import { createQuestionTool, type AskUser } from "./question.js";
 import { AGENT_ROLE, buildSystemPrompt, type PromptEnvironment } from "./system-prompt.js";
@@ -46,7 +47,7 @@ interface Membership {
   definition?: AgentDefinition;
 }
 
-const ALWAYS_AVAILABLE = ["branch", "fold", "discard", "unfold", "agent_send"];
+const ALWAYS_AVAILABLE = ["branch", "fold", "discard", "unfold", "agent_send", EXECUTE_TOOL_NAME];
 const COMPANION_TOOLS: Readonly<Record<string, readonly string[]>> = {
   run_shell: ["shell_output", "shell_stop"],
   agent: ["agent_wait", "agent_stop"],
@@ -162,8 +163,10 @@ export class HarnessRuntime implements AgentRuntime {
   private createTools(): readonly HarnessTool[] {
     const { permissions, search, askUser } = this.options;
     const { skills } = this.customizations;
+    const scriptRuntime = findScriptRuntime();
     return [
       ...createWebTools({ permissions, search: new WebSearch({ settings: search }) }),
+      ...(scriptRuntime ? [createExecuteTool({ runtime: scriptRuntime, permissions })] : []),
       ...(this.isMain ? [createQuestionTool(askUser)] : []),
       ...(skills.some(({ isModelInvocable }) => isModelInvocable)
         ? [createSkillTool({ skills, permissions })]
