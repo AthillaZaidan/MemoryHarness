@@ -378,6 +378,7 @@ export interface LaneSwitchRecord extends SessionRecordBase {
   capsuleRef?: string;
   lastSeenSeq: number;
   snapshotId: string;
+  isDeferred?: boolean;
 }
 
 export interface SnapshotRecord extends SessionRecordBase {
