@@ -15,6 +15,7 @@ Usage:
   mh -p <prompt> [options]     Run one prompt and print the answer
   mh sessions                  List this project's sessions
   mh mcp <action>              List, add, remove, approve, or sign in to MCP servers
+  mh plugins [trust]           List plugins, or approve the ones in this repository
   mh doctor                    Check the runtime, configuration, and model access
   mh bench [--scenarios S1,S2] [--arms A,B1,B2,B3] [--no-conformance] [--json]
   mh --help | --version
@@ -150,6 +151,7 @@ export type CliCommand =
       json: boolean;
     }
   | ({ command: "doctor" | "sessions" } & DisplayOptions)
+  | ({ command: "plugins"; action: "list" | "trust" } & DisplayOptions)
   | ({ command: "mcp"; request: Omit<McpCommand, "projectRoot"> } & DisplayOptions)
   | SessionCommand;
 
@@ -229,6 +231,12 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
   }
   const first = argv[0];
   if (first === "mcp") return parseMcpArgs(argv.slice(1));
+  if (first === "plugins") {
+    const isTrust = argv[1] === "trust";
+    const values = parseOptions(argv.slice(isTrust ? 2 : 1), REPORT_OPTIONS);
+    if (values.help) return { command: "help" };
+    return { command: "plugins", action: isTrust ? "trust" : "list", ...readDisplayOptions(values) };
+  }
   if (first === "doctor" || first === "sessions") {
     const values = parseOptions(argv.slice(1), REPORT_OPTIONS);
     if (values.help) return { command: "help" };
@@ -482,6 +490,15 @@ async function dispatch(
       return runBench(command, streams.output);
     case "mcp":
       return runMcp(command, streams);
+    case "plugins": {
+      const { action, dir: projectRoot, plain, noColor } = command;
+      requireDirectory(projectRoot);
+      const { detectTermCaps } = await import("./ui/caps.js");
+      const { runPluginCommand } = await import("./plugin-commands.js");
+      const { output } = streams;
+      const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
+      return runPluginCommand({ action, projectRoot }, { output, caps });
+    }
     case "repl":
       return startSession(command, streams, signal);
     default:
