@@ -21,6 +21,8 @@ import { interceptToolOutputs } from "../api-lane/output-interceptor.js";
 import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
 import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
+import { isUnreadableCall } from "../core/tool-arguments.js";
+import { HARNESS_TEXT_PREFIX } from "../core/capsule.js";
 import {
   LaneManager,
   SETTLED_SWITCH_TEXT,
@@ -557,6 +559,7 @@ class TurnView {
   private showToolResult({ toolResult }: EventOf<"tool_result">): void {
     const call = this.calls.get(toolResult.toolUseId);
     if (call?.toolCall.name === "branch" && toolResult.content.startsWith("Entered branch")) return;
+    if (this.trunk && call && isUnreadableCall(call.toolCall.args)) return;
     if (this.trunk && SELF_SHOWN_TOOLS.has(call?.toolCall.name ?? "") && !toolResult.isError) return;
     this.commit(
       this.trunk?.step({ toolResult, ...call }) ??
