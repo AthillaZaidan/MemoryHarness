@@ -31,7 +31,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
 | `/unfold [ref] [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
 | `/model [lane\|model] [--fresh\|--resume]` | Hand the session to another model; without a name it opens a menu of the models your accounts can use. `/switch` does the same |
-| `/borrow [lane\|model] [task]` | Get one answer from another lane, then return |
+| `/borrow [lane\|model] [task]` | Give another model one task while you keep working; [more](#borrow-a-model) |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/compact [focus]` | Summarise the conversation and start a new context from it |
 | `/stats` | Show cache hit rate, cost, tokens and lane warmth; `/cost` does the same |
@@ -45,13 +45,15 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/sessions [id]` | List this project's sessions, or open one; `/resume` does the same |
 | `/export [path]` | Save the transcript as Markdown |
 | `/doctor` | Check the runtime, configuration and model access |
-| `/bench [S1,S2...]` | Run the offline evaluation suite |
+| `/bench [S1,S2...]` | Run the offline evaluation suite in the background |
 | `/help` | List the commands |
 | `/exit` | Close the session |
 
 - To pick a lane and a model together, write `<lane>:<model>`, for example `/model anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
 - Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
-- A multi-line paste stays one prompt. You can also type while the model works; your message reaches it after the current step.
+- A multi-line paste stays one prompt.
+- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/tree`, `/unfold`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
+- Ctrl-T opens the [agent tabs](#watch-the-agents). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
 ## Sign in
@@ -130,6 +132,8 @@ Patterns match command text. They prevent mistakes; they are not a sandbox.
 
 The model can start a server, a watcher, or a long job in the background, wait until its output shows that it is ready, and read it later. When the command ends, the model is told, also while you are idle, and it reacts in a new turn.
 
+You can do the same. While your own `!command` or a shell command of the model runs, Ctrl-B moves it to the background. `!command &` starts there directly.
+
 `/tasks` lists what is running, `/tasks <id>` shows one, and `/tasks stop <id|all>` stops it. Everything is stopped when the session closes. At most 16 commands run at once.
 
 ## Agents
@@ -142,7 +146,33 @@ Each agent can run on a different provider, so Claude and Gemini can work togeth
 Ask an agent on agy-cli to review this diff, and one on claude-cli to write the tests.
 ```
 
-Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` shows them.
+Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` lists them.
+
+### Watch the agents
+
+While agents run, a line for each one is shown above the prompt. Ctrl-T opens a full-screen view with a tab for each agent: its steps, its text and its report, live. The session behind it goes on.
+
+| Key | What it does |
+| --- | --- |
+| ← → or Tab | Change the tab |
+| ↑ ↓, Page Up, Page Down | Scroll |
+| Text, then Enter | Send that agent a message; a finished agent continues |
+| Ctrl-X | Stop the agent |
+| Esc | Return to the session |
+
+When an agent needs a permission, the view closes for the question and then opens again.
+
+### Borrow a model
+
+`/borrow agy-cli Is this design sound?` gives another model one task. It runs as an agent in the background, and you can go on at once. It differs from an agent that the model starts:
+
+| | `/borrow` | Agent |
+| --- | --- | --- |
+| Who starts it | You, on the model you name | The model, when it decides to |
+| What it knows | A summary of this conversation, and the full conversation as a file | Only the brief that the model writes |
+| Who gets the answer | You, directly. The model reads it with your next message, so it costs no extra request | The model, which then reacts in a new turn |
+
+In a pipe, `/borrow` waits for the answer and hands it to the model before it returns.
 
 There are two built-in types: `general`, and `explore`, which can only read. Add your own as Markdown files in `agents/` under `.memoryharness/` or `.claude/`, in the project or in your home directory:
 
