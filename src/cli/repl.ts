@@ -62,7 +62,13 @@ import {
   type ToolCall,
 } from "../core/types.js";
 import { executeUnfold } from "../core/unfold.js";
-import { MAIN_AGENT_ID, type AgentManager, type AgentView } from "../runtime/agents.js";
+import {
+  isUnfinished,
+  MAIN_AGENT_ID,
+  MAX_RUNNING_AGENTS,
+  type AgentManager,
+  type AgentView,
+} from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import type { PlannedChange, SessionControl, SessionReportName } from "../runtime/session-tool.js";
 import { describeElapsed } from "../runtime/background-shells.js";
@@ -1465,7 +1471,7 @@ export class ReplSession {
     const agent = this.agents.find(source);
     if (!agent) return this.printNote(sanitizeLine(title));
     const elapsed = describeElapsed((agent.endedAt ?? this.clock.now()) - agent.startedAt);
-    const outcome = { running: "answers", done: "answers", failed: "could not finish", stopped: "was stopped" };
+    const outcome = { queued: "answers", running: "answers", done: "answers", failed: "could not finish", stopped: "was stopped" };
     const model = style(caps, "bold", friendlyModel(agent.target.modelId));
     const task = style(caps, "muted", `${source} after ${elapsed}: ${sanitizeLine(agent.userMessages.at(-1) ?? agent.description)}`);
     const mark = style(caps, "bough", caps.unicode ? "⇄" : "*");
@@ -1493,6 +1499,10 @@ export class ReplSession {
     }));
   }
 
+  private countAgents(wanted: AgentView["status"]): number {
+    return this.agents.list().filter(({ status }) => status === wanted).length;
+  }
+
   private listRunningHelpers(): HelperView[] {
     return this.listHelpers().filter(({ status }) => status === "running");
   }
@@ -1502,6 +1512,7 @@ export class ReplSession {
       now: this.clock.now(),
       frame,
       hint: WATCH_HINT,
+      queued: this.countAgents("queued"),
     });
   }
 
@@ -1698,7 +1709,7 @@ export class ReplSession {
         const { id, ownerId, periods, usage, target } = this.agents.find(helper.id)!;
         return {
           ...helper,
-          ...describe(id, this.agents.laneOf(id), helper.status === "running"),
+          ...describe(id, this.agents.laneOf(id), isUnfinished(helper)),
           ownerId,
           periods,
           costUsd: usage.costUsd > 0 ? usage.costUsd : undefined,
@@ -1718,6 +1729,9 @@ export class ReplSession {
     this.seenAnswers.set(id, feed.answers);
     if (!feed.isEmpty || isActive) return feed.render(caps, frame, { isActive });
     if (agent?.report) return renderMarkdown(agent.report, { caps }).split("\n");
+    if (agent?.status === "queued") {
+      return [muted(`In the queue: ${MAX_RUNNING_AGENTS} agents work at the same time. It starts by itself.`)];
+    }
     if (!isMain) return [muted("nothing to show")];
     return [
       muted("Type a message to talk to this model."),
@@ -2161,7 +2175,7 @@ export class ReplSession {
       value: agent.id,
       label: `${agent.id} ${agent.status}`,
       detail: agent.description,
-      isCurrent: agent.status === "running",
+      isCurrent: isUnfinished(agent),
     }));
     const jobs = shells.list().map((job) => ({
       value: job.id,
@@ -2340,7 +2354,7 @@ export class ReplSession {
   }
 
   private requireQuietWorkspace(direction: RewindDirection): void {
-    if (!this.agents.hasRunning) return;
+    if (!this.agents.hasUnfinished) return;
     throw new Error(
       `Agents are still changing the workspace. Wait for them, or use /tasks stop all, before /${direction}.`,
     );
@@ -2407,7 +2421,7 @@ export class ReplSession {
 
   private async stopTasks(id: string): Promise<void> {
     const { shells } = this.runtime;
-    const agents = this.agents.list().filter(({ status }) => status === "running");
+    const agents = this.agents.list().filter(isUnfinished);
     const jobs = shells.list().filter(({ status }) => status === "running");
     const isWanted = (task: { id: string }): boolean => id === "all" || task.id === id;
     if (id !== "all" && ![...this.agents.list(), ...shells.list()].some(isWanted)) {
@@ -2721,7 +2735,8 @@ export class ReplSession {
       warmRemainingMs: lane.lastActiveAt + lane.ttlMs - now,
       costUsd: isUnpriced ? undefined : totalCostUsd + this.agents.usage.costUsd,
       pausedBranchId,
-      runningAgents: this.agents.list().filter(({ status }) => status === "running").length,
+      runningAgents: this.countAgents("running"),
+      queuedAgents: this.countAgents("queued"),
     };
   }
 
@@ -3227,7 +3242,7 @@ export class ReplSession {
     this.window.selected = agent.id;
     const carried = summary ? `, handed over about ${count(tokens)} tokens` : "";
     this.print(
-      `${style(caps, "bough", caps.unicode ? "⇄" : "*")} ${style(caps, "bold", friendlyModel(target.modelId))} works on it in the background  ${style(caps, "muted", `${agent.id}${carried}`)}`,
+      `${style(caps, "bough", caps.unicode ? "⇄" : "*")} ${style(caps, "bold", friendlyModel(target.modelId))} ${agent.status === "queued" ? "is in the queue and starts by itself" : "works on it in the background"}  ${style(caps, "muted", `${agent.id}${carried}`)}`,
     );
   }
 

@@ -11,6 +11,8 @@ import type { PermissionPolicy } from "../core/types.js";
 import {
   MAIN_AGENT_ID,
   MAX_AGENT_DEPTH,
+  MAX_RUNNING_AGENTS,
+  isUnfinished,
   type AgentManager,
   type AgentRuntime,
   type AgentSeat,
@@ -47,13 +49,13 @@ export function createAgentTools<R extends AgentRuntime>({
   permissions,
 }: AgentToolsOptions<R>): HarnessTool[] {
   const describeResult = (agent: AgentView): string =>
-    agent.status === "running"
+    isUnfinished(agent)
       ? `${manager.describe(agent)}: ${agent.description}${agent.activity ? ` (now: ${agent.activity})` : ""}`
       : `${manager.describe(agent)}: ${agent.description}\n${agent.report}`;
   const describeWait = (agent: AgentView): { rawText: string; isError: boolean } => ({
     rawText:
-      agent.status === "running"
-        ? `The user did not want to wait, so ${agent.id} continues in the background. Its report arrives when it finishes.`
+      isUnfinished(agent)
+        ? `The user did not want to wait, so ${agent.id} ${agent.status === "queued" ? "stays in the queue" : "continues in the background"}. Its report arrives when it finishes.`
         : describeResult(agent),
     isError: agent.status === "failed",
   });
@@ -81,7 +83,8 @@ export function createAgentTools<R extends AgentRuntime>({
       }
       const agent = await manager.send(seat, id, readTextArgument(args, "message"));
       if (!agent || !shouldWait) {
-        const note = agent ? " Its report arrives when it finishes." : "";
+        const queued = agent?.status === "queued" ? " It is in the queue and reads this when it starts." : "";
+        const note = agent ? `${queued} Its report arrives when it finishes.` : "";
         return { rawText: `Sent to ${id}.${note}`, isError: false };
       }
       const [answered] = await manager.wait(seat, [id], { signal });
@@ -147,8 +150,13 @@ export function createAgentTools<R extends AgentRuntime>({
       }
       const agent = await manager.start(seat, { description, prompt, definition, lane, copy });
       if (isBackground) {
+        const name = `${agent.id} (${agent.definition} on ${agent.target.lane})`;
+        const state =
+          agent.status === "queued"
+            ? `Queued ${name}, ${manager.countAhead(agent.id)} ahead of it: ${MAX_RUNNING_AGENTS} agents work at a time. It starts by itself.`
+            : `Started ${name} in the background.`;
         return {
-          rawText: `Started ${agent.id} (${agent.definition} on ${agent.target.lane}) in the background.${roomier ? ` It runs there because ${roomier.reason}.` : ""} Its report arrives when it finishes.`,
+          rawText: `${state}${roomier ? ` It runs there because ${roomier.reason}.` : ""} Its report arrives when it finishes.`,
           isError: false,
         };
       }
@@ -181,8 +189,8 @@ export function createAgentTools<R extends AgentRuntime>({
     execute: async (args, { signal }) => {
       const timeoutMs =
         readOptionalInteger(args, "timeoutMs", { max: MAX_WAIT_MS }) ?? DEFAULT_WAIT_MS;
-      const running = manager.ownedBy(seat.id).filter(({ status, isUserLed }) => status === "running" && !isUserLed);
-      const ids = readIds(args) ?? running.map(({ id }) => id);
+      const pending = manager.ownedBy(seat.id).filter((agent) => isUnfinished(agent) && !agent.isUserLed);
+      const ids = readIds(args) ?? pending.map(({ id }) => id);
       if (ids.length === 0) return { rawText: "No agents are running.", isError: false };
       const agents = await manager.wait(seat, ids, { signal, timeoutMs, stopOnNotice: true });
       return { rawText: agents.map(describeResult).join("\n\n"), isError: false };
@@ -192,7 +200,7 @@ export function createAgentTools<R extends AgentRuntime>({
   const stop: HarnessTool = {
     definition: {
       name: "agent_stop",
-      description: "Stop a running agent and the agents it started.",
+      description: "Stop a running or queued agent and the agents it started.",
       inputSchema: objectSchema(
         { id: { type: "string" } },
         ["id"],

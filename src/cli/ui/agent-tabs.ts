@@ -10,6 +10,7 @@ const MAX_WIDTH = 100;
 const MODEL_WIDTH = 14;
 
 const MARKS: Readonly<Record<Exclude<AgentStatus, "running">, { text: string; color: StyleName }>> = {
+  queued: { text: "◌", color: "muted" },
   done: { text: "✓", color: "success" },
   failed: { text: "✗", color: "error" },
   stopped: { text: "■", color: "muted" },
@@ -31,6 +32,10 @@ export function describeSeconds({ startedAt, endedAt }: HelperView, now: number)
   return seconds < 60 ? `${seconds}s` : formatDuration(seconds * 1_000);
 }
 
+export function describeAgentTime(agent: HelperView, now: number): string {
+  return agent.status === "queued" ? "queued" : describeSeconds(agent, now);
+}
+
 export function spread(left: string, right: string, width: number): string {
   const head = truncateWidth(left, Math.max(1, width - displayWidth(right) - 2), "…");
   const gap = " ".repeat(Math.max(1, width - displayWidth(head) - displayWidth(right)));
@@ -40,7 +45,7 @@ export function spread(left: string, right: string, width: number): string {
 export function renderAgentStrip(
   agents: readonly HelperView[],
   caps: TermCaps,
-  { now, frame, hint }: { now: number; frame: number; hint: string },
+  { now, frame, hint, queued = 0 }: { now: number; frame: number; hint: string; queued?: number },
 ): string[] {
   const muted = (text: string): string => style(caps, "muted", text);
   const shown = agents.length > MAX_STRIP_ROWS ? agents.slice(0, MAX_STRIP_ROWS - 1) : agents;
@@ -53,7 +58,8 @@ export function renderAgentStrip(
     return spread(left, muted(meta), width);
   });
   const hidden = agents.length - shown.length;
-  return [...rows, ...(hidden > 0 ? [muted(`     and ${hidden} more`)] : [])].map((row) => `${row}\x1b[K`);
+  const rest = [...(hidden > 0 ? [`and ${hidden} more`] : []), ...(queued > 0 ? [`${queued} queued`] : [])].join(", ");
+  return [...rows, ...(rest ? [muted(`     ${rest}`)] : [])].map((row) => `${row}\x1b[K`);
 }
 
 export function renderTabBar(
@@ -75,7 +81,7 @@ export function renderTabBar(
           : style(caps, MARKS[person.status].color, MARKS[person.status].text);
     const isSelected = person.id === selected;
     const name = style(caps, isSelected ? "bold" : "muted", `${person.id} ${friendlyModel(person.modelId)}`);
-    const time = index === 0 ? "" : ` ${style(caps, "muted", describeSeconds(person, now))}`;
+    const time = index === 0 ? "" : ` ${style(caps, "muted", describeAgentTime(person, now))}`;
     return { id: person.id, text: `${mark} ${name}${time}` };
   });
   const widths = tabs.map(({ text }) => displayWidth(text) + 3);

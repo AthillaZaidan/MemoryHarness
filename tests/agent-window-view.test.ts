@@ -124,6 +124,24 @@ describe("the timeline", () => {
     expect(rows[3]).toContain("?");
   });
 
+  test("shows who waits in the queue, and when a started agent waited", () => {
+    const waiting = { status: "queued", periods: [{ startedAt: 12_000, isQueued: true }] } as const;
+    const all = [
+      ...people(1),
+      person("ag_2", { periods: [{ startedAt: 10_000, endedAt: 15_000, isQueued: true }, { startedAt: 15_000 }] }),
+      person("ag_3", waiting),
+    ];
+    const rows = draw(all);
+    expect(rows[2]).toMatch(/╰[╌┼]+─+●/);
+    expect(rows[2]).not.toContain("┴");
+    expect(rows[3]).toMatch(/╰╌+◌ +queued$/);
+    const { lines } = renderAgentWindow(view({ people: all, selected: "ag_3" }), caps);
+    const shown = lines.map(stripAnsi);
+    expect(shown[0]).toContain("3 agents  2 working  1 queued");
+    expect(shown.at(-1)).toContain("ctrl-x stop");
+    expect(shown.at(-1)).not.toContain("ctrl-b");
+  });
+
   test("brings the line of a finished agent back to the one that started it", () => {
     const ended = (endedAt: number): Partial<Person> => ({ periods: [{ startedAt: 10_000, endedAt }], endedAt });
     const rows = draw([

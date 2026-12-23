@@ -416,7 +416,146 @@ describe("agents", () => {
     expect(output).toContain("ag_2 (general on sim:claude-sonnet-5-6) running for");
     release.open();
     await session.handleLine("/tasks stop all");
-    expect(session.agents.hasRunning).toBe(false);
+    expect(session.agents.hasUnfinished).toBe(false);
+  });
+
+  describe("queue", () => {
+    const many = (count: number, args: Record<string, unknown> = {}): Reply =>
+      Array.from({ length: count }, (_, index) => ({
+        name: "agent",
+        args: { description: `task ${index + 1}`, prompt: `Do task ${index + 1}.`, ...args },
+      }));
+    const statuses = (): string[] => session.agents.list().map(({ status }) => status);
+    const until = async (isTrue: () => boolean): Promise<void> => {
+      for (let tries = 0; tries < 400 && !isTrue(); tries += 1) await Bun.sleep(5);
+      expect(isTrue()).toBe(true);
+    };
+    const everyAgent = (script: (id: string) => Script): Record<string, Script> =>
+      Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`ag_${index + 1}`, script(`ag_${index + 1}`)]));
+
+    test("starts the ninth agent when one of eight finishes", async () => {
+      let working = 0;
+      let most = 0;
+      scripts = {
+        main: steps(many(20), "Waiting."),
+        ...everyAgent((id) => async () => {
+          working += 1;
+          most = Math.max(most, working);
+          await Bun.sleep(10);
+          working -= 1;
+          return `report of ${id}`;
+        }),
+      };
+      await open();
+      await run("Go");
+      expect(statuses()).toEqual(Array.from({ length: 20 }, () => "done"));
+      expect(most).toBe(8);
+      const started = seen["main"]![1]!;
+      expect(started).toContain("Started ag_8 (general on sim:claude-sonnet-5-6) in the background.");
+      expect(started).toContain("Queued ag_9 (general on sim:claude-sonnet-5-6), 0 ahead of it: 8 agents work at a time.");
+      expect(started).toContain("Queued ag_12 (general on sim:claude-sonnet-5-6), 3 ahead of it");
+      expect(seen["ag_20"]![0]).toEndWith("Do task 20.");
+      expect(seen["main"]!.join("\n")).toContain("report of ag_20");
+    });
+
+    test("agents that wait for their own agents do not block the queue", async () => {
+      scripts = {
+        main: steps(many(12, { background: false }), "Done."),
+        ...everyAgent(() => (input) => {
+          if (input.includes("started by the main agent")) return agentCall({ background: false });
+          return input.startsWith("You are") ? "leaf" : "parent";
+        }),
+      };
+      await open();
+      expect((await run("Go")).text).toBe("Done.");
+      expect(session.agents.list()).toHaveLength(24);
+      expect(new Set(statuses())).toEqual(new Set(["done"]));
+    });
+
+    test("an agent that ended its turn lets the agents it started run", async () => {
+      scripts = {
+        main: steps(many(8, { background: false }), "Done."),
+        ...everyAgent(() => (input) => {
+          if (input.includes("started by the main agent")) return agentCall();
+          return input.startsWith("You are") ? "leaf" : "parent";
+        }),
+      };
+      await open();
+      expect((await run("Go")).text).toBe("Done.");
+      expect(session.agents.list()).toHaveLength(16);
+      expect(new Set(statuses())).toEqual(new Set(["done"]));
+    });
+
+    test("starts what the user asked for first, and tells a queued agent what was said to it", async () => {
+      const release = gate();
+      scripts = {
+        main: steps(many(10), "Waiting."),
+        ...everyAgent(() => async () => {
+          await release.opened;
+          return "ok";
+        }),
+      };
+      await open();
+      const turn = run("Go");
+      await until(() => session.agents.list().length === 10);
+      const seat = { id: "main", depth: 0 };
+      await session.agents.start(seat, { description: "mine", prompt: "Mine.", isUserLed: true });
+      expect(["ag_11", "ag_9", "ag_10"].map((id) => session.agents.countAhead(id))).toEqual([0, 1, 2]);
+      expect(session.agents.describe(session.agents.find("ag_10")!)).toContain("in the queue, 2 ahead of it");
+      await session.agents.tell("ag_10", "Use tabs.");
+      expect(session.agents.find("ag_10")!.status).toBe("queued");
+      expect(seen["ag_10"]).toBeUndefined();
+      release.open();
+      await turn;
+      await until(() => !session.agents.hasUnfinished);
+      expect(seen["ag_10"]).toHaveLength(1);
+      expect(seen["ag_10"]![0]).toMatch(/Do task 10\.\n\nMessage from the user:\nUse tabs\.$/);
+    });
+
+    test("a queued agent can be stopped, and keeps its task over a restart", async () => {
+      const release = gate();
+      scripts = {
+        main: steps(many(10), "Waiting."),
+        ...everyAgent(() => async () => {
+          await release.opened;
+          return "ok";
+        }),
+      };
+      await open();
+      const turn = run("Go");
+      await until(() => session.agents.list().length === 10);
+      await session.agents.stop("ag_9");
+      expect(session.agents.find("ag_9")).toMatchObject({
+        status: "stopped",
+        report: "Stopped in the queue, before it started.",
+      });
+      expect(session.agents.countAhead("ag_10")).toBe(0);
+      release.open();
+      await turn;
+      expect(seen["ag_9"]).toBeUndefined();
+      expect(seen["ag_10"]).toHaveLength(1);
+      await session.close();
+      scripts = { main: steps(call("agent_send", { id: "ag_9", message: "Go on.", wait: true }), "ok") };
+      await open();
+      await run("Start it after all");
+      expect(seen["ag_9"]![0]).toContain("Do task 9.\n\n[Harness update about main; the user did not type this]");
+      expect(session.agents.find("ag_9")!.status).toBe("done");
+    });
+
+    test("closing the session empties the queue", async () => {
+      scripts = {
+        main: steps(many(12), "Waiting."),
+        ...everyAgent(() => () => call("run_shell", { command: "sleep 30" })),
+      };
+      await open();
+      const turn = run("Go").catch(() => undefined);
+      await until(() => session.agents.list().length === 12);
+      await session.agents.close();
+      expect(new Set(statuses())).toEqual(new Set(["stopped"]));
+      expect(seen["ag_9"]).toBeUndefined();
+      session.interrupt();
+      await turn;
+    });
   });
 
   test("agents survive a restart and stay out of the session list", async () => {

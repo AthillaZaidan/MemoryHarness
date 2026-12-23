@@ -3,6 +3,7 @@ import path from "node:path";
 import { evaluateRules } from "../core/permission-rules.js";
 import { recordsOfKind, FileSessionStore } from "../core/session-store.js";
 import type {
+  AgentOutcome,
   AgentStatus,
   Clock,
   Lane,
@@ -17,8 +18,9 @@ import { WorkCopy, type CopySource } from "./work-copy.js";
 
 export const MAIN_AGENT_ID = "main";
 export const MAX_AGENT_DEPTH = 2;
+export const MAX_RUNNING_AGENTS = 8;
 
-const MAX_RUNNING = 8;
+const MAX_QUEUED = 64;
 const MAX_OPEN_IDLE = 4;
 const MAX_REPORT_CHARS = 24_000;
 const CLOSE_GRACE_MS = 3_000;
@@ -93,6 +95,7 @@ export interface AgentUsage {
 export interface AgentPeriod {
   startedAt: number;
   endedAt?: number;
+  isQueued?: boolean;
 }
 
 export interface AgentView extends AgentSeat {
@@ -149,7 +152,21 @@ interface AgentRun<R extends AgentRuntime> extends AgentView {
   workCopy: WorkCopy | undefined;
   folder: Promise<void>;
   copyState: "changing" | "saved" | "clean";
+  brief: string | undefined;
+  letters: string[];
 }
+
+interface QueuedRun<R extends AgentRuntime> {
+  run: AgentRun<R>;
+  release: () => void;
+}
+
+export const isUnfinished = ({ status }: Pick<AgentView, "status">): boolean =>
+  status === "running" || status === "queued";
+
+const rankInQueue = ({ isUserLed, depth }: AgentView): number => (isUserLed ? MAX_AGENT_DEPTH + 1 : depth);
+
+const nextTick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 const clip = (text: string): string =>
   text.length <= MAX_REPORT_CHARS
@@ -170,6 +187,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   private readonly options: AgentManagerOptions<R>;
   private readonly runs = new Map<string, AgentRun<R>>();
   private readonly waits = new Map<string, Set<string>>();
+  private readonly idle = new Set<string>();
+  private readonly queue: QueuedRun<R>[] = [];
   private landing: Promise<unknown> = Promise.resolve();
   private nextNumber = 1;
   private isClosed = false;
@@ -187,8 +206,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return this.options.host.lanes;
   }
 
-  get hasRunning(): boolean {
-    return this.running.length > 0;
+  get hasUnfinished(): boolean {
+    return this.list().some(isUnfinished);
   }
 
   get usage(): AgentUsage {
@@ -213,9 +232,19 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return this.runs.get(id);
   }
 
+  countAhead(id: string): number {
+    return Math.max(0, this.queue.findIndex(({ run }) => run.id === id));
+  }
+
   describe({ id, definition, target, status, startedAt, endedAt, copy }: AgentView): string {
     const elapsed = describeElapsed((endedAt ?? this.now()) - startedAt);
-    const state = status === "running" ? `running for ${elapsed}` : `${status} after ${elapsed}`;
+    const ahead = this.countAhead(id);
+    const state =
+      status === "queued"
+        ? `in the queue, ${ahead > 0 ? `${ahead} ahead of it` : "next to start"}`
+        : status === "running"
+          ? `running for ${elapsed}`
+          : `${status} after ${elapsed}`;
     return `${id} (${definition} on ${target.lane}${copy ? ", own copy" : ""}) ${state}`;
   }
 
@@ -226,16 +255,15 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   async start(seat: AgentSeat, options: StartAgentOptions): Promise<AgentView> {
     if (seat.depth >= MAX_AGENT_DEPTH) throw new Error("this agent may not start more agents");
-    this.requireRoom();
+    this.admit();
     const { host, store } = this.options;
     const definition = this.requireDefinition(options.definition ?? "general");
     const spawner = this.targetOf(seat);
     const target = await host.resolveTarget(options.lane ?? definition.lane, spawner);
-    this.requireRoom();
+    const isAdmitted = this.admit();
     const id = `ag_${this.nextNumber}`;
     this.nextNumber += 1;
     const controller = new AbortController();
-    const startedAt = this.now();
     const copy = definition.isReadOnly ? undefined : options.copy;
     const outer = this.runs.get(seat.id)?.home;
     const run: AgentRun<R> = {
@@ -247,8 +275,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       target,
       sessionId: `${store.sessionId}.${id}`,
       status: "running",
-      startedAt,
-      periods: [{ startedAt }],
+      startedAt: this.now(),
+      periods: [],
       endedAt: undefined,
       report: "",
       activity: "",
@@ -266,16 +294,22 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       workCopy: undefined,
       folder: Promise.resolve(),
       copyState: "changing",
+      brief: options.prompt,
+      letters: [],
     };
     if (copy) run.home = run;
     this.runs.set(id, run);
-    try {
-      if (run.home) await this.openInCopy(run);
-      else this.openSession(run);
-    } catch (error) {
-      this.runs.delete(id);
-      await run.workCopy?.remove();
-      throw error;
+    if (isAdmitted) {
+      this.enter(run, "running");
+      try {
+        if (run.home) await this.openInCopy(run);
+        else this.openSession(run);
+      } catch (error) {
+        this.runs.delete(id);
+        this.startQueued();
+        await run.workCopy?.remove();
+        throw error;
+      }
     }
     store.append({
       kind: "agent_start",
@@ -289,8 +323,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       modelId: target.modelId,
       ...(run.isUserLed ? { isUserLed: true } : {}),
       ...(copy ? { copy } : {}),
+      ...(isAdmitted ? {} : { queuedPrompt: options.prompt }),
     });
-    this.launch(run, this.composeBrief(run, options.prompt));
+    if (isAdmitted) this.launch(run, this.takeText(run));
+    else this.enqueue(run);
     return run;
   }
 
@@ -307,23 +343,17 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       return undefined;
     }
     const run = this.require(id);
-    const text = `Message from ${source}:\n${message}`;
-    await this.prepareFolder(run);
-    if (run.status === "running") {
-      run.session!.runtime.notices.post({ source: seat.id, title: `Message from ${source}`, text });
-      return run;
-    }
-    this.resume(run, { ownerId: seat.id, isUserLed: false, notice: { source: seat.id, title: "", text } });
+    const title = `Message from ${source}`;
+    const notice = { source: seat.id, title, text: `${title}:\n${message}` };
+    await this.deliver(run, notice, { ownerId: seat.id, isUserLed: false });
     return run;
   }
 
   async tell(id: string, message: string, context = ""): Promise<AgentView> {
     const run = this.require(id);
-    await this.prepareFolder(run);
     const text = [message, context].filter(Boolean).join("\n\n");
     const notice = { source: "user", title: "Message from the user", text, isTyped: true };
-    if (run.status === "running") run.session!.runtime.notices.post(notice);
-    else this.resume(run, { ownerId: MAIN_AGENT_ID, isUserLed: true, notice });
+    await this.deliver(run, notice, { ownerId: MAIN_AGENT_ID, isUserLed: true });
     run.userMessages.push(message);
     return run;
   }
@@ -347,13 +377,14 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   ): Promise<readonly AgentView[]> {
     const runs = ids.map((id) => this.require(id));
     for (const run of runs) {
-      if (run.status === "running" && this.isWaitingFor(run.id, seat.id)) {
+      if (isUnfinished(run) && this.isWaitingFor(run.id, seat.id)) {
         throw new Error(`${run.id} is already waiting for you; answer it instead`);
       }
     }
     const pending = this.waits.get(seat.id) ?? new Set<string>();
     this.waits.set(seat.id, pending);
     for (const { id } of runs) pending.add(id);
+    this.startQueued();
     const board = this.boardOf(seat.id);
     const cleanups: (() => void)[] = [];
     const interrupted = new Promise<void>((resolve) => {
@@ -374,7 +405,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     try {
       await Promise.race([Promise.all(runs.map(({ finished }) => finished)), interrupted]);
       signal?.throwIfAborted();
-      for (const run of runs) if (run.status !== "running" && !run.isUserLed) run.isAnnounced = true;
+      for (const run of runs) if (!isUnfinished(run) && !run.isUserLed) run.isAnnounced = true;
       return runs;
     } finally {
       for (const cleanup of cleanups) cleanup();
@@ -384,6 +415,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   async stop(id: string): Promise<AgentView> {
     const run = this.require(id);
+    if (run.status === "queued") this.cancel(run);
     if (run.status !== "running") return run;
     run.isAnnounced = true;
     run.controller.abort();
@@ -398,6 +430,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   async close(): Promise<void> {
     this.isClosed = true;
+    for (const { run } of [...this.queue]) this.cancel(run);
     const { running } = this;
     for (const run of running) {
       run.isAnnounced = true;
@@ -419,6 +452,15 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return [...this.runs.values()].filter(({ status }) => status === "running");
   }
 
+  private get hasRoom(): boolean {
+    return this.running.filter((run) => !this.isParked(run)).length < MAX_RUNNING_AGENTS;
+  }
+
+  private isParked({ id }: AgentRun<R>): boolean {
+    const isWaited = [...(this.waits.get(id) ?? [])].some((other) => isUnfinished(this.require(other)));
+    return isWaited || (this.idle.has(id) && this.ownedBy(id).some(isUnfinished));
+  }
+
   private now(): number {
     return this.options.clock?.now() ?? Date.now();
   }
@@ -428,7 +470,9 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const finishes = recordsOfKind(store, "agent_finish");
     for (const record of recordsOfKind(store, "agent_start")) {
       const { agentId, lane, modelId, ownerId, depth, sessionId, description, definition } = record;
-      const { isUserLed = false, copy } = record;
+      const { isUserLed = false, copy, queuedPrompt } = record;
+      const hasStarted = existsSync(path.join(path.dirname(store.sessionDir), sessionId));
+      const brief = hasStarted ? undefined : queuedPrompt;
       const own = finishes.filter((finish) => finish.agentId === agentId);
       const last = own.at(-1);
       const startedAt = Date.parse(record.ts);
@@ -446,7 +490,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         startedAt,
         periods: [{ startedAt, endedAt }],
         endedAt,
-        report: last?.report ?? "The session ended before this agent finished.",
+        report: last?.report ?? `The session ended before this agent ${brief ? "started" : "finished"}.`,
         activity: "",
         usage: { requests: last?.requests ?? 0, costUsd: last?.costUsd ?? 0 },
         isUserLed,
@@ -462,6 +506,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         workCopy: undefined,
         folder: Promise.resolve(),
         copyState: "saved",
+        brief,
+        letters: [],
       };
       if (copy) run.home = run;
       this.runs.set(agentId, run);
@@ -488,11 +534,70 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     throw new Error(`there is no agent type "${name}"; use one of ${known}`);
   }
 
-  private requireRoom(): void {
+  private admit(): boolean {
     if (this.isClosed) throw new Error("the session is closing");
-    if (this.running.length >= MAX_RUNNING) {
-      throw new Error(`${MAX_RUNNING} agents are already running; wait for one to finish`);
+    const { hasRoom } = this;
+    if (!hasRoom && this.queue.length >= MAX_QUEUED) {
+      throw new Error(`${MAX_QUEUED} agents are already in the queue; wait for some to finish`);
     }
+    return hasRoom;
+  }
+
+  private enter(run: AgentRun<R>, status: "queued" | "running"): void {
+    const startedAt = this.now();
+    this.leaveQueue(run, startedAt);
+    run.status = status;
+    run.startedAt = startedAt;
+    run.endedAt = undefined;
+    if (status === "running") run.copyState = "changing";
+    run.periods.push({ startedAt, ...(status === "queued" ? { isQueued: true } : {}) });
+  }
+
+  private leaveQueue({ periods }: AgentRun<R>, endedAt: number): void {
+    const last = periods.at(-1);
+    if (last?.isQueued) last.endedAt ??= endedAt;
+  }
+
+  private enqueue(run: AgentRun<R>): void {
+    this.enter(run, "queued");
+    let release = (): void => undefined;
+    run.finished = new Promise((resolve) => void (release = resolve));
+    const behind = this.queue.findIndex((other) => rankInQueue(other.run) < rankInQueue(run));
+    this.queue.splice(behind === -1 ? this.queue.length : behind, 0, { run, release });
+    this.options.host.onChange?.(run);
+  }
+
+  private startQueued(): void {
+    while (!this.isClosed && this.queue.length > 0 && this.hasRoom) {
+      const { run, release } = this.queue.shift()!;
+      this.enter(run, "running");
+      const opening = this.openQueued(run);
+      run.opening = opening.then(() => undefined);
+      this.launch(run, opening);
+      void Promise.allSettled([run.opening, run.finished]).then(release);
+    }
+  }
+
+  private async openQueued(run: AgentRun<R>): Promise<string> {
+    await this.renewCopy(run);
+    this.openSession(run);
+    return this.takeText(run);
+  }
+
+  private cancel(run: AgentRun<R>): void {
+    const at = this.queue.findIndex((entry) => entry.run === run);
+    const [entry] = this.queue.splice(at, 1);
+    run.isAnnounced = true;
+    run.report = `Stopped in the queue, before it ${run.brief === undefined ? "read the last message" : "started"}.`;
+    this.finish(run, "stopped");
+    entry!.release();
+  }
+
+  private takeText(run: AgentRun<R>): string {
+    const { brief, letters } = run;
+    run.brief = undefined;
+    run.letters = [];
+    return [...(brief === undefined ? [] : [this.composeBrief(run, brief)]), ...letters].join("\n\n");
   }
 
   private boardOf(id: string): NoticeBoard | undefined {
@@ -555,18 +660,25 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return changed;
   }
 
-  private async prepareFolder(run: AgentRun<R>): Promise<void> {
-    if (run.status === "running") return run.opening;
+  private async deliver(
+    run: AgentRun<R>,
+    notice: BackgroundNotice,
+    lead: { ownerId: string; isUserLed: boolean },
+  ): Promise<void> {
+    if (run.status === "running") await run.opening;
+    else if (run.status !== "queued" && this.hasRoom) await this.renewCopy(run);
+    if (run.status === "running") run.session!.runtime.notices.post(notice);
+    else if (run.status === "queued") run.letters.push(describeNotice(notice));
+    else this.resume(run, lead, notice);
+  }
+
+  private async renewCopy(run: AgentRun<R>): Promise<void> {
     if (!run.home || run.home.workCopy) return;
     const patchPath = `${this.copyDirectory(run.home)}.patch`;
     await this.createCopy(run.home);
     if (!existsSync(patchPath)) return;
-    this.openSession(run);
-    run.session!.runtime.notices.post({
-      source: "your folder",
-      title: "",
-      text: `Your copy of the repository was made anew from the current workspace. What you changed before is only in ${patchPath}.`,
-    });
+    const text = `Your copy of the repository was made anew from the current workspace. What you changed before is only in ${patchPath}.`;
+    run.letters.unshift(describeNotice({ source: "your folder", title: "", text }));
   }
 
   private async bringBack(run: AgentRun<R>, status: AgentStatus): Promise<string> {
@@ -597,7 +709,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   private removeCopy(run: AgentRun<R>): Promise<void> {
     return this.changeFolder(run, async () => {
       const { workCopy } = run;
-      if (!workCopy || this.running.some(({ home }) => home === run)) return;
+      if (!workCopy || [...this.runs.values()].some((other) => other.home === run && isUnfinished(other))) return;
       run.workCopy = undefined;
       await workCopy.remove();
     });
@@ -664,7 +776,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   private async closeIdleSessions(): Promise<void> {
     const idle = [...this.runs.values()]
-      .filter(({ session, status }) => session && status !== "running")
+      .filter((run) => run.session && !isUnfinished(run))
       .sort((left, right) => (left.endedAt ?? 0) - (right.endedAt ?? 0));
     for (const run of idle.slice(0, Math.max(0, idle.length - MAX_OPEN_IDLE))) {
       await this.closeSession(run);
@@ -678,29 +790,21 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   private resume(
     run: AgentRun<R>,
-    { ownerId, isUserLed, notice }: { ownerId: string; isUserLed: boolean; notice: BackgroundNotice },
+    lead: { ownerId: string; isUserLed: boolean },
+    notice: BackgroundNotice,
   ): void {
-    this.requireRoom();
-    this.openSession(run);
-    const startedAt = this.now();
-    run.periods.push({ startedAt });
-    Object.assign(run, {
-      ownerId,
-      isUserLed,
-      userMessages: [],
-      status: "running",
-      startedAt,
-      endedAt: undefined,
-      isAnnounced: false,
-      controller: new AbortController(),
-      copyState: "changing",
-    });
-    this.launch(run, describeNotice(notice));
+    const isAdmitted = this.admit();
+    if (isAdmitted) this.openSession(run);
+    Object.assign(run, { ...lead, userMessages: [], isAnnounced: false, controller: new AbortController() });
+    run.letters.push(describeNotice(notice));
+    if (!isAdmitted) return this.enqueue(run);
+    this.enter(run, "running");
+    this.launch(run, this.takeText(run));
   }
 
-  private launch(run: AgentRun<R>, text: string): void {
+  private launch(run: AgentRun<R>, text: string | Promise<string>): void {
     this.options.host.onChange?.(run);
-    run.finished = this.drive(run, text)
+    run.finished = (typeof text === "string" ? this.drive(run, text) : text.then((first) => this.drive(run, first)))
       .catch((error: unknown) => {
         run.report = error instanceof Error ? error.message : String(error);
         return "failed" as const;
@@ -708,7 +812,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       .then((status) => this.settle(run, status));
   }
 
-  private async drive(run: AgentRun<R>, first: string): Promise<Exclude<AgentStatus, "running">> {
+  private async drive(run: AgentRun<R>, first: string): Promise<AgentOutcome> {
     const { runtime } = run.session!;
     const { notices } = runtime;
     const { signal } = run.controller;
@@ -729,9 +833,11 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     board: NoticeBoard,
     signal?: AbortSignal,
   ): Promise<void> {
-    const isRunning = ({ status }: AgentView): boolean => status === "running";
-    while (board.isEmpty && !signal?.aborted && this.ownedBy(ownerId).some(isRunning)) {
-      const children = this.running.filter((child) => child.ownerId === ownerId);
+    while (board.isEmpty && !signal?.aborted) {
+      const children = [...this.runs.values()].filter((child) => child.ownerId === ownerId && isUnfinished(child));
+      if (children.length === 0) return;
+      this.idle.add(ownerId);
+      this.startQueued();
       let stopWaiting = (): void => undefined;
       const woken = new Promise<void>((resolve) => {
         const stopListening = board.onPost(() => resolve());
@@ -744,7 +850,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       });
       await Promise.race([woken, ...children.map(({ finished }) => finished)]);
       stopWaiting();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      this.idle.delete(ownerId);
+      await nextTick();
     }
   }
 
@@ -790,11 +897,20 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   private async settle(
     run: AgentRun<R>,
-    status: Exclude<AgentStatus, "running">,
+    status: AgentOutcome,
   ): Promise<void> {
     await run.session?.runtime.settle().catch(() => undefined);
     const outcome = await this.bringBack(run, status);
     run.report = [clip(run.report), outcome].filter(Boolean).join("\n\n");
+    this.finish(run, status);
+    this.startQueued();
+    setTimeout(() => {
+      this.announce(run);
+      void this.closeIdleSessions();
+    }, 0);
+  }
+
+  private finish(run: AgentRun<R>, status: AgentOutcome): void {
     run.status = status;
     run.endedAt = this.now();
     run.periods.at(-1)!.endedAt = run.endedAt;
@@ -813,14 +929,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       if (!this.isClosed) throw error;
     }
     this.options.host.onChange?.(run);
-    setTimeout(() => {
-      this.announce(run);
-      void this.closeIdleSessions();
-    }, 0);
   }
 
   private announce(run: AgentRun<R>): void {
-    if (run.isAnnounced || run.status === "running" || this.isClosed) return;
+    if (run.isAnnounced || isUnfinished(run) || this.isClosed) return;
     run.isAnnounced = true;
     let ownerId = run.ownerId;
     while (ownerId !== MAIN_AGENT_ID && this.runs.get(ownerId)?.status !== "running") {

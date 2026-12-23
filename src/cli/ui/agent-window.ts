@@ -1,5 +1,5 @@
 import type { Warmth } from "../../core/types.js";
-import { describeSeconds, type HelperView, renderTabBar, spread } from "./agent-tabs.js";
+import { describeAgentTime, type HelperView, renderTabBar, spread } from "./agent-tabs.js";
 import { style, type TermCaps } from "./caps.js";
 import type { Draft } from "./draft.js";
 import { formatCost } from "./footer.js";
@@ -84,7 +84,7 @@ export function toTimeline(person: Person, now: number, isMain: boolean): Timeli
     marks,
     isAsking,
     hasNews,
-    elapsed: isIdle ? "" : describeSeconds(person, now),
+    elapsed: isIdle ? "" : describeAgentTime(person, now),
   };
 }
 
@@ -97,10 +97,12 @@ function renderSummary({ people, mode, costUsd }: AgentWindowView, caps: TermCap
   const agents = people.slice(1);
   const count = (wanted: (person: Person) => boolean): number => agents.filter(wanted).length;
   const working = count(({ status }) => status === "running");
+  const queued = count(({ status }) => status === "queued");
   const asking = people.filter(({ isAsking }) => isAsking).length;
   const parts = [
     style(caps, "bold", `${agents.length} agent${agents.length === 1 ? "" : "s"}`),
     ...(working > 0 ? [style(caps, "bough", `${working} working`)] : []),
+    ...(queued > 0 ? [muted(`${queued} queued`)] : []),
     ...(asking > 0 ? [style(caps, "warning", `${asking} need${asking === 1 ? "s" : ""} you`)] : []),
   ];
   const laneKind = people.some((person) => person.laneKind === "cli") ? "cli" : "api";
@@ -135,7 +137,8 @@ function describeKeys(person: Person, isMain: boolean, caps: TermCaps): string {
     "↑↓ agent",
     "pgup scroll",
     ...(hasTimeline(caps) ? ["shift ←→↑↓ time"] : []),
-    ...(isRunning ? ["ctrl-x stop", "ctrl-b background"] : []),
+    ...(isRunning || person.status === "queued" ? ["ctrl-x stop"] : []),
+    ...(isRunning ? ["ctrl-b background"] : []),
     ...(isMain ? ["/ commands"] : ["/borrow another"]),
     "esc close",
   ];

@@ -196,6 +196,9 @@ describe("drawing the helpers", () => {
     expect(stripAnsi(rows[2]!)).toContain("and 2 more");
     for (const row of rows) expect(displayWidth(stripAnsi(row))).toBeLessThan(60);
     expect(renderAgentStrip([], caps, { now: 0, frame: 0, hint: "" })).toEqual([]);
+    const crowded = renderAgentStrip(agents, caps, { now: 9_000, frame: 0, hint: "", queued: 5 });
+    expect(crowded).toHaveLength(3);
+    expect(stripAnsi(crowded[2]!)).toContain("and 2 more, 5 queued");
   });
 
   test("a feed keeps the order of calls and joins streamed text", () => {

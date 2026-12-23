@@ -29,6 +29,7 @@ export const TIMELINE_MIN_COLUMNS = 72;
 export interface Period {
   startedAt: number;
   endedAt?: number;
+  isQueued?: boolean;
 }
 
 export interface TimelinePerson {
@@ -223,13 +224,15 @@ function drawBar(
   const { periods, marks, status } = person;
   const first = periods[0];
   const isRunning = status === "running";
+  const isQueued = status === "queued";
   const isNowShown = x(now) < width;
   const quiet: Look = isMain ? "muted" : isSelected ? "bough" : "muted";
   const tip = Math.min(width - 1, Math.max(x(now), first && !isMain ? x(first.startedAt) + 2 : 1, reach));
-  const lastEnd = isMain || isRunning ? tip : x(periods.at(-1)?.endedAt ?? now);
+  const lastEnd = isMain || isRunning || isQueued ? tip : x(periods.at(-1)?.endedAt ?? now);
   const start = isMain ? 0 : Math.max(0, first ? x(first.startedAt) : 0);
   for (let at = start; at <= lastEnd; at += 1) put(at, isMain ? "─" : "╌", "muted");
-  for (const { startedAt, endedAt } of periods) {
+  for (const { startedAt, endedAt, isQueued: isWait } of periods) {
+    if (isWait) continue;
     const to = endedAt === undefined ? tip : x(endedAt);
     for (let at = Math.max(0, x(startedAt)); at <= to; at += 1) {
       put(at, isMain ? "━" : "─", isMain ? "ember" : quiet);
@@ -254,12 +257,13 @@ function drawBar(
     else if (from >= 0) put(from, "●", mark.color);
   }
   if (first && !isMain && x(first.startedAt) < 0) put(0, "‹", "muted");
-  const isCut = isMain || isRunning ? !isNowShown : lastEnd >= width;
+  const isCut = isMain || isRunning || isQueued ? !isNowShown : lastEnd >= width;
   if (isCut) put(width - 1, "›", "muted");
   else if (isRunning) {
     if (person.isAsking) put(tip, "?", { hue: "ember", level: 0.4 + 0.6 * breathe(frame * 2) });
     else put(tip, "●", { hue: isMain ? "ember" : "bough", level: 0.3 + 0.7 * breathe(frame) });
-  } else if (isMain) put(tip, "●", "muted");
+  } else if (isQueued) put(tip, "◌", "muted");
+  else if (isMain) put(tip, "●", "muted");
   else if (lastEnd >= 0) {
     const end = ENDS[status];
     if (end) put(Math.min(width - 1, Math.max(0, lastEnd + 1)), end.text, end.look);
@@ -268,8 +272,8 @@ function drawBar(
 }
 
 function listReturns({ periods, status }: TimelinePerson, x: (at: number) => number): number[] {
-  return periods.flatMap(({ endedAt }, index) => {
-    if (endedAt === undefined) return [];
+  return periods.flatMap(({ endedAt, isQueued }, index) => {
+    if (endedAt === undefined || isQueued) return [];
     if (index < periods.length - 1) return [x(endedAt)];
     return status === "done" ? [Math.max(0, x(endedAt) + 1) + 1] : [];
   });

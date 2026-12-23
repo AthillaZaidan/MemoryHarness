@@ -421,7 +421,7 @@ export function describeWarmth({ warmth, warmRemainingMs }: Pick<FooterState, "w
 }
 
 export function renderTrunkFooter(state: TrunkFooterState, caps: TermCaps): string {
-  const { elapsedMs, pausedBranchId, runningAgents = 0 } = state;
+  const { elapsedMs, pausedBranchId, runningAgents = 0, queuedAgents = 0 } = state;
   const heat = heatStyle(state.warmth);
   const muted = (text: string): string => style(caps, "muted", text);
   const warmth = describeWarmth(state);
@@ -435,7 +435,7 @@ export function renderTrunkFooter(state: TrunkFooterState, caps: TermCaps): stri
   const alerts = [
     limit && style(caps, "warning", limit),
     pausedBranchId && style(caps, "warning", `‖ ${sanitizeLine(pausedBranchId)} paused`),
-    runningAgents > 0 && style(caps, "success", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} working`),
+    runningAgents > 0 && style(caps, "success", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} working${queuedAgents > 0 ? `, ${queuedAgents} queued` : ""}`),
   ].filter((part): part is string => Boolean(part));
   const width = Math.min(MAX_WIDTH, caps.columns - 1);
   const head = style(caps, heat, "╰─");

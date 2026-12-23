@@ -212,6 +212,22 @@ describe("agents with their own copy", () => {
     expect(session!.store.getRecords().find(({ kind }) => kind === "agent_start")).toMatchObject({ copy: "merge" });
   });
 
+  test("a queued agent gets a copy that has what the earlier ones changed", async () => {
+    const agents = Array.from({ length: 9 }, () => agent("merge"));
+    scripts = {
+      main: steps(agents, "All done."),
+      ag_1: steps(edit("3 first"), "One."),
+      ag_9: steps(shell("sed -n 4p a.txt"), edit("15 ninth"), "Nine."),
+      ...Object.fromEntries([2, 3, 4, 5, 6, 7, 8].map((n) => [`ag_${n}`, steps(shell("sleep 0.6"), "Idle.")])),
+    };
+    await open();
+    await session!.runOnce("Go", () => undefined);
+    expect(seen["ag_9"]![1]).toContain("3 first");
+    expect(read("a.txt")).toBe(lines("3 first", "15 ninth"));
+    await session!.close();
+    expect(git("worktree", "list").trim().split("\n")).toHaveLength(1);
+  });
+
   test("a kept copy stays apart, and its agent goes on in a new copy after a restart", async () => {
     scripts = {
       main: steps([agent("keep")], "Kept.", [{ name: "agent_send", args: { id: "ag_1", message: "Go on.", wait: true } }], "ok"),

@@ -18,6 +18,7 @@ export interface FooterState {
   costUsd?: number;
   pausedBranchId?: string;
   runningAgents?: number;
+  queuedAgents?: number;
   limit?: LimitWindow;
 }
 
@@ -56,7 +57,7 @@ function formatWarmth({ warmth, warmRemainingMs }: FooterState): string | undefi
 }
 
 export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): string {
-  const { cacheHitRate, pausedBranchId, runningAgents = 0 } = state;
+  const { cacheHitRate, pausedBranchId, runningAgents = 0, queuedAgents = 0 } = state;
   const warmth = formatWarmth(state);
   const limit = describeTightLimit(state);
   const segments: { name: string; text: string | undefined }[] = [
@@ -84,7 +85,7 @@ export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): 
       name: "agents",
       text:
         runningAgents > 0
-          ? style(caps, "accent", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} running`)
+          ? style(caps, "accent", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} running${queuedAgents > 0 ? `, ${queuedAgents} queued` : ""}`)
           : undefined,
     },
   ];

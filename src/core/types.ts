@@ -244,7 +244,8 @@ export interface SessionInitRecord extends SessionRecordBase {
   parentSessionId?: string;
 }
 
-export type AgentStatus = "running" | "done" | "failed" | "stopped";
+export type AgentOutcome = "done" | "failed" | "stopped";
+export type AgentStatus = "queued" | "running" | AgentOutcome;
 
 export interface AgentStartRecord extends SessionRecordBase {
   kind: "agent_start";
@@ -258,12 +259,13 @@ export interface AgentStartRecord extends SessionRecordBase {
   modelId: string;
   isUserLed?: boolean;
   copy?: "merge" | "keep";
+  queuedPrompt?: string;
 }
 
 export interface AgentFinishRecord extends SessionRecordBase {
   kind: "agent_finish";
   agentId: string;
-  status: Exclude<AgentStatus, "running">;
+  status: AgentOutcome;
   report: string;
   requests: number;
   costUsd: number;
