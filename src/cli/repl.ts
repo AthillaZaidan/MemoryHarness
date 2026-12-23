@@ -2233,7 +2233,7 @@ export class ReplSession {
     await this.withTurn(async (signal, view) => {
       const onEvent: TransferOptions["onEvent"] = (event, lane) => {
         const isText = ["text", "text_delta", "message_reset"].includes(event.type);
-        if (lane.id === primary.id || !isText) view.show(event);
+        if (!isText || (lane.id === primary.id && !isRich(this.screen.caps))) view.show(event);
       };
       const { answer, borrowed, returned } = await this.manager.borrow(key, task.trim(), {
         signal,
@@ -2242,6 +2242,14 @@ export class ReplSession {
       view.finish();
       if (!borrowed.accepted) {
         this.print(`Borrow failed; still on ${primary.id}.`);
+        return;
+      }
+      if (isRich(this.screen.caps)) {
+        const { caps } = this.screen;
+        const lender = style(caps, "bold", friendlyModel(this.manager.getLane(key)?.modelId ?? name));
+        this.print(`${style(caps, "bough", "⇄")} ${lender} ${style(caps, "muted", "answers, and the session stays here")}\n`);
+        this.print(renderMarkdown(answer, { caps }));
+        if (!returned?.accepted) this.print(`${this.activeLane.id} did not accept the answer.`);
         return;
       }
       this.print(`Borrowed answer from ${borrowed.laneId} (${borrowed.capsuleRef}):`);
