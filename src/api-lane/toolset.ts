@@ -6,6 +6,7 @@ export interface ToolCallContext {
   toolCallId: string;
   signal?: AbortSignal;
   supportsMedia?: SupportsMedia;
+  toolSet?: ToolExecutor;
 }
 
 export interface HarnessTool {
@@ -71,7 +72,12 @@ export class ToolSet implements ToolExecutor {
     if (!tool) return core.execute(call, signal);
     try {
       signal?.throwIfAborted();
-      return await tool.execute(call.args, { toolCallId: call.id, signal, supportsMedia });
+      return await tool.execute(call.args, {
+        toolCallId: call.id,
+        signal,
+        supportsMedia,
+        toolSet: this,
+      });
     } catch (error) {
       if (signal?.aborted) return { rawText: `${call.name} interrupted by user.`, isError: true };
       const message = error instanceof Error ? error.message : String(error);
