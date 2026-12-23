@@ -1,9 +1,10 @@
 import type { PermissionRule } from "../core/permission-rules.js";
 import type { PermissionDecision, PermissionRequest } from "../core/types.js";
 import type { InputController } from "./input.js";
-import { style, type TermCaps } from "./ui/caps.js";
+import { isRich, style, type TermCaps } from "./ui/caps.js";
 import { renderDiff } from "./ui/diff-view.js";
-import { escapeControls } from "./ui/width.js";
+import type { TrunkFrame } from "./ui/trunk.js";
+import { displayWidth, escapeControls, stripAnsi, truncateWidth, wrapProse } from "./ui/width.js";
 
 export interface PermissionPromptOptions {
   input: Pick<InputController, "isInteractive" | "ask" | "readKey" | "drain">;
@@ -11,9 +12,15 @@ export interface PermissionPromptOptions {
   caps: TermCaps;
   signal?: AbortSignal;
   grants?: readonly PermissionRule[];
+  frame?: TrunkFrame;
 }
 
+const LOOSE_FRAME: TrunkFrame = { spacer: "", fork: "", rail: "" };
+const PLAIN_REASONS: ReadonlySet<string> = new Set(["Modify a workspace file", "Run a shell command"]);
+const CHANGE_HEADER = /^(?:--- |\+\+\+ |@@ -1(?:,\d+)? \+1(?:,\d+)? @@$|@@ edit @@$)/;
 const CANCEL_KEYS: ReadonlySet<string> = new Set(["\x03", "\x04", "\x1b"]);
+
+const oneLine = (text: string): string => escapeControls(text).replaceAll("\n", " ");
 
 const OUTCOMES: Readonly<Record<PermissionDecision, string>> = {
   allow: "allowed once",
@@ -74,6 +81,40 @@ export function renderPermissionRequest(request: PermissionRequest, caps: TermCa
   ].join("\n");
 }
 
+function hang(text: string, bar: string, caps: TermCaps): string[] {
+  const room = Math.max(8, caps.columns - 1 - displayWidth(bar));
+  return wrapProse(text, room)
+    .split("\n")
+    .map((line) => `${bar}${line}`);
+}
+
+function askPolitely(toolName: string): string {
+  if (toolName === "edit_file") return "May I edit";
+  if (toolName === "run_shell") return "May I run";
+  return `May I use ${oneLine(toolName)}`;
+}
+
+function renderRichRequest(request: PermissionRequest, caps: TermCaps, { fork, rail }: TrunkFrame): string {
+  const { toolName, target, reason, agent } = request;
+  const bar = `${rail}${style(caps, "warning", "┃")} `;
+  const [change = ""] = renderChange(request, caps);
+  const [stat, ...diff] = change.split("\n");
+  const targetLines = escapeControls(target).split("\n");
+  const isInline = toolName === "edit_file" && targetLines.length === 1;
+  const asker = agent ? `${escapeControls(agent)}: ` : "";
+  const question = `${style(caps, "warning", "◆")} ${style(caps, ["bold", "warning"], `${asker}${askPolitely(toolName)}`)}`;
+  const body = [
+    ...(isInline ? [] : targetLines.map((line) => style(caps, "bold", line))),
+    ...(reason && !PLAIN_REASONS.has(reason) ? [style(caps, "muted", oneLine(reason))] : []),
+    ...diff.filter((line) => !CHANGE_HEADER.test(stripAnsi(line))),
+  ];
+  const mark = style(caps, ["bold", "warning"], "?");
+  const head = isInline
+    ? `${question} ${[...(request.preview ? [] : [style(caps, "bold", targetLines[0]!)]), stat].filter(Boolean).join(" ")}${mark}`
+    : `${question}${mark}`;
+  return [`${fork}${head}`, ...body.flatMap((line) => hang(line, bar, caps))].join("\n");
+}
+
 async function readDecision(
   question: string,
   { input, write, signal, grants = [] }: PermissionPromptOptions,
@@ -92,13 +133,41 @@ async function readDecision(
   }
 }
 
-const oneLine = (text: string): string => escapeControls(text).replaceAll("\n", " ");
+function describeGrants(grants: readonly PermissionRule[]): string[] {
+  return grants.map(({ tool, pattern }) => (pattern === "*" ? `every ${oneLine(tool)}` : oneLine(pattern)));
+}
 
-function describeChoices(request: PermissionRequest, grants: readonly PermissionRule[]): string {
+function renderRichChoices(
+  grants: readonly PermissionRule[],
+  caps: TermCaps,
+  { rail }: TrunkFrame,
+): { notes: string; question: string } {
+  const bar = `${rail}${style(caps, "warning", "┃")} `;
+  const muted = (text: string): string => style(caps, "muted", text);
+  const key = (name: string, text: string): string => `${style(caps, ["bold", "ember"], name)} ${text}`;
+  const patterns = describeGrants(grants).join(", ");
+  const build = (always: string): string =>
+    `${rail}${style(caps, "warning", "╹")} ${[
+      key("y", "yes"),
+      key("s", "this session"),
+      ...(patterns ? [key("p", always)] : []),
+      key("n", "no"),
+    ].join(muted("  "))} ${style(caps, "ember", "❯")} `;
+  const full = build(`always here ${muted(patterns)}`);
+  if (displayWidth(full) < caps.columns) return { notes: "", question: full };
+  const notes = patterns
+    ? `${hang(`p would always allow here: ${patterns}`, bar, caps).map((line) => `${bar}${muted(line.slice(bar.length))}`).join("\n")}\n`
+    : "";
+  return { notes, question: truncateWidth(build("always here"), caps.columns - 1, "") };
+}
+
+function describeChoices(
+  request: PermissionRequest,
+  grants: readonly PermissionRule[],
+  caps: TermCaps,
+): string {
   const scope = oneLine(request.grantScope ?? request.toolName);
-  const patterns = grants.map(({ tool, pattern }) =>
-    pattern === "*" ? oneLine(tool) : oneLine(pattern),
-  );
+  const patterns = describeGrants(grants);
   return [
     "Allow? [y] once",
     `[s] session (${scope})`,
@@ -111,15 +180,24 @@ export async function promptPermission(
   request: PermissionRequest,
   options: PermissionPromptOptions,
 ): Promise<PermissionDecision> {
-  const { input, write, caps, signal, grants = [] } = options;
+  const { input, write, caps, signal, grants = [], frame = LOOSE_FRAME } = options;
   if (signal?.aborted) return "deny";
-  write(`${renderPermissionRequest(request, caps)}\n`);
+  const isFramed = isRich(caps) && input.isInteractive;
+  const choices = isFramed
+    ? renderRichChoices(grants, caps, frame)
+    : { notes: "", question: describeChoices(request, grants, caps) };
+  write(
+    isFramed
+      ? `${frame.spacer}${renderRichRequest(request, caps, frame)}\n${choices.notes}`
+      : `${renderPermissionRequest(request, caps)}\n`,
+  );
   await input.drain();
   if (signal?.aborted) return "deny";
-  const answer = await readDecision(describeChoices(request, grants), options);
+  const answer = await readDecision(choices.question, options);
   const decision = signal?.aborted ? "deny" : answer;
   if (input.isInteractive) {
-    write(`${style(caps, decision === "deny" ? "warning" : "success", OUTCOMES[decision])}\n`);
+    const outcome = style(caps, decision === "deny" ? "warning" : "success", OUTCOMES[decision]);
+    write(isFramed ? `\r\x1b[J${frame.rail}${style(caps, "warning", "╹")} ${outcome}\n` : `${outcome}\n`);
   }
   return decision;
 }
