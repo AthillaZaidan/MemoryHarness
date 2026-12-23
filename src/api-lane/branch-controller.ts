@@ -26,6 +26,7 @@ import {
   type ToolCall,
   type ToolResult,
 } from "../core/types.js";
+import { isUnreadableCall, UNREADABLE_CALL_ADVICE } from "../core/tool-arguments.js";
 import type { ContextNodeTree } from "./node-tree.js";
 
 export const DEFAULT_FOLD_THRESHOLD_TOKENS = 5_000;
@@ -206,11 +207,12 @@ export class BranchController {
   }
 
   decide(call: ToolCall, callsInTurn: number): CallDecision {
-    if (!CONTROL_TOOLS.has(call.name)) return { kind: "execute" };
     const reject = (content: string): CallDecision => ({
       kind: "reject",
       result: { toolUseId: call.id, content, isError: true },
     });
+    if (isUnreadableCall(call.args)) return reject(UNREADABLE_CALL_ADVICE);
+    if (!CONTROL_TOOLS.has(call.name)) return { kind: "execute" };
     if (callsInTurn > 1) {
       return reject(`${call.name} must be the only tool call in its turn. Call it again alone.`);
     }

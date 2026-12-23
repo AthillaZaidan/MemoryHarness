@@ -146,6 +146,16 @@ describe("solo-call and placement invariants", () => {
     });
   });
 
+  test("asks again when the vendor CLI could not read the arguments", () => {
+    const args = { __unparsedToolInput: { raw: "{,}", len: 3 } };
+    for (const name of ["fold", "run_shell"]) {
+      expect(reason(call("c", name, args))).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("not valid JSON"),
+      });
+    }
+  });
+
   test("rejects invalid arguments", async () => {
     for (const goal of [undefined, "", "  ", 3]) {
       expect(reason(call("c", "branch", { goal }))).toMatchObject({ isError: true });
