@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { isJsonObject, readText, resolveBinaryOnPath } from "../cli-lane/cli-runner.js";
+import { readCredential } from "../core/credentials.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import type { FetchImpl } from "./fetch-page.js";
 
@@ -138,7 +139,7 @@ export class WebSearch {
   }
 
   private env(name: string): string | undefined {
-    return (this.options.getEnv ?? ((key) => process.env[key]))(name) || undefined;
+    return (this.options.getEnv ?? readCredential)(name) || undefined;
   }
 
   private keyFor(provider: keyof typeof KEY_VARIABLES): string | undefined {
