@@ -2,7 +2,7 @@ import type { LaneEvent, ToolCall, ToolResult, Warmth } from "../../core/types.j
 import { style, type StyleName, type TermCaps } from "./caps.js";
 import { describeToolCall, formatDuration, type BranchEvent, type ToolResultCard } from "./cards.js";
 import { countDiff, renderDiffStat } from "./diff-view.js";
-import { breathe, glow, type Hue, renderEmber, renderSap, shimmer } from "./motion.js";
+import { breathe, easeOut, glow, type Hue, renderEmber, renderSap, renderWave, shimmer } from "./motion.js";
 import { formatCost, type FooterState } from "./footer.js";
 import { displayWidth, escapeControls, expandTabs, sanitizeLine, sanitizeText, truncateWidth, wrapProse } from "./width.js";
 
@@ -48,9 +48,10 @@ const VERBS: Readonly<Record<string, Verb>> = {
 
 const PHASES: Readonly<Record<string, string>> = { responding: "writing" };
 const HUES: Readonly<Partial<Record<StyleName, Hue>>> = { frost: "frost", bough: "bough", success: "leaf" };
-const MAX_SHOOT_CELLS = 24;
+const SHOOT_CELLS = 14;
+const SHOOT_GROWTH_MS = 700;
+const WAVE_OPENING_MS = 900;
 const MAX_QUEUED_LINES = 2;
-const FIRST_SHOOT_CELLS = 6;
 const SAP_WIDTH = 8;
 
 const COUNTED_TOOLS: ReadonlySet<string> = new Set(["read_file", "grep", "glob", "unfold"]);
@@ -77,8 +78,16 @@ export interface LiveWork {
   phase: string;
   since: number;
   now: number;
+  thought?: string;
   tools: readonly { name: string; target: string; startedAt: number }[];
   agents: readonly { id: string; activity: string; startedAt: number }[];
+}
+
+export function summarizeThought(text: string): string {
+  const heading = [...text.matchAll(/^\s*(?:\*\*([^*\n]+)\*\*|#{1,6} +(.+?))\s*$/gm)].at(-1);
+  const whole = /^[^]*(?:\n|[.!?](?=\s))/.exec(text)?.[0] ?? "";
+  const sentence = whole.split(/\n+|(?<=[.!?])\s+/).findLast((part) => part.trim());
+  return sanitizeLine((heading?.[1] ?? heading?.[2] ?? sentence ?? "").replace(/[*`]/g, "").trim());
 }
 
 function describeSeconds(ms: number): string {
@@ -121,7 +130,7 @@ export class Trunk {
     return this.options.heat === "frost" ? "frost" : "ember";
   }
 
-  live({ phase, since, now, tools, agents }: LiveWork, frame: number): string[] {
+  live({ phase, since, now, thought = "", tools, agents }: LiveWork, frame: number): string[] {
     const { caps } = this.options;
     const spacer = this.last === "step" ? [] : [this.rail()];
     const helpers = agents.map(({ id, activity, startedAt }) => ({
@@ -148,10 +157,16 @@ export class Trunk {
       return [...spacer, ...lines];
     }
     const elapsed = now - since;
-    const cells = Math.min(MAX_SHOOT_CELLS, FIRST_SHOOT_CELLS + Math.floor(elapsed / 400));
-    const shoot = `${this.fork("├")}${renderSap(caps, this.hue, frame, cells)}${glow(caps, this.hue, breathe(frame), "●")}`;
-    const label = this.muted(`${PHASES[phase] ?? sanitizeLine(phase)}  ${describeSeconds(elapsed)}`);
-    return [...spacer, this.fit(`${shoot} ${label}`)];
+    const isThinking = phase === "thinking";
+    const cells = isThinking ? SHOOT_CELLS : Math.max(1, Math.round(SHOOT_CELLS * easeOut(elapsed / SHOOT_GROWTH_MS)));
+    const stem = isThinking
+      ? renderWave(caps, this.hue, frame, cells, easeOut(elapsed / WAVE_OPENING_MS))
+      : renderSap(caps, this.hue, frame, SHOOT_CELLS, cells);
+    const shoot = `${this.fork("├")}${stem}${glow(caps, this.hue, breathe(frame), "●")}${" ".repeat(SHOOT_CELLS - cells)}`;
+    const label = PHASES[phase] ?? sanitizeLine(phase);
+    const word = isThinking ? shimmer(caps, this.hue, frame, label) : this.muted(label);
+    const rest = [describeSeconds(elapsed), isThinking ? thought : ""].filter(Boolean).join("  ");
+    return [...spacer, this.fit(`${shoot} ${word}${rest ? `  ${this.muted(rest)}` : ""}`)];
   }
 
   beginText(): string {
@@ -208,6 +223,11 @@ export class Trunk {
     return this.block([
       this.fit(`${this.trunk("├─")}${this.bough("╯")} ${this.bough(id)} ${this.paint("success", word)}${ref}`),
     ]);
+  }
+
+  thought(elapsedMs: number, text: string): string {
+    const head = `${this.fork("├─")} ${this.muted("think".padEnd(VERB_WIDTH))}`;
+    return this.block([this.spread(head, text && this.muted(text), this.muted(formatDuration(elapsedMs)))]);
   }
 
   note(text: string, color: StyleName = "accent"): string {
