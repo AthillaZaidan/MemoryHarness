@@ -414,7 +414,7 @@ describe("links", () => {
     ["[https://a.dev](https://a.dev)", "https://a.dev"],
     ["[src/a.ts](file:///x/src/a.ts#L12)", "src/a.ts:12"],
     ["[`src/a.ts`](src/a.ts)", "src/a.ts"],
-    ["- [ ] todo [x]", "• [ ] todo [x]"],
+    ["- [ ] todo [x]", "☐ todo [x]"],
     ["arr[0](x) and a[i][j]", "arr[0](x) and a[i][j]"],
     ["an open [bracket", "an open [bracket"],
   ])("%s", (source, expected) => {

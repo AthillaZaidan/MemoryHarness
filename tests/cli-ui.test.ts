@@ -339,13 +339,12 @@ describe("streaming markdown", () => {
     },
   );
 
-  test.each(WIDTHS)("wraps prose at %d columns but leaves code and tables alone", (width) => {
+  test.each(WIDTHS)("wraps prose at %d columns but leaves code alone", (width) => {
     const lines = renderMarkdown(DOCUMENT, { caps: ttyCaps(width) }).split("\n").map(stripAnsi);
     const verbatim = /veryLongLine|indented|^\|/;
     const prose = lines.filter((line) => !verbatim.test(line));
     expect(Math.max(...prose.map(displayWidth))).toBeLessThanOrEqual(Math.min(width, 100));
     expect(lines).toContain(DOCUMENT.split("\n")[10]!);
-    expect(lines).toContain("| a | **b** |");
   });
 
   test("styles headings, bullets, bold, and inline code", () => {
@@ -363,14 +362,61 @@ describe("streaming markdown", () => {
     expect(renderMarkdown(DOCUMENT, { caps: plainCaps(40) })).not.toContain("\x1b");
   });
 
-  test("holds an open span, then releases it literally at a newline or 80 characters", () => {
+  test("holds an open span, then releases it literally at a newline or 240 characters", () => {
     const renderer = new StreamingMarkdownRenderer({ caps: ttyCaps(100) });
     expect(renderer.push("a **bold start ")).toBe("a");
     expect(renderer.push("\n")).toBe(" **bold start\n");
     expect(renderer.push("`open words ")).toBe("");
-    const released = renderer.push("x ".repeat(40));
+    const released = renderer.push("x ".repeat(120));
     expect(released).toStartWith("`open words x");
     expect(renderer.end()).not.toContain("\x1b");
+  });
+
+  test("styles italics, strikes, long bold and nested spans, but not globs or identifiers", () => {
+    const caps = ttyCaps(100);
+    const show = (text: string): string => renderMarkdown(text, { caps });
+    expect(show("*a* _b_ ~~c~~")).toBe(["italic", "italic", "strike"].map((look, index) => style(caps, look as "italic", "abc"[index]!)).join(" "));
+    expect(show("***a***")).toBe(style(caps, ["bold", "italic"], "a"));
+    expect(show("**see `a`**")).toBe(`${style(caps, "bold", "see")} ${style(caps, ["bold", "code"], "a")}`);
+    expect(stripAnsi(show(`**${"word ".repeat(30)}end**`))).not.toContain("*");
+    for (const text of ["snake_case_name", "2 * 3 * 4", "*.ts and src/*.js", "a*b*c", "~/code and ~5", "**kwargs", "_private"]) {
+      expect(show(text)).toBe(text);
+    }
+    expect(show("\\*a\\*")).toBe("*a*");
+  });
+
+  test("draws code blocks without fences and keeps the code at the first column", () => {
+    const caps = ttyCaps(60);
+    const shown = renderMarkdown("Run:\n```ts\nconst a = 1; // one\n\n\nb();\n```\nDone", { caps });
+    expect(stripAnsi(shown)).toBe("Run:\n╭─ ts\nconst a = 1; // one\n\n\nb();\n╰─\n\nDone");
+    expect(shown).toContain(style(caps, "bough", "const"));
+    expect(shown).toContain(style(caps, "muted", "// one"));
+    expect(stripAnsi(renderMarkdown("```\nopen", { caps }))).toBe("╭─\nopen\n╰─");
+    expect(renderMarkdown("```diff\n-a\n+b\n```", { caps })).toContain(`${style(caps, "error", "-a")}\n${style(caps, "success", "+b")}`);
+  });
+
+  test("lines up tables, wraps their cells, and stacks them when nothing fits", () => {
+    const table = "Costs:\n| Name | Cost | Note |\n|:--|--:|---|\n| **S1** | -4% | a \\| `b` |\n| S20 | -92% | one two three four five |\nAfter";
+    const show = (columns: number): string[] => stripAnsi(renderMarkdown(table, { caps: ttyCaps(columns) })).split("\n");
+    expect(show(60)).toEqual([
+      "Costs:",
+      "",
+      "Name  Cost  Note",
+      "────  ────  ───────────────────────",
+      "S1     -4%  a | b",
+      "S20   -92%  one two three four five",
+      "",
+      "After",
+    ]);
+    expect(show(28)).toContain("            four five");
+    expect(show(28).every((line) => displayWidth(line) <= 28)).toBe(true);
+    expect(show(12)).toContain("Cost  -92%");
+    expect(stripAnsi(renderMarkdown("| a | b |\nnot a table", { caps: ttyCaps() }))).toBe("| a | b |\nnot a table");
+  });
+
+  test("spaces blocks evenly and draws rules, tasks and nested bullets", () => {
+    const shown = stripAnsi(renderMarkdown("\n\nText\n## Next\n\n\n- [x] a\n- [ ] b\n  - c\n\n---\nend", { caps: ttyCaps() }));
+    expect(shown).toBe(`Text\n\nNext\n\n✓ a\n☐ b\n  ◦ c\n\n${"─".repeat(24)}\nend`);
   });
 
   test("end resets the renderer after an open fence", () => {
