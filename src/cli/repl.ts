@@ -440,6 +440,11 @@ interface TrackedCall {
   exitCode?: number;
 }
 
+function describeHandOver(tokens: number, whole: number): string {
+  const saved = whole > tokens ? ` instead of ${count(whole)}` : "";
+  return `hands over about ${count(tokens)} tokens${saved}`;
+}
+
 type EventOf<T extends LaneEvent["type"]> = Extract<LaneEvent, { type: T }>;
 
 class TurnView {
@@ -2310,7 +2315,7 @@ export class ReplSession {
     const tokens = returnStrategy === "resume_delta" ? deltaTokens + heldTokens : capsuleTokens;
     this.print(
       isRich(this.screen.caps)
-        ? `${style(this.screen.caps, "bough", "⇄")} ${friendlyModel(active.modelId)} → ${style(this.screen.caps, "bold", friendlyModel(target.modelId))}  ${style(this.screen.caps, "muted", `hands over about ${count(tokens)} tokens instead of ${count(active.estimatedTokens)}`)}`
+        ? `${style(this.screen.caps, "bough", "⇄")} ${friendlyModel(active.modelId)} → ${style(this.screen.caps, "bold", friendlyModel(target.modelId))}  ${style(this.screen.caps, "muted", describeHandOver(tokens, active.estimatedTokens))}`
         : `Switch Cost Guard: ${estimate.summary}`,
     );
     const threshold = this.options.switchConfirmTokens ?? SWITCH_CONFIRM_TOKENS;
