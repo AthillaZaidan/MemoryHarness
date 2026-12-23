@@ -22,7 +22,7 @@ import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
 import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
 import { isUnreadableCall } from "../core/tool-arguments.js";
-import { HARNESS_TEXT_PREFIX, SETTLED_SWITCH_TEXT } from "../core/capsule.js";
+import { CapsuleCompiler, HARNESS_TEXT_PREFIX, SETTLED_SWITCH_TEXT } from "../core/capsule.js";
 import {
   LaneManager,
   type ReturnStrategy,
@@ -61,7 +61,8 @@ import {
 import { executeUnfold } from "../core/unfold.js";
 import { MAIN_AGENT_ID, type AgentManager, type AgentView } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
-import { describeNotice } from "../runtime/notices.js";
+import { describeElapsed } from "../runtime/background-shells.js";
+import { describeNotice, type BackgroundNotice } from "../runtime/notices.js";
 import type { AskUser } from "../runtime/question.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { renderCommand, splitArguments, type CustomCommand } from "../customize/commands.js";
@@ -73,6 +74,7 @@ import type { PluginCommand } from "../plugins/types.js";
 import type { EvalSuiteOptions, runEvalSuite } from "../eval/runner.js";
 import type { SearchSettings } from "../web/search.js";
 import { createAgentHost, listReadyLanes } from "./agent-host.js";
+import { showAgentTabs, type TabsState } from "./agent-tabs.js";
 import { createCompleter } from "./complete.js";
 import { createPathLister } from "./complete-paths.js";
 import { loadConfig, PERMISSION_MODES, readMcpServers, readPermissionRules } from "./config.js";
@@ -86,7 +88,7 @@ import {
 import { renderDoctorReport, runDoctor } from "./doctor.js";
 import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
-import { createInputController, type InputController } from "./input.js";
+import { BACKGROUND_KEY, createInputController, type InputController, WATCH_KEY } from "./input.js";
 import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
 import {
   createMcpHub,
@@ -113,8 +115,10 @@ import { renderMarkdown, StreamingMarkdownRenderer } from "./ui/markdown.js";
 import { BONSAI_MIN_COLUMNS, growBonsai, type Leaf } from "./ui/bonsai.js";
 import { growLogo } from "./ui/logo.js";
 import { CLOSING, OPENING, playSplash } from "./ui/splash.js";
+import { AgentFeed } from "./ui/agent-feed.js";
+import { renderAgentStrip, type HelperView } from "./ui/agent-tabs.js";
 import { LiveScreen } from "./ui/live-screen.js";
-import { cascade, easeOut, type Hue, play, type Reveal, wipe } from "./ui/motion.js";
+import { cascade, easeOut, type Hue, play, renderSap, type Reveal, wipe } from "./ui/motion.js";
 import { InlineScreen, SAP_FRAMES, type Screen } from "./ui/screen.js";
 import { renderTrunkStats } from "./ui/stats.js";
 import { buildSessionTree, renderTree } from "./ui/tree.js";
@@ -129,6 +133,7 @@ import {
   renderTrunkNotes,
   renderTrunkFooter,
   renderTrunkPrompt,
+  renderTypedAhead,
   Trunk,
   type LiveWork,
   shortenPath,
@@ -178,6 +183,9 @@ const REF_KINDS: Readonly<Record<string, string>> = {
   ep: "earlier conversation",
 };
 const MODEL_LIST_TTL_MS = 300_000;
+const SLOW_COMMAND_MS = 2_000;
+const MAX_TASK_TITLE = 100;
+const WATCH_HINT = "ctrl-t to watch";
 const STEP_REVEAL_MS = 260;
 const FOOTER_REVEAL_MS = 420;
 const LIST_REVEAL_MS = 380;
@@ -384,8 +392,8 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
-  const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground } = request;
-  const { toolHooks } = request;
+  const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground, shellHandOff } = request;
+  const { toolHooks, readableRoots } = request;
   if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
@@ -414,6 +422,8 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     isToolEnabled,
     workspaceHooks,
     startBackground,
+    shellHandOff,
+    readableRoots,
     toolHooks,
     contextBudgetTokens:
       contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
@@ -430,6 +440,11 @@ const describeError = (error: unknown): string =>
 
 const count = (value: number): string => Math.round(value).toLocaleString("en-US");
 
+function describeHandOver(tokens: number, whole: number): string {
+  const saved = whole > tokens ? ` instead of ${count(whole)}` : "";
+  return `hands over about ${count(tokens)} tokens${saved}`;
+}
+
 function plural(value: number, noun: string): string {
   return `${count(value)} ${noun}${value === 1 ? "" : "s"}`;
 }
@@ -438,11 +453,6 @@ interface TrackedCall {
   toolCall: ToolCall;
   durationMs?: number;
   exitCode?: number;
-}
-
-function describeHandOver(tokens: number, whole: number): string {
-  const saved = whole > tokens ? ` instead of ${count(whole)}` : "";
-  return `hands over about ${count(tokens)} tokens${saved}`;
 }
 
 type EventOf<T extends LaneEvent["type"]> = Extract<LaneEvent, { type: T }>;
@@ -457,6 +467,7 @@ class TurnView {
   private readonly running = new Map<string, { name: string; target: string; startedAt: number }>();
   private readonly waits = new Map<string, number>();
   private phase = "waiting";
+  private readonly deferred: (() => void)[] = [];
   waitedMs = 0;
   private since = Date.now();
 
@@ -488,6 +499,17 @@ class TurnView {
       tool.startedAt += waited;
       this.waits.set(id, (this.waits.get(id) ?? 0) + waited);
     }
+  }
+
+  get hasSlowShell(): boolean {
+    return [...this.running.values()].some(
+      ({ name, startedAt }) => name === "run_shell" && Date.now() - startedAt > SLOW_COMMAND_MS,
+    );
+  }
+
+  betweenTexts(run: () => void): void {
+    if (this.markdown) this.deferred.push(run);
+    else run();
   }
 
   setPhase(phase: string): void {
@@ -597,6 +619,7 @@ class TurnView {
     this.markdown = undefined;
     this.writeText(rest);
     if (!this.isAtLineStart) this.writeText("\n");
+    for (const run of this.deferred.splice(0)) run();
   }
 
   private writeText(text: string): void {
@@ -717,6 +740,7 @@ interface Command {
   group: CommandGroup;
   usage: string;
   summary: string;
+  isInstant?: boolean;
   run(rest: string): Promise<CommandOutcome | void> | CommandOutcome | void;
 }
 
@@ -750,10 +774,22 @@ export class ReplSession {
   private busy = false;
   private view: TurnView | undefined;
   private modelList: { at: number; found: ModelChoice[] } | undefined;
+  private modelLookup: Promise<void> | undefined;
   private isStarted = false;
   private isSteerable = false;
-  private readonly shellOutputs: string[] = [];
+  private readonly sideContext: string[] = [];
+  private readonly feeds = new Map<string, AgentFeed>();
+  private readonly arrivals: (() => void)[] = [];
+  private readonly shownNotices = new WeakSet<BackgroundNotice>();
+  private readonly jobs = new Set<AbortController>();
+  private instant: Promise<void> = Promise.resolve();
+  private wake: (() => void) | undefined;
+  private shellDetach: AbortController | undefined;
+  private watcher: AbortController | undefined;
+  private readonly tabs: TabsState = { selected: "", scroll: 0, draft: "" };
   private promptQueue: Promise<unknown> = Promise.resolve();
+  private openPrompts = 0;
+  private isClosing = false;
 
   private constructor(options: ReplSessionOptions, store: FileSessionStore) {
     this.io = options.io;
@@ -799,6 +835,7 @@ export class ReplSession {
         onChange: (agent) => options.onAgentChange?.(agent),
         onEvent: (agent, event) => {
           options.plugins?.emit(event, agent.id);
+          this.feedOf(agent.id).record(event);
           this.showAgentActivity(agent, event);
         },
       }),
@@ -836,6 +873,10 @@ export class ReplSession {
       onNotice: (notice) => this.notify(notice),
     });
     this.commands = this.defineCommands();
+    this.runtime.notices.onPost((notice) => {
+      if (notice.isQuiet && this.view) this.view.betweenTexts(() => this.showAnswer(notice));
+    });
+    this.screen.setPinned?.(() => this.renderTypedAhead());
     if (options.plugins) options.plugins.onLog = (message) => this.notify(message);
   }
 
@@ -1045,7 +1086,7 @@ export class ReplSession {
         await this.agents.waitForUpdate(turn.signal);
         if (turn.signal.aborted) return { ...result, stopReason: "aborted" };
         if (!this.hasNotices) return result;
-        next = { text: this.takeNotices().join("\n\n") };
+        next = { text: this.takeNotices().texts.join("\n\n") };
       }
     } finally {
       signal?.removeEventListener("abort", stop);
@@ -1105,6 +1146,7 @@ export class ReplSession {
       this.printError(error);
       return "continue";
     } finally {
+      await this.instant;
       await this.screen.settled?.();
       this.busy = false;
     }
@@ -1115,21 +1157,40 @@ export class ReplSession {
   }
 
   get hasNotices(): boolean {
-    return !this.runtime.notices.isEmpty;
+    return !this.runtime.notices.isEmpty || this.arrivals.length > 0;
+  }
+
+  get isWatching(): boolean {
+    return this.watcher !== undefined;
   }
 
   onNotice(listener: () => void): () => void {
-    return this.runtime.notices.onPost(listener);
+    this.wake = listener;
+    const stopListening = this.runtime.notices.onPost(listener);
+    return () => {
+      this.wake = undefined;
+      stopListening();
+    };
+  }
+
+  async whenPromptsClose(): Promise<void> {
+    while (this.openPrompts > 0) await this.promptQueue;
   }
 
   async runNotices(): Promise<void> {
     if (this.busy || !this.hasNotices) return;
     this.busy = true;
     try {
-      await this.runPrompt({ text: this.takeNotices().join("\n\n") });
+      for (const show of this.arrivals.splice(0)) show();
+      if (this.runtime.notices.isEmpty) return;
+      const { notices, texts } = this.takeNotices();
+      if (notices.every(({ isQuiet }) => isQuiet)) this.sideContext.push(...texts);
+      else await this.runPrompt({ text: texts.join("\n\n") });
     } catch (error) {
       this.printError(error);
     } finally {
+      await this.instant;
+      await this.screen.settled?.();
       this.busy = false;
     }
   }
@@ -1142,6 +1203,9 @@ export class ReplSession {
   }
 
   async close(): Promise<void> {
+    this.isClosing = true;
+    this.watcher?.abort();
+    for (const job of this.jobs) job.abort();
     this.screen.close();
     await this.agents.close();
     this.runtime.close();
@@ -1241,17 +1305,180 @@ export class ReplSession {
           style(this.screen.caps, "accent", `> ${sanitizeText(line)}`),
       );
     }
-    return [...lines, ...this.takeNotices()];
+    return [...lines, ...this.takeNotices().texts];
   }
 
-  private takeNotices(): string[] {
-    return this.runtime.notices.take().map((notice) => {
-      const mark = this.screen.caps.unicode ? "◆" : "*";
-      const line = this.view?.trunk?.note(notice.title);
-      if (line) this.print(line);
-      else this.print(style(this.screen.caps, "accent", `${mark} ${sanitizeLine(notice.title)}`));
-      return describeNotice(notice);
+  private takeNotices(): { notices: BackgroundNotice[]; texts: string[] } {
+    const notices = this.runtime.notices.take();
+    for (const notice of notices) {
+      if (notice.isQuiet) this.showAnswer(notice);
+      else this.printNote(sanitizeLine(notice.title));
+    }
+    return { notices, texts: notices.map(describeNotice) };
+  }
+
+  private printNote(title: string): void {
+    const mark = this.screen.caps.unicode ? "◆" : "*";
+    this.print(this.view?.trunk?.note(title) ?? style(this.screen.caps, "accent", `${mark} ${title}`));
+  }
+
+  private showAnswer(notice: BackgroundNotice): void {
+    if (this.shownNotices.has(notice)) return;
+    this.shownNotices.add(notice);
+    const { caps } = this.screen;
+    const { source, title, answer } = notice;
+    const agent = this.agents.find(source);
+    if (!agent) return this.printNote(sanitizeLine(title));
+    const elapsed = describeElapsed((agent.endedAt ?? this.clock.now()) - agent.startedAt);
+    const outcome = { running: "answers", done: "answers", failed: "could not finish", stopped: "was stopped" };
+    const model = style(caps, "bold", friendlyModel(agent.target.modelId));
+    const task = style(caps, "muted", `${source} after ${elapsed}: ${sanitizeLine(agent.description)}`);
+    const mark = style(caps, "bough", caps.unicode ? "⇄" : "*");
+    this.print(truncateWidth(`${mark} ${model} ${outcome[agent.status]}  ${task}`, caps.columns - 1, "…"));
+    this.print(`${renderMarkdown(answer ?? "", { caps }).trimEnd()}\n\n`);
+  }
+
+  private feedOf(id: string): AgentFeed {
+    const feed = this.feeds.get(id) ?? new AgentFeed(() => this.clock.now());
+    this.feeds.set(id, feed);
+    return feed;
+  }
+
+  private listHelpers(): HelperView[] {
+    return this.agents.list().map((agent) => ({
+      ...agent,
+      modelId: agent.target.modelId,
+      activity: agent.activity.replace(/^\S+/, describeActivity),
+      requests: agent.usage.requests,
+    }));
+  }
+
+  private listRunningHelpers(): HelperView[] {
+    return this.listHelpers().filter(({ status }) => status === "running");
+  }
+
+  promptHeader(frame: number): readonly string[] {
+    return renderAgentStrip(this.listRunningHelpers(), this.screen.caps, {
+      now: this.clock.now(),
+      frame,
+      hint: WATCH_HINT,
     });
+  }
+
+  private renderTypedAhead(): readonly string[] {
+    const { input } = this.io;
+    if (!input?.isInteractive) return [];
+    const canMove = this.shellDetach !== undefined || (this.view?.hasSlowShell ?? false);
+    const hints = [
+      ...(this.view && this.listRunningHelpers().length > 0 ? [WATCH_HINT] : []),
+      ...(canMove ? ["ctrl-b to keep it running in the background"] : []),
+    ];
+    return renderTypedAhead(input.typedAhead, hints, this.screen.caps);
+  }
+
+  acceptTyped(): void {
+    const { input } = this.io;
+    if (!this.busy || !input) return;
+    const isInstant = (line: string): boolean =>
+      line.trim().startsWith("/") && this.findCommand(parseSlash(line.trim()).name)?.isInstant === true;
+    for (let line = input.takeQueuedCommand(isInstant); line; line = input.takeQueuedCommand(isInstant)) {
+      const { name, rest } = parseSlash(line.trim());
+      const command = this.findCommand(name)!;
+      const echo = line.trim();
+      const previous = this.instant;
+      this.instant = previous.then(async () => {
+        await new Promise<void>((resolve) => {
+          if (this.view) this.view.betweenTexts(resolve);
+          else resolve();
+        });
+        try {
+          this.print(
+            this.view?.trunk?.steer(echo) ?? style(this.screen.caps, "accent", `> ${sanitizeText(echo)}`),
+          );
+          await command.run(rest);
+        } catch (error) {
+          this.printError(error);
+        }
+      });
+    }
+    const hasMessage = input.typedAhead.lines.some((line) => !/^\s*[/!]/.test(line));
+    if (this.isSteerable && hasMessage) this.runtime.notices.hurry("message");
+  }
+
+  moveToBackground(): void {
+    if (this.shellDetach) this.shellDetach.abort();
+    else if (this.busy) this.runtime.notices.hurry("background");
+  }
+
+  async watchAgents(id?: string): Promise<void> {
+    const { caps } = this.screen;
+    if (this.watcher || !isRich(caps) || !this.isInteractive) return;
+    const agents = this.listHelpers();
+    if (agents.length === 0) return;
+    const { tabs } = this;
+    tabs.selected =
+      id ?? agents.find(({ status }) => status === "running")?.id ?? (tabs.selected || agents.at(-1)!.id);
+    tabs.scroll = 0;
+    let isInterrupted = true;
+    while (isInterrupted) {
+      const watcher = new AbortController();
+      this.watcher = watcher;
+      try {
+        await this.withPrompt(
+          (write) =>
+            showAgentTabs({
+              input: this.io.input!,
+              write,
+              caps,
+              signal: watcher.signal,
+              state: tabs,
+              listAgents: () => this.listHelpers(),
+              transcriptOf: (agentId, frame) => this.renderTranscript(agentId, frame),
+              tell: (agentId, text) => this.tellAgent(agentId, text),
+              stop: (agentId) => void this.agents.stop(agentId).catch((error) => this.printError(error)),
+            }),
+          { isWatching: true },
+        );
+      } finally {
+        this.watcher = undefined;
+      }
+      isInterrupted = watcher.signal.aborted && !this.isClosing;
+    }
+  }
+
+  private renderTranscript(id: string, frame: number): readonly string[] {
+    const { caps } = this.screen;
+    const feed = this.feedOf(id);
+    if (!feed.isEmpty) return feed.render(caps, frame);
+    const agent = this.agents.find(id);
+    if (agent?.report) return renderMarkdown(agent.report, { caps }).split("\n");
+    if (agent?.status !== "running") return [style(caps, "muted", "nothing to show")];
+    return [`${renderSap(caps, "bough", frame)} ${style(caps, "muted", "waiting for the model")}`];
+  }
+
+  private tellAgent(id: string, text: string): void {
+    try {
+      this.agents.tell(id, text);
+      this.feedOf(id).say(text);
+    } catch (error) {
+      this.feedOf(id).record({ type: "error", message: describeError(error), retryable: false });
+    }
+  }
+
+  private async inBackground(label: string, run: (signal: AbortSignal) => Promise<string>): Promise<void> {
+    const job = new AbortController();
+    this.jobs.add(job);
+    this.print(style(this.screen.caps, "muted", `${label} in the background; the result appears here.`));
+    void run(job.signal)
+      .then((text) => () => this.print(text))
+      .catch((error: unknown) => () => this.printError(error))
+      .then((show) => {
+        this.jobs.delete(job);
+        if (job.signal.aborted) return;
+        if (this.view) return this.view.betweenTexts(show);
+        this.arrivals.push(show);
+        this.wake?.();
+      });
   }
 
   private showAgentActivity({ id, activity }: AgentView, event: LaneEvent): void {
@@ -1290,6 +1517,7 @@ export class ReplSession {
       },
       {
         name: "tree",
+        isInstant: true,
         group: "Context",
         usage: "/tree",
         summary: "Show each lane's trunk, branches, and recall refs",
@@ -1297,6 +1525,7 @@ export class ReplSession {
       },
       {
         name: "unfold",
+        isInstant: true,
         group: "Context",
         usage: "/unfold <ref> [query]",
         summary: "Read or search a stored artifact (out_N, br_N, cap_N, ep_N)",
@@ -1312,9 +1541,10 @@ export class ReplSession {
       },
       {
         name: "borrow",
+        isInstant: true,
         group: "Models",
         usage: "/borrow [lane|model] [task]",
-        summary: "Get one answer from another lane, then return",
+        summary: "Give another model one task while you keep working",
         run: (rest) => this.borrow(rest),
       },
       {
@@ -1340,6 +1570,7 @@ export class ReplSession {
       },
       {
         name: "permissions",
+        isInstant: true,
         group: "Tools",
         usage: "/permissions [mode <mode> | remove <n>]",
         summary: "Show or change the permission mode and this project's saved approvals",
@@ -1347,6 +1578,7 @@ export class ReplSession {
       },
       {
         name: "stats",
+        isInstant: true,
         group: "Session",
         aliases: ["cost"],
         usage: "/stats",
@@ -1355,6 +1587,7 @@ export class ReplSession {
       },
       {
         name: "tasks",
+        isInstant: true,
         group: "Tools",
         usage: "/tasks [<id> | stop <id|all>]",
         summary: "Show agents and background commands, or stop them",
@@ -1394,6 +1627,7 @@ export class ReplSession {
       },
       {
         name: "skills",
+        isInstant: true,
         group: "Tools",
         usage: "/skills",
         summary: "List the skills that the model and you can start",
@@ -1416,6 +1650,7 @@ export class ReplSession {
       },
       {
         name: "export",
+        isInstant: true,
         group: "Conversation",
         usage: "/export [path]",
         summary: "Save the transcript as Markdown",
@@ -1423,6 +1658,7 @@ export class ReplSession {
       },
       {
         name: "doctor",
+        isInstant: true,
         group: "Session",
         usage: "/doctor",
         summary: "Check the runtime, configuration, and model access",
@@ -1430,6 +1666,7 @@ export class ReplSession {
       },
       {
         name: "bench",
+        isInstant: true,
         group: "Session",
         usage: "/bench [S1,S2...]",
         summary: "Run the offline evaluation suite",
@@ -1437,6 +1674,7 @@ export class ReplSession {
       },
       {
         name: "help",
+        isInstant: true,
         group: "Session",
         usage: "/help",
         summary: "Show this list",
@@ -1464,8 +1702,12 @@ export class ReplSession {
     return this.io.input?.isInteractive ?? false;
   }
 
-  private withPrompt<T>(run: (write: (text: string) => void) => Promise<T>): Promise<T> {
+  private withPrompt<T>(
+    run: (write: (text: string) => void) => Promise<T>,
+    { isWatching = false } = {},
+  ): Promise<T> {
     const { io, screen } = this;
+    if (!isWatching) this.watcher?.abort();
     const write = (text: string): void => io.write(screen.caps.plain ? stripAnsi(text) : text);
     const show = async (): Promise<T> => {
       const release = screen.hold();
@@ -1473,10 +1715,12 @@ export class ReplSession {
       try {
         return await run(write);
       } finally {
-        this.view?.excludeWait(Date.now() - startedAt);
+        if (!isWatching) this.view?.excludeWait(Date.now() - startedAt);
         release();
+        this.openPrompts -= 1;
       }
     };
+    this.openPrompts += 1;
     const result = this.promptQueue.then(() => (io.input ? io.input.interject(show) : show()));
     this.promptQueue = result.catch(() => undefined);
     return result;
@@ -1506,26 +1750,25 @@ export class ReplSession {
   }
 
   private async askLine(question: string): Promise<string | undefined> {
-    const pending = new AbortController();
-    this.turn = pending;
-    try {
-      return await this.withPrompt(() => this.io.ask(question, pending.signal));
-    } finally {
-      this.turn = undefined;
-    }
+    return this.asTurn((signal) => this.withPrompt(() => this.io.ask(question, signal)));
   }
 
   private async pick<T>(title: string, items: readonly MenuItem<T>[]): Promise<T | undefined> {
     const { input } = this.io;
     if (!input?.isInteractive || items.length === 0) return undefined;
+    return this.asTurn((signal) =>
+      this.withPrompt((write) => pickFromMenu(title, items, { input, write, caps: this.screen.caps, signal })),
+    );
+  }
+
+  private async asTurn<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const pending = new AbortController();
+    const outer = this.turn;
     this.turn = pending;
     try {
-      return await this.withPrompt((write) =>
-        pickFromMenu(title, items, { input, write, caps: this.screen.caps, signal: pending.signal }),
-      );
+      return await run(pending.signal);
     } finally {
-      this.turn = undefined;
+      if (this.turn === pending) this.turn = this.view ? outer : undefined;
     }
   }
 
@@ -1534,25 +1777,35 @@ export class ReplSession {
     return (await this.askLine(`${style(this.screen.caps, "bough", "?")} ${question} `))?.trim() || undefined;
   }
 
-  private async pickModel(title: string, { skipsActive = false } = {}): Promise<string | undefined> {
+  lookUpModels(): Promise<void> {
     const now = this.clock.now();
-    if (!this.modelList || now - this.modelList.at > MODEL_LIST_TTL_MS) {
-      const found = await this.withStatus("looking up the models you can use", async () => {
-        if (this.options.findModels) return this.options.findModels();
-        const [claude, agy, ollama] = await Promise.all([probeClaude(), probeAgy(), probeOllama()]);
-        const ready = listReadyLanes().filter(
-          (kind) => (kind !== "claude-cli" || claude) && (kind !== "agy-cli" || agy),
-        );
-        return listModels([...ready, ...(ollama.isReachable ? (["ollama"] as const) : []), "sim"]);
-      });
-      this.modelList = { at: now, found };
-    }
+    if (this.modelList && now - this.modelList.at <= MODEL_LIST_TTL_MS) return Promise.resolve();
+    this.modelLookup ??= this.findModels()
+      .then((found) => void (this.modelList = { at: now, found }))
+      .finally(() => (this.modelLookup = undefined));
+    return this.modelLookup;
+  }
+
+  private async findModels(): Promise<ModelChoice[]> {
+    if (this.options.findModels) return this.options.findModels();
+    const [claude, agy, ollama] = await Promise.all([probeClaude(), probeAgy(), probeOllama()]);
+    const ready = listReadyLanes().filter(
+      (kind) => (kind !== "claude-cli" || claude) && (kind !== "agy-cli" || agy),
+    );
+    return listModels([...ready, ...(ollama.isReachable ? (["ollama"] as const) : []), "sim"]);
+  }
+
+  private async pickModel(title: string, { skipsActive = false } = {}): Promise<string | undefined> {
+    const lookup = this.lookUpModels();
+    if (!this.modelList) await this.withStatus("looking up the models you can use", () => lookup);
+    else void lookup.catch(() => undefined);
+    const { found } = this.modelList!;
     const active = this.targets.get(this.manager.activeKey!)!;
     const known = [...this.targets.values()].filter(
       ({ kind, modelId }) =>
-        !this.modelList!.found.some((model) => model.kind === kind && model.modelId === modelId),
+        !found.some((model) => model.kind === kind && model.modelId === modelId),
     );
-    const all: ModelChoice[] = [...known.map(({ kind, modelId }) => ({ kind, modelId })), ...this.modelList.found];
+    const all: ModelChoice[] = [...known.map(({ kind, modelId }) => ({ kind, modelId })), ...found];
     const order = (kind: LaneKind): number =>
       kind === active.kind ? -1 : kind === "sim" ? LANE_KINDS.length : LANE_KINDS.indexOf(kind);
     const isActive = ({ kind, modelId }: ModelChoice): boolean =>
@@ -1599,7 +1852,10 @@ export class ReplSession {
           { value: "stop", label: "Stop" },
         ])
       : "show";
-    if (action === "show") this.showTask(id);
+    if (action === "show") {
+      if (this.agents.find(id) && isRich(this.screen.caps)) await this.watchAgents(id);
+      else this.showTask(id);
+    }
     if (action === "stop") await this.stopTasks(id);
   }
 
@@ -1694,7 +1950,7 @@ export class ReplSession {
         : []),
     ];
     for (const warning of warnings) this.print(style(caps, "warning", warning));
-    this.shellOutputs.length = 0;
+    this.sideContext.length = 0;
     if (direction === "undo" && this.isInteractive) this.io.input!.prefill(text);
   }
 
@@ -1959,9 +2215,7 @@ export class ReplSession {
         })
       : undefined;
     const view = new TurnView(this.screen, trunk, () =>
-      this.agents
-        .list()
-        .filter(({ status }) => status === "running")
+      this.listRunningHelpers()
         .map(({ id, activity, description, startedAt }) => ({ id, activity: activity || description, startedAt })),
     );
     this.view = view;
@@ -2066,14 +2320,17 @@ export class ReplSession {
     return { text, typed };
   }
 
-  private async prepare(): Promise<void> {
-    if (!this.runtime.isPreparing) return;
-    this.screen.setStatus("starting plugins and MCP servers");
-    try {
-      await this.runtime.prepare();
-    } finally {
-      this.screen.setStatus(undefined);
-    }
+  private async prepare(): Promise<boolean> {
+    if (!this.runtime.isPreparing) return true;
+    return this.asTurn((signal) =>
+      this.withStatus("starting plugins and MCP servers", async () => {
+        const stopped = new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        await Promise.race([this.runtime.prepare(), stopped]);
+        return !signal.aborted;
+      }),
+    );
   }
 
   private async expandCommand(
@@ -2157,7 +2414,7 @@ export class ReplSession {
       const names = attached.map((name) => `@${sanitizeLine(name)}`).join(", ");
       this.print(style(this.screen.caps, "muted", `Attached ${names}`));
     }
-    const contexts = [...this.shellOutputs.splice(0), context].filter(Boolean);
+    const contexts = [...this.sideContext.splice(0), context].filter(Boolean);
     return {
       text,
       ...(contexts.length > 0 ? { context: contexts.join("\n\n") } : {}),
@@ -2165,17 +2422,34 @@ export class ReplSession {
     };
   }
 
-  private async runShellCommand(command: string): Promise<void> {
+  private async runShellCommand(typed: string): Promise<void> {
+    const command = typed.replace(/(?<![&\\])&\s*$/, "").trim();
     if (!command) throw new Error("Usage: !<command>, for example !git status");
     const { store, screen, services } = this;
+    const { shells } = this.runtime;
     const running = new AbortController();
+    const detach = new AbortController();
+    const startedAt = Date.now();
     this.turn = running;
+    if (this.isInteractive && shells.hasRoom) this.shellDetach = detach;
+    if (command !== typed.trim() && this.shellDetach) detach.abort();
+    const hint = setTimeout(() => screen.setStatus("running"), SLOW_COMMAND_MS);
     try {
-      const { output, exitCode } = await runUserShell(command, {
+      const { output, exitCode, detached } = await runUserShell(command, {
         cwd: store.projectRoot,
         signal: running.signal,
         onOutput: (text) => screen.stream(sanitizeText(text)),
+        detach: detach.signal,
       });
+      if (detached) {
+        const shell = { child: detached, output: Buffer.from(output), startedAt };
+        const { id, logPath } = shells.adopt(command, shell, { isUserLed: true });
+        this.printNote(`${id} keeps running in the background: ${sanitizeLine(command)}  (/tasks stop ${id} ends it)`);
+        this.sideContext.push(
+          `The user started a command that keeps running in the background as ${id}. Read it with shell_output.\n$ ${command}\nLog: ${logPath}`,
+        );
+        return;
+      }
       const state = exitCode === null ? "ended by a signal" : `exit code ${exitCode}`;
       if (exitCode !== 0) screen.commit(style(screen.caps, "warning", `[${state}]`));
       const [result] = await interceptToolOutputs(services.artifacts, [
@@ -2188,17 +2462,20 @@ export class ReplSession {
           exitCode: exitCode ?? undefined,
         },
       ]);
-      this.shellOutputs.push(
+      this.sideContext.push(
         `The user ran a command in the workspace.\n$ ${command}\n${result!.content}\n[${state}]`,
       );
     } finally {
+      clearTimeout(hint);
+      screen.setStatus(undefined);
+      this.shellDetach = undefined;
       this.turn = undefined;
       services.snapshots.markUnknownChanges();
     }
   }
 
   private async runPrompt(input: LaneTurnInput): Promise<void> {
-    await this.prepare();
+    if (!(await this.prepare())) return this.print("Interrupted.");
     this.isSteerable = true;
     try {
       await this.withTurn(async (signal, view) => {
@@ -2385,6 +2662,48 @@ export class ReplSession {
     return last?.type === "turn_end" && last.text === "end_turn";
   }
 
+  private async lend(name: string, task: string): Promise<void> {
+    const { caps } = this.screen;
+    const active = this.targets.get(this.manager.activeKey!)!;
+    let target = resolveLaneTarget(name, [...this.targets.values()], active);
+    if (name === "ollama") target = await findOllamaModel(target);
+    const summary = await this.summarizeForAgent();
+    const tokens = Math.ceil(summary.length / 4);
+    const threshold = this.options.switchConfirmTokens ?? SWITCH_CONFIRM_TOKENS;
+    if (tokens > threshold && !(await this.confirm(`Send about ${count(tokens)} uncached tokens? [y/N] `))) {
+      return this.print("Cancelled.");
+    }
+    const agent = await this.agents.start(
+      { id: MAIN_AGENT_ID, depth: 0 },
+      {
+        description: truncateWidth(sanitizeLine(task), MAX_TASK_TITLE, "…"),
+        prompt: [
+          ...(summary
+            ? [
+                "Another model leads this conversation and keeps working on it. This is what happened so far, for background only. The files it names are readable with read_file and grep; unfold does not know their refs:",
+                summary,
+              ]
+            : []),
+          `The user asks you for this one task. Complete only this, and reply with a compact answer that the user reads directly:\n${task}`,
+        ].join("\n\n"),
+        lane: `${target.kind}:${target.modelId}`,
+        isUserLed: true,
+      },
+    );
+    const carried = summary ? `, handed over about ${count(tokens)} tokens` : "";
+    this.print(
+      `${style(caps, "bough", caps.unicode ? "⇄" : "*")} ${style(caps, "bold", friendlyModel(target.modelId))} works on it in the background  ${style(caps, "muted", `${agent.id}${carried}`)}`,
+    );
+  }
+
+  private async summarizeForAgent(): Promise<string> {
+    if (!this.leaves.includes("turn")) return "";
+    const { store } = this;
+    const { artifacts, snapshots } = this.services;
+    const { text } = await new CapsuleCompiler().compileCapsule({ store, artifacts, snapshots, targetKind: "cli" });
+    return text;
+  }
+
   private async borrow(rest: string): Promise<void> {
     const usage = "Usage: /borrow <lane|model> <task>";
     const [, typedName = "", typedTask = ""] = /^(\S*)\s*([\s\S]*)$/.exec(rest)!;
@@ -2393,6 +2712,7 @@ export class ReplSession {
     const task = typedTask.trim() || (name && (await this.askFor(`What should ${name} do?`, usage)));
     if (!name && !this.isInteractive) throw new Error(usage);
     if (!name || !task) return;
+    if (this.isInteractive) return this.lend(name, task.trim());
     const key = await this.prepareTransfer(name, "borrow");
     if (key === undefined) return;
     const primary = this.activeLane;
@@ -2431,16 +2751,18 @@ export class ReplSession {
   private async bench(rest: string): Promise<void> {
     const { formatEvalReportMarkdown, runEvalSuite } = await import("../eval/runner.js");
     const scenarios = parseList(rest);
+    const suite = (signal: AbortSignal): Promise<string> =>
+      (this.runEval ?? runEvalSuite)({
+        scenarios: scenarios.length > 0 ? (scenarios as EvalSuiteOptions["scenarios"]) : undefined,
+        signal,
+      }).then(formatEvalReportMarkdown);
+    if (this.isInteractive) return this.inBackground("Running the offline suite", suite);
     this.print("Running the offline suite...");
     const running = new AbortController();
     this.turn = running;
     this.screen.setStatus("running the offline suite");
     try {
-      const report = await (this.runEval ?? runEvalSuite)({
-        scenarios: scenarios.length > 0 ? (scenarios as EvalSuiteOptions["scenarios"]) : undefined,
-        signal: running.signal,
-      });
-      this.print(formatEvalReportMarkdown(report));
+      this.print(await suite(running.signal));
     } catch (error) {
       if (!running.signal.aborted) throw error;
       this.print("Benchmark cancelled.");
@@ -2813,6 +3135,7 @@ async function readLineOrNotice(
   session: ReplSession,
   input: InputController,
 ): Promise<string | null | undefined> {
+  await session.whenPromptsClose();
   if (session.hasNotices) return null;
   const wake = new AbortController();
   const stopListening = session.onNotice(() => wake.abort());
@@ -2822,6 +3145,7 @@ async function readLineOrNotice(
       keepDraft: true,
       continuationPrompt: session.continuationPrompt,
       animate: (frame) => session.animatePrompt(frame),
+      header: (frame) => session.promptHeader(frame),
     });
     return line === undefined && wake.signal.aborted ? null : line;
   } finally {
@@ -2855,7 +3179,7 @@ export async function runRepl(
     process.exit(exitCode);
   };
   const onInterrupt = (): void => {
-    if (input.isHandedOver) return;
+    if (input.isHandedOver || session?.isWatching) return;
     if (isLeaving) {
       isRushed = true;
       return;
@@ -2891,8 +3215,16 @@ export async function runRepl(
     output,
     onInterrupt,
     caps,
+    onQueue: () => session?.acceptTyped(),
+    onShortcut: (key) => {
+      if (key === BACKGROUND_KEY) session?.moveToBackground();
+      if (key === WATCH_KEY) void session?.watchAgents();
+    },
     suggest: createSuggest({
-      commands: () => session?.commandList ?? [],
+      commands: () => {
+        if (!configured.createLane) void session?.lookUpModels().catch(() => undefined);
+        return session?.commandList ?? [];
+      },
       paths: createPathLister(projectRoot),
     }),
     history: isInteractive ? openHistory({ filePath: defaultHistoryPath(homeDir) }) : undefined,
