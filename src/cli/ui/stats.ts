@@ -41,7 +41,7 @@ function describeCost({ summary, unpricedRequests }: TrunkStatsState): [string, 
   return [`$${summary.totalCostUsd.toFixed(4)}`, `${requests(priced)}${missing}`];
 }
 
-export function renderTrunkStats(state: TrunkStatsState, caps: TermCaps): string {
+export function renderTrunkStats(state: TrunkStatsState, caps: TermCaps, growth = 1): string {
   const { summary, agents, lanes } = state;
   const muted = (text: string): string => style(caps, "muted", text);
   const trunk = (shape: string): string => style(caps, "ember", shape);
@@ -58,7 +58,7 @@ export function renderTrunkStats(state: TrunkStatsState, caps: TermCaps): string
     `${style(caps, "ember", "◉")} ${style(caps, "bold", "This session")}`,
     row(
       "reused",
-      renderBar(caps, summary.cacheHitRate, "ember"),
+      renderBar(caps, summary.cacheHitRate * growth, "ember"),
       `${shortCount(summary.totalCacheRead)} of ${shortCount(input)} input tokens`,
     ),
     row("cost", cost, priced),
@@ -77,7 +77,7 @@ export function renderTrunkStats(state: TrunkStatsState, caps: TermCaps): string
       const fork = index === lanes.length - 1 ? "╰─" : "├─";
       return [
         `${trunk(fork)}${style(caps, heat, lane.isActive ? "◉" : "○")} ${name}${" ".repeat(nameWidth - displayWidth(name))}`,
-        renderMeter(caps, lane.contextTokens, lane.contextBudgetTokens, heat),
+        renderMeter(caps, lane.contextTokens * growth, lane.contextBudgetTokens, heat),
         style(caps, heat, TEMPERATURES[lane.warmth] ?? "new"),
         muted(requests(lane.requestCount)),
       ].join("  ");
