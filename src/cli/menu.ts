@@ -10,6 +10,10 @@ const UNFOLD_MS = 20;
 const PULSE_FRAMES = 200;
 const KEY = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|\x1b|[^]/gu;
 
+export function splitKeys(chunk: string): string[] {
+  return [...chunk.matchAll(KEY)].map(([key]) => key);
+}
+
 export interface MenuItem<T> {
   value: T;
   label: string;
@@ -169,7 +173,7 @@ export async function pickFromMenu<T>(
       const chunk = await input.readKeys(signal);
       if (chunk === undefined) return undefined;
       unfolded = Number.POSITIVE_INFINITY;
-      for (const [key] of chunk.matchAll(KEY)) {
+      for (const key of splitKeys(chunk)) {
         if (CANCEL_KEYS.has(key)) return undefined;
         const step = MOVES[key];
         if (step) move(step);
