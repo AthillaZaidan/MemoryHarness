@@ -1,6 +1,7 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { describeCredential } from "../core/credentials.js";
 import { loadConfig, type LoadedConfig } from "./config.js";
 import {
   CLI_PROBE_TIMEOUT_MS,
@@ -133,20 +134,20 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
         id: kind,
         label,
         status: variable ? "ok" : "off",
-        detail: variable ? `${variable} is set` : `set ${variables}`,
+        detail: variable ? describeCredential(variable, env) : `run mh login ${kind}, or set ${variables}`,
       };
     }),
     {
       id: "claude-cli",
       label: "Claude CLI",
       status: isClaudeReady ? "ok" : "off",
-      detail: isClaudeReady ? "signed in" : "not installed or not signed in",
+      detail: isClaudeReady ? "signed in" : "not installed or not signed in; run mh login claude",
     },
     {
       id: "agy-cli",
       label: "Antigravity CLI",
       status: isAgyReady ? "ok" : "off",
-      detail: isAgyReady ? "signed in" : "not installed or not signed in",
+      detail: isAgyReady ? "signed in" : "not installed or not signed in; run mh login agy",
     },
     {
       id: "ollama",
