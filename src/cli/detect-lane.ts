@@ -57,7 +57,7 @@ export type RunCommand = (
 
 export type FetchLike = (
   url: string,
-  init: { signal: AbortSignal },
+  init: { signal: AbortSignal; headers?: Record<string, string> },
 ) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
 
 export interface ProbeDependencies {
