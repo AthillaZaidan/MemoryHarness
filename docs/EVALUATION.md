@@ -109,7 +109,7 @@ The `2` counts the two extra requests a branch adds: one to open it and one to f
 
 | Explored | Measured break-even | Formula |
 | --- | --- | --- |
-| 2,000 tokens | 52.8 requests | 50.4 |
+| 2,000 tokens | 52.7 requests | 50.3 |
 | 10,000 tokens | 10.8 requests | 10.5 |
 | 40,000 tokens | 2.7 requests | 2.6 |
 
