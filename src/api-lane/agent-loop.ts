@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import type { ContextContent } from "../core/context-parts.js";
 import { estimateMediaTokens, type LoadMedia, type RawMedia } from "../core/media-store.js";
 import { ensureArtifactRecorded, recordsOfKind, recordsOfLane } from "../core/session-store.js";
 import { renderNodesAsBranchText, summarizeEpochDeterministic } from "../core/summarizer.js";
@@ -1157,6 +1158,17 @@ export class ApiLane implements Lane {
       });
     }
     return { type: "usage", usage, ...price };
+  }
+
+  get contextContent(): ContextContent {
+    return {
+      systemPrompt: this.systemPrompt,
+      tools: this.tools,
+      nodes: this.tree.getActivePath(),
+      countText: (text) => this.adapter.estimateTokens(text),
+      countMedia: ({ irView }) =>
+        estimateMediaTokens([...(irView.media ?? []), ...(irView.toolResults ?? []).flatMap(({ media }) => media ?? [])]),
+    };
   }
 
   private estimateContextTokens(): number {

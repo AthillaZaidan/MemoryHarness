@@ -10,7 +10,7 @@ import type { PermissionPolicy } from "../core/types.js";
 
 export const SESSION_TOOL_NAME = "session";
 
-const REPORTS = ["stats", "tree", "sessions", "permissions", "mcp", "doctor", "help"] as const;
+const REPORTS = ["stats", "context", "tree", "sessions", "permissions", "mcp", "doctor", "help"] as const;
 const CHANGES = ["undo", "redo", "model", "compact", "clear", "resume", "export"] as const;
 const FILE_CHANGES: ReadonlySet<SessionChangeName> = new Set(["undo", "redo", "export"]);
 
@@ -42,7 +42,7 @@ export function createSessionTool({ control, permissions }: SessionToolOptions):
     definition: {
       name: SESSION_TOOL_NAME,
       description:
-        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens, limits left), tree, sessions (with ids), permissions, mcp, doctor (setup problems), help. The rest happens when your turn ends: undo and redo (turns with their files), model (switch), compact, clear (new session), resume, export (transcript).",
+        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens, limits left), context (what fills it), tree, sessions (with ids), permissions, mcp, doctor (setup problems), help. The rest happens when your turn ends: undo and redo (turns with their files), model (switch), compact, clear (new session), resume, export (transcript).",
       inputSchema: objectSchema(
         {
           action: { type: "string", enum: [...REPORTS, ...CHANGES] },

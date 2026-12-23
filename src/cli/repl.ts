@@ -38,6 +38,7 @@ import {
 } from "../core/permission-policy.js";
 import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
+import { reportContext } from "../core/context-parts.js";
 import { KeyStore } from "../core/credentials.js";
 import { describeLimit, describeReset, LimitBook, percentLeft } from "../core/limits.js";
 import { ProjectGrants } from "../core/project-grants.js";
@@ -70,7 +71,7 @@ import type { AskUser } from "../runtime/question.js";
 import { listOtherProviders, providerOf } from "../runtime/second-opinion.js";
 import { loadCustomizations, NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
 import { renderCommand, splitArguments, type CustomCommand } from "../customize/commands.js";
-import { renderSkill, type Skill } from "../customize/skills.js";
+import { describeSkills, renderSkill, type Skill } from "../customize/skills.js";
 import type { McpServerConfig } from "../mcp/config.js";
 import type { McpHub, McpServerView } from "../mcp/hub.js";
 import type { PluginHost } from "../plugins/host.js";
@@ -112,6 +113,7 @@ import { readSecret } from "./secret-input.js";
 import { formatAge, listSessions, renderSessionList } from "./sessions.js";
 import { detectTermCaps, isRich, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
 import { describeToolCall, renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
+import { renderContextView } from "./ui/context-view.js";
 import { renderFooter, type FooterState } from "./ui/footer.js";
 import { pickFromMenu, type MenuItem } from "./menu.js";
 import { listModels, type ModelChoice } from "./models.js";
@@ -1853,6 +1855,14 @@ export class ReplSession {
         run: (rest) => this.borrow(rest),
       },
       {
+        name: "context",
+        isInstant: true,
+        group: "Context",
+        usage: "/context",
+        summary: "Show what fills the context",
+        run: () => this.unfurl((growth) => this.renderContext(easeOut(growth))),
+      },
+      {
         name: "compact",
         group: "Context",
         usage: "/compact [focus]",
@@ -2253,6 +2263,8 @@ export class ReplSession {
     switch (name) {
       case "stats":
         return this.renderStats(1, caps);
+      case "context":
+        return this.renderContext(1, caps);
       case "tree":
         return this.renderTree(caps);
       case "sessions": {
@@ -3361,6 +3373,19 @@ export class ReplSession {
       ({ costUsd, modelId, provider }) =>
         costUsd === 0 && !telemetry.getPricingEntry(modelId, provider),
     ).length;
+  }
+
+  private renderContext(growth = 1, caps = this.screen.caps): string {
+    const lane = this.activeLane;
+    if (!(lane instanceof ApiLane)) {
+      return `${lane.id} keeps its transcript itself: about ${count(lane.estimatedTokens)} of ${count(lane.contextBudgetTokens)} tokens.`;
+    }
+    const report = reportContext(lane.contextContent, {
+      measured: lane.estimatedTokens,
+      instructions: this.options.instructions?.text,
+      skillList: describeSkills(this.customizations.skills),
+    });
+    return renderContextView({ report, modelId: lane.modelId, budget: lane.contextBudgetTokens }, caps, growth);
   }
 
   private get limitLanes(): string[] {
