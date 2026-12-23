@@ -179,6 +179,17 @@ Ask an agent on agy-cli to review this diff, and one on claude-cli to write the 
 
 Any [lane](../README.md#choose-a-model) works, for example `agy-cli`, `claude-cli:claude-opus-5-6`, or `ollama`. Agents follow the same permission rules as the main agent, and their prompts name the agent that asks. `/tasks` lists them.
 
+### More agents than can run
+
+Up to eight agents work at the same time. The model can start more, up to 64 beyond those: they wait in a queue and start by themselves when one of the eight finishes.
+
+- What you started yourself with `/borrow` goes first, then the agents of other agents, then the rest in the order they were started.
+- An agent that only waits for its own agents gives up its place, so a chain of agents cannot block itself.
+- You can already write to a queued agent, or stop it. It reads your message when it starts.
+- The footer and the agent window show how many are queued. The dotted part of a line in the timeline is the time an agent waited.
+
+The queue belongs to the session. When you close it, the queued agents are stopped but keep their task: a message to one of them later starts it.
+
 ### Agents with their own copy
 
 Agents share your workspace by default, so two of them should not change the same file. In a git repository the model can give an agent a copy of its own, a [git worktree](https://git-scm.com/docs/git-worktree), when their work overlaps. You can also ask for it: "try both approaches, each in its own copy".
