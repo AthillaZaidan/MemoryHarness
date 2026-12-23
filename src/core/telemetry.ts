@@ -160,12 +160,15 @@ export function computeUsageCostUsd(
   timestampMs: number,
   cacheWriteTtl: "5m" | "1h" = "5m",
 ): number {
-  const writeRate = resolveEffectiveCacheWriteRate(entry, timestampMs, cacheWriteTtl);
+  const { longPrompt } = entry;
+  const isLong = longPrompt !== undefined && totalInputTokens(usage) > longPrompt.aboveTokens;
+  const rates = isLong ? { ...entry, ...longPrompt } : entry;
+  const writeRate = resolveEffectiveCacheWriteRate(rates, timestampMs, cacheWriteTtl);
   const cost =
-    (usage.inputUncached * entry.inputPerMTok +
+    (usage.inputUncached * rates.inputPerMTok +
       usage.cacheWrite * writeRate +
-      usage.cacheRead * entry.cacheReadPerMTok +
-      usage.outputTokens * entry.outputPerMTok) /
+      usage.cacheRead * rates.cacheReadPerMTok +
+      usage.outputTokens * rates.outputPerMTok) /
     1_000_000;
   return cost;
 }
@@ -175,6 +178,16 @@ function readCacheWriteTtl(rawUsage: unknown): "5m" | "1h" {
     cache_creation?: { ephemeral_1h_input_tokens?: unknown } | null;
   };
   return Number(created?.ephemeral_1h_input_tokens) > 0 ? "1h" : "5m";
+}
+
+export function findPricingEntry({ models }: PricingTable, modelId: string): PricingEntry | undefined {
+  for (const candidate of [modelId, modelId.replace(DATE_SUFFIX, "")]) {
+    const canonical = Object.hasOwn(MODEL_ALIASES, candidate) ? MODEL_ALIASES[candidate]! : candidate;
+    for (const id of [candidate, canonical]) {
+      if (Object.hasOwn(models, id)) return models[id];
+    }
+  }
+  return undefined;
 }
 
 export class TelemetryTracker {
@@ -189,16 +202,7 @@ export class TelemetryTracker {
   }
 
   getPricingEntry(modelId: string, _provider?: string): PricingEntry | undefined {
-    const { models } = this.pricingTable;
-    for (const candidate of [modelId, modelId.replace(DATE_SUFFIX, "")]) {
-      const canonical = Object.hasOwn(MODEL_ALIASES, candidate)
-        ? MODEL_ALIASES[candidate]!
-        : candidate;
-      for (const id of [candidate, canonical]) {
-        if (Object.hasOwn(models, id)) return models[id];
-      }
-    }
-    return undefined;
+    return findPricingEntry(this.pricingTable, modelId);
   }
 
   computeCostUsd(

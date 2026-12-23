@@ -30,6 +30,24 @@ describe("the lane behind a vendor command", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  test.each([
+    ["claude-cli", "claude-haiku-5-5", undefined, 90_000],
+    ["claude-cli", "claude-haiku-5-5", 200_000, 200_000],
+    ["claude-cli", "claude-sonnet-5-6", undefined, 120_000],
+    ["ollama", "qwen3", undefined, 32_768],
+  ] as const)("%s with %s and a budget of %p keeps %i tokens", (kind, modelId, contextBudgetTokens, budget) => {
+    const lane = createDefaultLane({
+      kind,
+      modelId,
+      contextBudgetTokens,
+      laneId: "new",
+      store,
+      permissions: new AllowAllPermissionPolicy(),
+      clock: { now: () => Date.now() },
+    });
+    expect(lane.contextBudgetTokens).toBe(budget);
+  });
+
   test.each(LANES)("%s runs on the mh loop, except in a session from before it", (kind, modelId, Legacy) => {
     const create = (laneId: string) =>
       createDefaultLane({

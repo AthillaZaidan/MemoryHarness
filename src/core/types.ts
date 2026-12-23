@@ -690,14 +690,18 @@ export interface PermissionPolicy {
   check(req: PermissionRequest): Promise<PermissionDecision>;
 }
 
-export interface PricingEntry {
-  provider: string;
-  modelId: string;
+export interface TokenRates {
   inputPerMTok: number;
   outputPerMTok: number;
   cacheWrite5mPerMTok: number;
   cacheWrite1hPerMTok?: number;
   cacheReadPerMTok: number;
+}
+
+export interface PricingEntry extends TokenRates {
+  provider: string;
+  modelId: string;
+  longPrompt?: TokenRates & { aboveTokens: number };
   cacheWriteEffectiveDate?: string;
   cacheWriteBeforeDatePerMTok?: number;
   verifiedAt: string;

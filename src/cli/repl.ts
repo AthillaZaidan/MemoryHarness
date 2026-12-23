@@ -43,7 +43,7 @@ import { KeyStore } from "../core/credentials.js";
 import { describeLimit, describeReset, LimitBook, percentLeft } from "../core/limits.js";
 import { ProjectGrants } from "../core/project-grants.js";
 import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
-import { loadPricingTable } from "../core/telemetry.js";
+import { findPricingEntry, loadPricingTable } from "../core/telemetry.js";
 import {
   systemClock,
   type AdapterRequest,
@@ -191,6 +191,7 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
 ];
 
 const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
+const CHEAP_PROMPT_SHARE = 0.9;
 const SWITCH_CONFIRM_TOKENS = 10_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const MAX_STARTUP_PROBLEMS = 3;
@@ -466,6 +467,12 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
   return kind === "ollama" ? (endpoint ?? ollamaBaseUrl()) : undefined;
 }
 
+function defaultContextBudget({ kind, modelId, pricingTable }: CreateLaneRequest): number | undefined {
+  if (kind === "ollama") return OLLAMA_CONTEXT_BUDGET_TOKENS;
+  const { longPrompt } = findPricingEntry(pricingTable ?? loadPricingTable(), modelId) ?? {};
+  return longPrompt && longPrompt.aboveTokens * CHEAP_PROMPT_SHARE;
+}
+
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
@@ -502,8 +509,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     shellHandOff,
     readableRoots,
     toolHooks,
-    contextBudgetTokens:
-      contextBudgetTokens ?? (kind === "ollama" ? OLLAMA_CONTEXT_BUDGET_TOKENS : undefined),
+    contextBudgetTokens: contextBudgetTokens ?? defaultContextBudget(request),
     store,
     permissions,
     laneId,

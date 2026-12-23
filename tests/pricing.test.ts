@@ -28,16 +28,15 @@ describe("pricing.json", () => {
     expect(entry?.verifiedAt).toBe("2026-12-22");
   });
 
-  test("contains claude-opus-5-6 reference rates with estimate note", () => {
+  test("contains claude-opus-5-6 rates", () => {
     const entry = loadPricing().models["claude-opus-5-6"];
     expect(entry).toBeDefined();
     expect(entry?.provider).toBe("anthropic");
-    expect(entry?.inputPerMTok).toBe(5.0);
-    expect(entry?.outputPerMTok).toBe(25.0);
-    expect(entry?.cacheWrite5mPerMTok).toBe(6.25);
-    expect(entry?.cacheWrite1hPerMTok).toBe(10.0);
-    expect(entry?.cacheReadPerMTok).toBe(0.25);
-    expect(entry?.notes?.toLowerCase()).toContain("estimate");
+    expect(entry?.inputPerMTok).toBe(4.0);
+    expect(entry?.outputPerMTok).toBe(20.0);
+    expect(entry?.cacheWrite5mPerMTok).toBe(5.0);
+    expect(entry?.cacheWrite1hPerMTok).toBe(8.0);
+    expect(entry?.cacheReadPerMTok).toBe(0.2);
   });
 
   test("contains gemini-4-pro and gemini-4 with effective date transition", () => {

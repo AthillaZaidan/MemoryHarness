@@ -82,11 +82,16 @@ function isPrice(value: unknown): boolean {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function isLongPromptRates(value: unknown): boolean {
+  return isObject(value) && isPrice(value["aboveTokens"]) && PRICE_FIELDS.every((field) => isPrice(value[field]));
+}
+
 function isPricingEntry(value: unknown): boolean {
   return (
     isObject(value) &&
     typeof value["provider"] === "string" &&
     typeof value["modelId"] === "string" &&
+    (value["longPrompt"] === undefined || isLongPromptRates(value["longPrompt"])) &&
     PRICE_FIELDS.every((field) => isPrice(value[field]))
   );
 }

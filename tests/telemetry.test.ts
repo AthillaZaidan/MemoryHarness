@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   TelemetryTracker,
+  computeUsageCostUsd,
   detectPrefixDivergence,
   loadPricingTable,
 } from "../src/core/telemetry.js";
@@ -48,6 +49,15 @@ function createFakeClock(iso: string): Clock & { set(nextIso: string): void } {
 }
 
 describe("TelemetryTracker", () => {
+  test("charges a long Haiku prompt more, cache included", () => {
+    const entry = loadPricingTable().models["claude-haiku-5-5"]!;
+    const cost = (cacheRead: number, ttl: "5m" | "1h" = "5m") =>
+      computeUsageCostUsd(entry, { inputUncached: 0, cacheWrite: 10_000, cacheRead, outputTokens: 1_000 }, 0, ttl);
+    expect(cost(90_000)).toBeCloseTo(0.00125 + 0.0009 + 0.0005, 10);
+    expect(cost(90_001)).toBeCloseTo(0.00625 + 0.00450005 + 0.0025, 10);
+    expect(cost(90_001, "1h")).toBeCloseTo(0.01 + 0.00450005 + 0.0025, 10);
+  });
+
   test("loads pricing table and computes Claude Sonnet 5.6 5m and 1h costs", () => {
     const store = createMockStore();
     const clock = createFakeClock("2026-12-22T10:00:00.000Z");
