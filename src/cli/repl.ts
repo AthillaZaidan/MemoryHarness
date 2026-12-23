@@ -433,12 +433,47 @@ class TurnView {
   private markdown: StreamingMarkdownRenderer | undefined;
   private branchGoal: string | undefined;
   private isAtLineStart = true;
+  private readonly running = new Map<string, { name: string; target: string; startedAt: number }>();
+  private readonly waits = new Map<string, number>();
+  private phase = "waiting";
+  waitedMs = 0;
+  private since = Date.now();
 
   readonly trunk: Trunk | undefined;
 
   constructor(screen: Screen, trunk?: Trunk) {
     this.screen = screen;
     this.trunk = trunk;
+    if (!trunk || !screen.setLive) return;
+    screen.setLive((frame) =>
+      trunk.live(
+        {
+          phase: this.phase,
+          since: this.since,
+          now: Date.now(),
+          tools: [...this.running.values()],
+          agents: listAgents(),
+        },
+        frame,
+      ),
+    );
+  }
+
+  excludeWait(ms: number): void {
+    this.waitedMs += ms;
+    this.since += ms;
+    for (const [id, tool] of this.running) {
+      const waited = Math.min(ms, Date.now() - tool.startedAt);
+      tool.startedAt += waited;
+      this.waits.set(id, (this.waits.get(id) ?? 0) + waited);
+    }
+  }
+
+  setPhase(phase: string): void {
+    if (!this.trunk || !this.screen.setLive) return this.screen.setStatus(phase);
+    if (phase === this.phase) return;
+    this.phase = phase;
+    this.since = Date.now();
   }
 
   show(event: LaneEvent): void {
@@ -561,10 +596,12 @@ class TurnView {
     if (call?.toolCall.name === "branch" && toolResult.content.startsWith("Entered branch")) return;
     if (this.trunk && call && isUnreadableCall(call.toolCall.args)) return;
     if (this.trunk && SELF_SHOWN_TOOLS.has(call?.toolCall.name ?? "") && !toolResult.isError) return;
-    this.commit(
-      this.trunk?.step({ toolResult, ...call }) ??
-        renderToolResult({ toolResult, ...call }, { caps: this.screen.caps }),
-    );
+    if (this.trunk) {
+      const { hue } = this.trunk;
+      const waitedMs = this.waits.get(toolResult.toolUseId) ?? 0;
+      const durationMs = call?.durationMs === undefined ? undefined : Math.max(0, call.durationMs - waitedMs);
+      this.grow(this.trunk.step({ toolResult, ...call, durationMs }), hue);
+    } else this.commit(renderToolResult({ toolResult, ...call }, { caps: this.screen.caps }));
   }
 
   private showError(event: EventOf<"error">): void {
@@ -1319,9 +1356,11 @@ export class ReplSession {
     const write = (text: string): void => io.write(screen.caps.plain ? stripAnsi(text) : text);
     const show = async (): Promise<T> => {
       const release = screen.hold();
+      const startedAt = Date.now();
       try {
         return await run(write);
       } finally {
+        this.view?.excludeWait(Date.now() - startedAt);
         release();
       }
     };
@@ -1822,9 +1861,13 @@ export class ReplSession {
         );
       }
       if (trunk) {
-        const progress = { steps: trunk.steps, elapsedMs: this.clock.now() - startedAt };
-        const footer = renderTrunkFooter({ ...this.footerState(branch?.branchId), ...progress }, caps);
-        this.print(`${trunk.beginText()}\n${footer}\n`);
+        const progress = { elapsedMs: Math.max(0, this.clock.now() - startedAt - view.waitedMs) };
+        const state = { ...this.footerState(branch?.branchId), ...progress };
+        const spacer = trunk.beginText();
+        this.unfurl((grown) => {
+          const contextTokens = state.contextTokens * easeOut(grown);
+          return `${spacer}\n${renderTrunkFooter({ ...state, contextTokens }, caps)}`;
+        }, FOOTER_REVEAL_MS);
       } else if (this.isInteractive) {
         this.print(renderFooter(this.footerState(branch?.branchId), { caps }));
       }
