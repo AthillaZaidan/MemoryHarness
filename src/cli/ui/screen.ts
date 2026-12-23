@@ -1,4 +1,6 @@
 import { style, type TermCaps } from "./caps.js";
+import type { LiveView } from "./live-screen.js";
+import type { Reveal } from "./motion.js";
 import { sanitizeLine, stripAnsi, truncateWidth } from "./width.js";
 
 export interface Screen {
@@ -9,6 +11,9 @@ export interface Screen {
   flush(): void;
   hold(): () => void;
   close(): void;
+  setLive?(view: LiveView | undefined): void;
+  reveal?(reveal: Reveal, durationMs: number): void;
+  settled?(): Promise<void>;
 }
 
 export interface InlineScreenOptions {
