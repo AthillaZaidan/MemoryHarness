@@ -17,6 +17,25 @@ Discarding a branch drops it from context only. It never reverts files; the mode
 
 If a conversation still grows past its budget (120,000 tokens by default), an API lane stores the full history as an artifact and starts a new context from a summary.
 
+## Features
+
+| Feature | How |
+| --- | --- |
+| Sign in from the terminal | [`/login`](docs/GUIDE.md#sign-in) |
+| Attach files, line ranges, images and PDFs; run a command yourself | [`@path`, `@path:10-20`, `!command`](docs/GUIDE.md#files-images-and-commands-in-a-prompt) |
+| Take back a turn with its file changes | [`/undo`, `/redo`](docs/GUIDE.md#undo-and-redo) |
+| Permission rules by pattern, and approvals saved for a project | [`permissionRules`, `/permissions`](docs/GUIDE.md#permission-rules) |
+| Servers and long jobs in the background, with a notice when they end | [`/tasks`](docs/GUIDE.md#background-commands) |
+| Agents with their own context, on any provider, that can message each other | [Agents](docs/GUIDE.md#agents) |
+| Web search and page reading | [Web](docs/GUIDE.md#web-search-and-pages) |
+| Questions with choices from the model | [Questions](docs/GUIDE.md#questions-from-the-model) |
+| Many tool calls in one script | [Code Mode](docs/GUIDE.md#code-mode) |
+| Skills and custom slash commands, also from `.claude/` | [Skills](docs/GUIDE.md#skills), [commands](docs/GUIDE.md#custom-commands) |
+| Local and remote MCP servers, with OAuth | [`mh mcp`](docs/GUIDE.md#mcp-servers) |
+| Plugins with tools, commands and hooks | [Plugins](docs/GUIDE.md#plugins) |
+| A library to run the agent from your own program | [SDK](docs/GUIDE.md#sdk) |
+| Formulas drawn in the terminal | [Formulas](docs/GUIDE.md#formulas) |
+
 ## Quickstart
 
 You need Node 26 or later, [Bun](https://bun.sh) 1.4 or later and `git`. Bun installs the development tools and runs the tests; the finished command does not need it.
@@ -25,6 +44,7 @@ You need Node 26 or later, [Bun](https://bun.sh) 1.4 or later and `git`. Bun ins
 bun install
 bun run build    # compiles src/ to dist/
 npm install -g . # links mh into your PATH
+mh login         # signs in to Claude or Google, or saves an API key
 mh doctor        # checks the runtime, configuration and model access
 mh               # starts a session in the current directory
 ```
@@ -43,6 +63,8 @@ bun run bench                  # offline evaluation: no network, no API key, no 
 ## Choose a model
 
 Without `--lane` or `--model`, `mh` uses the lane in your [configuration](#configuration). If there is none, it takes the first lane that is ready, in this order: `anthropic`, `gemini`, `openai`, `claude-cli`, `agy-cli`, `ollama`. A terminal session with none ready opens `sim`, which gives canned replies so you can try the commands safely.
+
+A key can come from an environment variable or from `mh login`.
 
 | Lane | Needs | Default model |
 | --- | --- | --- |
@@ -70,15 +92,22 @@ Answers stream as formatted Markdown. Tool calls and branches appear as cards, a
 
 | Command | What it does |
 | --- | --- |
-| `/branch <goal>` | Ask the model to explore a goal in a branch (API lanes only) |
+| `/branch <goal>` | Ask the model to explore a goal in a branch |
 | `/fold` | Close a paused branch with an automatic summary |
 | `/discard <reason>` | Drop a paused branch and record why; files stay as they are |
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
 | `/unfold <ref> [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
 | `/switch <lane\|model> [--fresh\|--resume]` | Hand the session to another lane; `/model` does the same |
 | `/borrow <lane\|model> <task>` | Get one answer from another lane, then return |
-| `/compact [focus]` | Summarise the conversation and start a new context from it (API lanes only) |
+| `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
+| `/compact [focus]` | Summarise the conversation and start a new context from it |
 | `/stats` | Show cache hit rate, cost, tokens and lane warmth; `/cost` does the same |
+| `/permissions` | Show or change the mode and this project's saved approvals |
+| `/tasks [<id> \| stop <id\|all>]` | Show agents and background commands, or stop them |
+| `/login [account]`, `/logout <account>` | Sign in or out, or save or remove an API key |
+| `/mcp` | Show the MCP servers; approve, sign in to or restart them |
+| `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
+| `/skills` | List the skills |
 | `/clear` | Close this session and start a new one on the same lane |
 | `/sessions [id]` | List this project's sessions, or open one; `/resume` does the same |
 | `/export [path]` | Save the transcript as Markdown |
@@ -89,7 +118,7 @@ Answers stream as formatted Markdown. Tool calls and branches appear as cards, a
 
 - To pick a lane and a model together, write `<lane>:<model>`, for example `/switch anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
 - Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
-- A multi-line paste stays one prompt. You can also type while the model works on an API lane; your message reaches it after the current step.
+- A multi-line paste stays one prompt. You can also type while the model works; your message reaches it after the current step.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
 ### Sessions
@@ -135,7 +164,7 @@ Set the mode with `--permission` or in your user configuration.
 | `allow-session` | allow | ask |
 | `yolo` | allow | allow |
 
-A prompt shows the diff or command first. Answer `y` for once, `s` for the rest of the session, or `n`.
+A prompt shows the diff or command first. Answer `y` for once, `s` for the rest of the session, `p` for always in this project, or `n`. [Permission rules](docs/GUIDE.md#permission-rules) allow, ask or deny by pattern, for example `git push *`.
 
 The modes work the same on every lane. On `claude-cli` and `agy-cli`, `mh` runs the tools and asks for approval; the vendor CLI cannot act on its own. See [CLI integration](docs/CLI_INTEGRATION.md).
 
@@ -153,7 +182,7 @@ Defaults come from `~/.memoryharness/config.json`, then `.memoryharness.json` in
 }
 ```
 
-Only the user file may set `permission` and `pricing`, so a repository cannot grant itself access. Keep API keys in environment variables; `mh` ignores them in these files.
+Both files also take `permissionRules` and `mcpServers`. Only the user file may set `permission`, `pricing`, `search` and `plugins`, so a repository cannot grant itself access. Do not put API keys here; `mh` ignores them. Use `mh login` or environment variables.
 
 ### Project instructions
 
@@ -238,6 +267,11 @@ Both runtimes print the same report. Live runs against real models are not imple
 | `src/api-lane/adapters/` | `anthropic`, `gemini`, `openai-compat`, and the offline cache simulator |
 | `src/cli-lane/` | `claude` and `agy` sessions as adapters for `ApiLane`, the local MCP tool server, and the older one-process-per-turn lanes |
 | `src/eval/` | Scenarios, conformance checks and the runner |
+| `src/runtime/` | What a session adds to a lane: the system prompt, agents, background commands, Code Mode, and questions |
+| `src/customize/` | Skills, custom commands, and agent files |
+| `src/mcp/` | MCP client: stdio and HTTP transports, OAuth, and the server hub |
+| `src/web/` | `websearch` and `webfetch` |
+| `src/plugins/`, `src/sdk.ts` | Plugin host and `createHarness` |
 | `src/cli/` | `index.ts` parses arguments; `repl.ts` runs interactive and headless sessions; the rest covers input, configuration, lane detection and reports |
 | `src/cli/ui/` | Terminal output: Markdown, cards, diffs, footer and screen |
 | `scripts/build.mjs` | Compiles `src/` to `dist/` |
@@ -245,24 +279,24 @@ Both runtimes print the same report. Live runs against real models are not imple
 
 Sessions are stored in `~/.memoryharness/projects/`, outside your repository. Each one is an append-only `session.jsonl` file plus its artifacts, readable only by your user. An interrupted session recovers when you reopen it.
 
+- [User guide](docs/GUIDE.md): every feature with examples
 - [Architecture](docs/ARCHITECTURE.md): contracts, storage format, branch rules and cache behaviour
 - [CLI integration](docs/CLI_INTEGRATION.md): how the `claude` and `agy` lanes work
 - [Evaluation guide](docs/EVALUATION.md): scenarios, metrics and pass gates
 
 ## Use it as a library
 
-`src/index.ts` exports the stores, lanes, adapters, lane manager and evaluation runner. After `bun run build`, run this from the repository root:
+`createHarness` runs the same agent from your own program:
 
 ```ts
-import { AllowAllPermissionPolicy, CacheSimAdapter, createWiredApiLane } from "memory-harness";
+import { createHarness } from "memory-harness";
 
-const { lane, store } = createWiredApiLane({
-  projectRoot: process.cwd(),
-  adapter: new CacheSimAdapter(),
-  permissions: new AllowAllPermissionPolicy(),
-});
-for await (const event of lane.runTurn({ text: "Hello" })) console.log(event);
-await store.close();
+const harness = await createHarness({ workspace: process.cwd(), lane: "claude-cli" });
+try {
+  console.log((await harness.run("Explain the build script")).text);
+} finally {
+  await harness.close();
+}
 ```
 
-`AllowAllPermissionPolicy` approves every edit and shell command. With a real model, use `InteractivePermissionPolicy` instead.
+See the [SDK guide](docs/GUIDE.md#sdk) for permissions, tools and plugins. `src/index.ts` also exports the parts below it: stores, lanes, adapters, the lane manager and the evaluation runner.
