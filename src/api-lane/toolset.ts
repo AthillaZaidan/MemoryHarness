@@ -21,12 +21,21 @@ export interface ToolExecutor {
   execute(call: ToolCall, signal?: AbortSignal): Promise<ToolExecution>;
 }
 
+export interface ToolHooks {
+  before(
+    call: ToolCall,
+    signal?: AbortSignal,
+  ): Promise<{ args: Record<string, unknown> } | { block: string }>;
+  after(call: ToolCall, execution: ToolExecution, signal?: AbortSignal): Promise<ToolExecution>;
+}
+
 export interface ToolSetOptions {
   core: ToolExecutor;
   coreDefinitions?: readonly ToolDefinition[];
   extensions?: () => readonly HarnessTool[];
   isEnabled?: (name: string) => boolean;
   supportsMedia?: SupportsMedia;
+  hooks?: ToolHooks;
 }
 
 export class ToolArgumentError extends Error {
@@ -64,10 +73,19 @@ export class ToolSet implements ToolExecutor {
   }
 
   async execute(call: ToolCall, signal?: AbortSignal): Promise<ToolExecution> {
-    const { core, supportsMedia, isEnabled = () => true } = this.options;
+    const { isEnabled = () => true, hooks } = this.options;
     if (!isEnabled(call.name)) {
       return { rawText: `${call.name} is not available to this agent.`, isError: true };
     }
+    if (!hooks) return this.run(call, signal);
+    const decision = await hooks.before(call, signal);
+    if ("block" in decision) return { rawText: decision.block, isError: true };
+    const changed = { ...call, args: decision.args };
+    return hooks.after(changed, await this.run(changed, signal), signal);
+  }
+
+  private async run(call: ToolCall, signal?: AbortSignal): Promise<ToolExecution> {
+    const { core, supportsMedia } = this.options;
     const tool = this.isCoreTool(call.name) ? undefined : this.find(call.name);
     if (!tool) return core.execute(call, signal);
     try {
