@@ -24,6 +24,16 @@ const SAP_CELLS = 10;
 const SAP_REACH = 3;
 const SHIMMER_REACH = 4;
 const BREATH_FRAMES = 28;
+const WAVE_SPEED = 0.7;
+const WAVE_TWIST = 0.5;
+const WAVE_TAPER_DOTS = 5;
+const WAVE_FLAT = 0.3;
+const WAVE_LIGHT_SPEED = 0.45;
+const WAVE_LIGHT_REACH = 5;
+const BRAILLE_DOTS: readonly (readonly number[])[] = [
+  [0x01, 0x02, 0x04, 0x40],
+  [0x08, 0x10, 0x20, 0x80],
+];
 
 export const FRAME_MS = 70;
 export const GLOW_CELLS = 12;
@@ -60,14 +70,39 @@ function paintCells(caps: TermCaps, hue: Hue, cells: readonly { text: string; le
   return output + glow(caps, hue, runLevel, run);
 }
 
-export function renderSap(caps: TermCaps, hue: Hue, frame: number, length = SAP_CELLS): string {
+export function renderSap(caps: TermCaps, hue: Hue, frame: number, length = SAP_CELLS, shown = length): string {
   const head = frame % (length + SAP_REACH * 2);
-  const cells = Array.from({ length }, (_, index) => {
+  const cells = Array.from({ length: Math.min(length, shown) }, (_, index) => {
     const distance = head - index;
     const heat = distance >= 0 && distance <= SAP_REACH ? 1 - distance / (SAP_REACH + 1) : 0;
     return { text: heat > 0.4 ? "━" : "─", level: 0.15 + heat * 0.85 };
   });
   return paintCells(caps, hue, cells);
+}
+
+function waveCell(column: number, cells: number, frame: number, openness: number): string {
+  let bits = 0;
+  let height = 0;
+  for (const side of [0, 1]) {
+    const x = column * 2 + side;
+    const taper = clamp(Math.min(x + 1, cells * 2 - x) / WAVE_TAPER_DOTS);
+    height = taper * clamp(openness * 2 - x / (cells * 2));
+    const y = height * Math.sin((x - frame * WAVE_SPEED) * WAVE_TWIST);
+    bits |= BRAILLE_DOTS[side]![Math.min(3, Math.floor((y + 1) * 2))]!;
+  }
+  return height < WAVE_FLAT ? "─" : String.fromCodePoint(0x2800 + bits);
+}
+
+export function renderWave(caps: TermCaps, hue: Hue, frame: number, cells: number, openness: number): string {
+  const head = ((frame * WAVE_LIGHT_SPEED) % (cells + WAVE_LIGHT_REACH * 2)) - WAVE_LIGHT_REACH;
+  return paintCells(
+    caps,
+    hue,
+    Array.from({ length: cells }, (_, column) => ({
+      text: waveCell(column, cells, frame, openness),
+      level: 0.3 + 0.7 * clamp(1 - Math.abs(head - column) / WAVE_LIGHT_REACH),
+    })),
+  );
 }
 
 export function shimmer(caps: TermCaps, hue: Hue, frame: number, text: string): string {
