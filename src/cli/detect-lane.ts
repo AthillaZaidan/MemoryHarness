@@ -89,7 +89,7 @@ export interface OllamaStatus {
 export class NoLaneAvailableError extends Error {
   constructor() {
     super(
-      "No model provider is available. Set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, sign in to claude or agy, start Ollama, or pass --lane.",
+      "No model provider is available. Run mh login, set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, start Ollama, or pass --lane.",
     );
     this.name = "NoLaneAvailableError";
   }

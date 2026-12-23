@@ -269,7 +269,7 @@ describe("lane detection", () => {
 
   test("falls back to sim only when interactive", async () => {
     expect(await detect({ interactive: true })).toMatchObject({ kind: "sim", available: true });
-    await expect(detect()).rejects.toThrow("Set ANTHROPIC_API_KEY");
+    await expect(detect()).rejects.toThrow("Run mh login, set ANTHROPIC_API_KEY");
   });
 
   test("keeps an explicit choice that is not usable and rejects an unknown one", async () => {
