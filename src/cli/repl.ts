@@ -22,9 +22,11 @@ import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
 import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
 import {
   LaneManager,
+  SETTLED_SWITCH_TEXT,
   type ReturnStrategy,
   type SwitchMode,
   type TransferOptions,
+  type TransferResult,
 } from "../core/lane-manager.js";
 import {
   RulePermissionPolicy,
@@ -1883,20 +1885,41 @@ export class ReplSession {
     const key = await this.prepareTransfer(names[0]!, "switch", forceStrategy !== undefined);
     if (key === undefined) return;
     if (forceStrategy) this.print(`Override: ${[...flags][0]}`);
+    const isSettled = this.isLastTurnSettled();
     await this.withTurn(async (signal, view) => {
       const result = await this.manager.switchTo(key, {
         signal,
         forceStrategy,
+        text: isSettled ? SETTLED_SWITCH_TEXT : undefined,
         onEvent: (event) => view.show(event),
       });
       view.finish();
       this.print(
         result.accepted
-          ? `Now on ${result.laneId} (${result.returnStrategy}${result.capsuleRef ? `, ${result.capsuleRef}` : ""}).`
+          ? this.describeArrival(result)
           : `Switch failed; still on ${this.activeLane.id}.`,
       );
       if (result.accepted) for (const hint of this.cliPermissionHint()) this.print(hint);
     });
+  }
+
+  private describeArrival({ laneId, returnStrategy, capsuleRef }: TransferResult): string {
+    const { caps } = this.screen;
+    if (!isRich(caps)) {
+      return `Now on ${laneId} (${returnStrategy}${capsuleRef ? `, ${capsuleRef}` : ""}).`;
+    }
+    const carried =
+      returnStrategy === "resume_delta"
+        ? "picked up its own session, plus what changed since"
+        : `started from a summary${capsuleRef ? ` you can read with /unfold ${capsuleRef}` : ""}`;
+    return `${style(caps, "bough", "⇄")} now on ${style(caps, "bold", friendlyModel(this.activeLane.modelId))}  ${style(caps, "muted", carried)}`;
+  }
+
+  private isLastTurnSettled(): boolean {
+    const last = recordsOf(this.store, "turn_event").findLast(
+      ({ laneId }) => laneId === this.activeLane.id,
+    );
+    return last?.type === "turn_end" && last.text === "end_turn";
   }
 
   private async borrow(rest: string): Promise<void> {
