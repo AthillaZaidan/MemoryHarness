@@ -53,9 +53,22 @@ const SGR = {
   brightMagenta: [95, 39],
   brightCyan: [96, 39],
   brightWhite: [97, 39],
-  ember: ["38;5;208", 39],
-  frost: ["38;5;74", 39],
-  bough: ["38;5;141", 39],
+  ember: ["38;5;209", 39],
+  emberLight: ["38;5;166", 39],
+  frost: ["38;5;110", 39],
+  frostLight: ["38;5;61", 39],
+  bough: ["38;5;175", 39],
+  boughLight: ["38;5;132", 39],
+  gold: ["38;5;215", 39],
+  goldLight: ["38;5;94", 39],
+  olive: ["38;5;107", 39],
+  oliveLight: ["38;5;64", 39],
+  honey: ["38;5;221", 39],
+  honeyLight: ["38;5;136", 39],
+  crimson: ["38;5;197", 39],
+  crimsonLight: ["38;5;161", 39],
+  sand: ["38;5;180", 39],
+  sandLight: ["38;5;95", 39],
   selected: ["48;5;236", 49],
   selectedLight: ["48;5;254", 49],
 } as const satisfies Record<string, readonly [number | string, number]>;
@@ -65,21 +78,26 @@ type RoleName = "accent" | "muted" | "success" | "warning" | "error" | "code" | 
 export type StyleName = AnsiName | RoleName;
 
 const DARK_ROLES: Readonly<Record<RoleName, AnsiName>> = {
-  accent: "cyan",
+  accent: "gold",
   muted: "gray",
-  success: "green",
-  warning: "yellow",
-  error: "red",
-  code: "yellow",
+  success: "olive",
+  warning: "honey",
+  error: "crimson",
+  code: "sand",
   highlight: "selected",
 };
 
-const LIGHT_ROLES: Readonly<Record<RoleName, AnsiName>> = {
-  ...DARK_ROLES,
-  accent: "blue",
-  warning: "magenta",
-  code: "magenta",
+const LIGHT_ROLES: Readonly<Record<RoleName | "ember" | "frost" | "bough", AnsiName>> = {
+  accent: "goldLight",
+  muted: "gray",
+  success: "oliveLight",
+  warning: "honeyLight",
+  error: "crimsonLight",
+  code: "sandLight",
   highlight: "selectedLight",
+  ember: "emberLight",
+  frost: "frostLight",
+  bough: "boughLight",
 };
 
 function readPositive(value: number | undefined, fallback: number): number {

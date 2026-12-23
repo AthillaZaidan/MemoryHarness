@@ -83,8 +83,8 @@ describe("terminal capabilities", () => {
   });
 
   test("style maps roles by theme and closes each line", () => {
-    expect(style(ttyCaps(), "accent", "a\nb")).toBe("\x1b[36ma\x1b[39m\n\x1b[36mb\x1b[39m");
-    expect(style({ color: true, theme: "light" }, "accent", "a")).toBe("\x1b[34ma\x1b[39m");
+    expect(style(ttyCaps(), "accent", "a\nb")).toBe("\x1b[38;5;215ma\x1b[39m\n\x1b[38;5;215mb\x1b[39m");
+    expect(style({ color: true, theme: "light" }, "accent", "a")).toBe("\x1b[38;5;94ma\x1b[39m");
     expect(style(plainCaps(), ["bold", "red"], "a")).toBe("a");
   });
 });
