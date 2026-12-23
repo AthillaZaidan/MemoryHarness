@@ -1799,7 +1799,6 @@ export class ReplSession {
           caps,
           heat: heatStyle(isCached),
           isInBranch: this.findOpenBranch() !== undefined,
-          showsDiffs: this.permissions.mode !== "ask",
         })
       : undefined;
     const view = new TurnView(this.screen, trunk);

@@ -72,7 +72,6 @@ export interface TrunkOptions {
   caps: TermCaps;
   heat: StyleName;
   isInBranch?: boolean;
-  showsDiffs?: boolean;
 }
 
 export interface TrunkFrame {
@@ -182,7 +181,7 @@ export class Trunk {
   private preview(name: string, call: ToolCall | undefined, result: ToolResult): string[] {
     const { content, isError } = result;
     if (!isError && name === "edit_file") {
-      return this.options.showsDiffs && call ? this.previewEdit(call) : [];
+      return call ? this.previewEdit(call) : [];
     }
     if (!isError && !PREVIEWED_TOOLS.has(name)) return [];
     const all = splitLines(content.replace(/\n?\[exit code \d+\]\s*$/, ""));
