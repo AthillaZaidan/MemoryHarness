@@ -264,7 +264,7 @@ export function createExecuteTool({
     definition: {
       name: EXECUTE_TOOL_NAME,
       description: [
-        "Run JavaScript that calls your other tools, and get back only what it returns or logs.",
+        "Run JavaScript that calls your other tools, and get back only what it returns or logs: the answer, not raw files.",
         "`await tools.grep({ pattern: \"TODO\" })` takes the arguments of a direct call, resolves to the output as text, and throws when the tool fails. Use Promise.all for calls at the same time.",
         "The script reaches files, network, and processes only through tools, under the same permissions. It cannot call branch, fold, discard, unfold, or question. Nothing is kept between scripts.",
       ].join("\n"),

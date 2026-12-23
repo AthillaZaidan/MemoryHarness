@@ -9,6 +9,7 @@ import { describeToolCall } from "../src/cli/ui/cards.js";
 import { ReplSession, type CreateLaneRequest, type ReplSessionOptions } from "../src/cli/repl.js";
 import { listSessions } from "../src/cli/sessions.js";
 import type { AdapterRequest, LaneEvent } from "../src/core/types.js";
+import { LimitBook } from "../src/core/limits.js";
 import { loadAgentDefinitions } from "../src/customize/agents.js";
 import { loadCustomizations } from "../src/customize/index.js";
 
@@ -675,5 +676,71 @@ describe("agents", () => {
     const ready = listReadyLanes("sim", { ANTHROPIC_API_KEY: "k" });
     expect(ready.slice(0, 2)).toEqual(["sim", "anthropic"]);
     expect(ready).not.toContain("gemini");
+  });
+
+  describe("chooses a model for each type", () => {
+    const sonnet = { lane: "claude-cli", modelId: "claude-sonnet-5-6" } as const;
+
+    async function start(args: Record<string, unknown>, options: Partial<ReplSessionOptions>) {
+      lanes = [];
+      scripts = { main: steps(agentCall({ background: false, ...args }), "ok") };
+      await open(options);
+      await run("Go");
+      const request = lanes.find((lane) => agentOf(lane) === "ag_1")!;
+      await session.close();
+      return request;
+    }
+
+    function writeAgent(name: string, attributes: string): void {
+      const directory = path.join(root, ".claude/agents");
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(path.join(directory, `${name}.md`), `---\ndescription: x\n${attributes}\n---\nWork.\n`);
+    }
+
+    test("explores on Haiku with low effort and a short cache", async () => {
+      expect(await start({ agent: "explore" }, { ...sonnet, effort: "high" })).toMatchObject({
+        kind: "claude-cli",
+        modelId: "claude-haiku-5-5",
+        effort: "low",
+        cacheRetention: "5m",
+      });
+      expect(await start({}, { ...sonnet, effort: "high", sessionId: "general" })).toMatchObject({
+        modelId: "claude-sonnet-5-6",
+        effort: "high",
+        cacheRetention: "5m",
+      });
+      expect(lanes.find((lane) => agentOf(lane) === "main")!.cacheRetention).toBeUndefined();
+    });
+
+    test("follows a named lane, and leaves other providers alone", async () => {
+      const named = { agent: "explore", lane: "claude-cli:claude-sonnet-5-6" };
+      expect((await start(named, sonnet)).modelId).toBe("claude-sonnet-5-6");
+      const other = { lane: "openai", modelId: "gpt-5-6", sessionId: "other" } as const;
+      expect(await start({ agent: "explore" }, other)).toMatchObject({ modelId: "gpt-5-6", effort: undefined });
+    });
+
+    test.each([
+      ["readonly: true", "claude-sonnet-5-6"],
+      ["readonly: true\nlane: claude-cli:claude-opus-5-6", "claude-opus-5-6"],
+      ["model: opus", "claude-opus-5-6"],
+      ["model: haiku", "claude-haiku-5-5"],
+      ["model: inherit", "claude-sonnet-5-6"],
+    ])("an agent file with %p runs on %s", async (attributes, modelId) => {
+      writeAgent("helper", attributes);
+      const customizations = loadCustomizations({ workspace: root, homeDir: base });
+      expect((await start({ agent: "helper" }, { ...sonnet, customizations })).modelId).toBe(modelId);
+    });
+
+    test("explores on Haiku too when it moves to Claude for room", async () => {
+      const limits = new LimitBook();
+      const window = (used: number) => [{ name: "5 hours", used, resetsAt: Date.now() + 3_600_000 }];
+      limits.record("agy-cli", window(0.96));
+      limits.record("claude-cli", window(0.2));
+      const agy = { lane: "agy-cli", modelId: "gemini-4-neon-high", limits } as const;
+      expect(await start({ agent: "explore" }, agy)).toMatchObject({
+        kind: "claude-cli",
+        modelId: "claude-haiku-5-5",
+      });
+    });
   });
 });

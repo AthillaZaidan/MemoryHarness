@@ -4,7 +4,9 @@ import { listSourceDirectories, readSourceFiles, type Loaded, type SourceQuery }
 
 const AGENT_PARENTS = [".memoryharness", ".claude"];
 const AGENT_NAME = /^[\w][\w.-]{0,63}$/;
-const VENDOR_MODEL_ALIASES: ReadonlySet<string> = new Set(["inherit", "sonnet", "opus", "haiku"]);
+const CLAUDE_MODELS = ["haiku", "sonnet", "opus"] as const;
+
+export type ClaudeModel = (typeof CLAUDE_MODELS)[number];
 
 const VENDOR_TOOLS: Readonly<Record<string, string>> = {
   Agent: "agent",
@@ -29,6 +31,8 @@ export interface AgentDefinition {
   tools?: readonly string[];
   limits?: readonly PermissionRule[];
   lane?: string;
+  claudeModel?: ClaudeModel;
+  effort?: string;
   isReadOnly: boolean;
 }
 
@@ -42,11 +46,13 @@ export const BUILT_IN_AGENTS: readonly AgentDefinition[] = Object.freeze([
   },
   {
     name: "explore",
-    description: "Read-only search of the workspace and the web; cannot edit files or run commands",
+    description: "Read-only search of the workspace and the web, on Haiku if you run on Claude; cannot edit files or run commands",
     prompt:
       "You search and read; you do not change anything. Try several names and patterns before you conclude that something does not exist. Report what you found with file paths and line numbers, quote the lines that matter, and say what you did not check.",
     label: "built in",
     tools: ["read_file", "grep", "glob", "webfetch", "websearch", "skill"],
+    claudeModel: "haiku",
+    effort: "low",
     isReadOnly: true,
   },
 ]);
@@ -74,6 +80,13 @@ function readToolAccess({
   return { tools, ...(limits.length > 0 ? { limits } : {}) };
 }
 
+function readModel(document: MarkdownDocument): Pick<AgentDefinition, "lane" | "claudeModel"> {
+  const model = readText(document, "model");
+  const claudeModel = CLAUDE_MODELS.find((name) => name === model);
+  const lane = readText(document, "lane") ?? (claudeModel || model === "inherit" ? undefined : model);
+  return { lane, ...(claudeModel && !lane ? { claudeModel } : {}) };
+}
+
 export function loadAgentDefinitions(query: SourceQuery): Loaded<AgentDefinition> {
   const sources = listSourceDirectories(query, AGENT_PARENTS, "agents");
   const { items: files, warnings } = readSourceFiles(sources, (relative) =>
@@ -84,7 +97,6 @@ export function loadAgentDefinitions(query: SourceQuery): Loaded<AgentDefinition
     const document = parseMarkdownDocument(content);
     const name = readText(document, "name") ?? fileName;
     const description = readText(document, "description");
-    const model = readText(document, "model");
     if (!AGENT_NAME.test(name)) {
       warnings.push(`${label}: ignored because its name is not valid`);
     } else if (!description) {
@@ -96,7 +108,7 @@ export function loadAgentDefinitions(query: SourceQuery): Loaded<AgentDefinition
         prompt: document.body,
         label,
         ...readToolAccess(document),
-        lane: readText(document, "lane") ?? (VENDOR_MODEL_ALIASES.has(model ?? "") ? undefined : model),
+        ...readModel(document),
         isReadOnly: document.attributes["readonly"] === true,
       });
     }

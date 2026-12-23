@@ -11,7 +11,7 @@ import type {
   PermissionPolicy,
   SessionStore,
 } from "../core/types.js";
-import type { AgentDefinition } from "../customize/agents.js";
+import type { AgentDefinition, ClaudeModel } from "../customize/agents.js";
 import { describeElapsed } from "./background-shells.js";
 import { describeNotice, type BackgroundNotice, type Hurry, type NoticeBoard } from "./notices.js";
 import { WorkCopy, type CopySource } from "./work-copy.js";
@@ -54,13 +54,18 @@ export interface AgentLaneRequest<R extends AgentRuntime> {
   runtime: R;
   takeUpdates: () => string[];
   readableRoots: readonly string[];
+  effort?: string;
 }
 
 export interface AgentHost<R extends AgentRuntime> {
   readonly lanes: readonly string[];
-  resolveTarget(lane: string | undefined, spawner: AgentTarget): Promise<AgentTarget> | AgentTarget;
+  resolveTarget(
+    lane: string | undefined,
+    spawner: AgentTarget,
+    claudeModel?: ClaudeModel,
+  ): Promise<AgentTarget> | AgentTarget;
   mainTarget(): AgentTarget;
-  findRoomierLane?(spawner: AgentTarget): RoomierLane | undefined;
+  findRoomierLane?(spawner: AgentTarget, claudeModel?: ClaudeModel): RoomierLane | undefined;
   createLane(request: AgentLaneRequest<R>): Lane;
   createPolicy(options: { agent: string; isReadOnly: boolean; signal: AbortSignal }): PermissionPolicy;
   onChange?(agent: AgentView): void;
@@ -249,8 +254,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   }
 
   findRoomierLane(seat: AgentSeat, definition: string): RoomierLane | undefined {
-    if (this.options.definitions.find(({ name }) => name === definition)?.lane) return undefined;
-    return this.options.host.findRoomierLane?.(this.targetOf(seat));
+    const { lane, claudeModel } = this.options.definitions.find(({ name }) => name === definition) ?? {};
+    return lane ? undefined : this.options.host.findRoomierLane?.(this.targetOf(seat), claudeModel);
   }
 
   async start(seat: AgentSeat, options: StartAgentOptions): Promise<AgentView> {
@@ -259,7 +264,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const { host, store } = this.options;
     const definition = this.requireDefinition(options.definition ?? "general");
     const spawner = this.targetOf(seat);
-    const target = await host.resolveTarget(options.lane ?? definition.lane, spawner);
+    const target = await host.resolveTarget(options.lane ?? definition.lane, spawner, definition.claudeModel);
     const isAdmitted = this.admit();
     const id = `ag_${this.nextNumber}`;
     this.nextNumber += 1;
@@ -756,6 +761,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
           ...ARTIFACT_DIRECTORIES.map((name) => path.join(parent.sessionDir, name)),
           ...(run.home?.workCopy?.sharedRoots ?? []),
         ],
+        effort: definition.effort,
       });
       run.session = { store, lane, runtime };
     } catch (error) {
