@@ -49,6 +49,7 @@ const VERBS: Readonly<Record<string, Verb>> = {
 const PHASES: Readonly<Record<string, string>> = { responding: "writing" };
 const HUES: Readonly<Partial<Record<StyleName, Hue>>> = { frost: "frost", bough: "bough", success: "leaf" };
 const MAX_SHOOT_CELLS = 24;
+const MAX_QUEUED_LINES = 2;
 const FIRST_SHOOT_CELLS = 6;
 const SAP_WIDTH = 8;
 
@@ -107,6 +108,12 @@ export class Trunk {
   constructor(options: TrunkOptions) {
     this.options = options;
     this.isInBranch = options.isInBranch ?? false;
+  }
+
+  copy(): Trunk {
+    const twin = new Trunk({ ...this.options, isInBranch: this.isInBranch });
+    twin.last = this.last;
+    return twin;
   }
 
   get hue(): Hue {
@@ -344,6 +351,23 @@ function editLines(args: ToolCall["args"]): string[] {
 
 function countEdit({ args }: ToolCall) {
   return countDiff(editLines(args).join("\n"));
+}
+
+export function renderTypedAhead(
+  { lines, draft }: { lines: readonly string[]; draft: string },
+  hints: readonly string[],
+  caps: TermCaps,
+): string[] {
+  const muted = (text: string): string => style(caps, "muted", text);
+  const width = Math.min(MAX_WIDTH, caps.columns - 1);
+  const hidden = lines.length - MAX_QUEUED_LINES;
+  const rows = [
+    ...lines.slice(-MAX_QUEUED_LINES).map((line) => `${muted("❯")} ${muted(sanitizeLine(line))}`),
+    ...(hidden > 0 ? [muted(`  and ${hidden} more waiting`)] : []),
+    ...(draft ? [`${style(caps, "ember", "❯")} ${sanitizeLine(draft)}${style(caps, "ember", "▏")}`] : []),
+  ];
+  const shown = rows.length > 0 ? rows : hints.length > 0 ? [`  ${muted(hints.join("   "))}`] : [];
+  return shown.map((row) => truncateWidth(row, width, "…"));
 }
 
 export interface TrunkFooterState extends FooterState {
