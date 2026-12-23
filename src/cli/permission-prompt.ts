@@ -18,6 +18,7 @@ export interface PermissionPromptOptions {
 const LOOSE_FRAME: TrunkFrame = { spacer: "", fork: "", rail: "" };
 const PLAIN_REASONS: ReadonlySet<string> = new Set(["Modify a workspace file", "Run a shell command"]);
 const CHANGE_HEADER = /^(?:--- |\+\+\+ |@@ -1(?:,\d+)? \+1(?:,\d+)? @@$|@@ edit @@$)/;
+const STYLED_LINE = /^((?:\x1b\[[\d;]*m)*)(.*?)((?:\x1b\[[\d;]*m)*)$/s;
 const CANCEL_KEYS: ReadonlySet<string> = new Set(["\x03", "\x04", "\x1b"]);
 
 const oneLine = (text: string): string => escapeControls(text).replaceAll("\n", " ");
@@ -83,7 +84,8 @@ export function renderPermissionRequest(request: PermissionRequest, caps: TermCa
 
 function hang(text: string, bar: string, caps: TermCaps): string[] {
   const room = Math.max(8, caps.columns - 1 - displayWidth(bar));
-  return wrapProse(text, room)
+  const [, open = "", content = "", close = ""] = STYLED_LINE.exec(text)!;
+  return wrapProse(content, room)
     .split("\n")
     .map((line) => `${bar}${line}`);
 }
@@ -156,7 +158,7 @@ function renderRichChoices(
   const full = build(`always here ${muted(patterns)}`);
   if (displayWidth(full) < caps.columns) return { notes: "", question: full };
   const notes = patterns
-    ? `${hang(`p would always allow here: ${patterns}`, bar, caps).map((line) => `${bar}${muted(line.slice(bar.length))}`).join("\n")}\n`
+    ? `${hang(muted(`p would always allow here: ${patterns}`), bar, caps).join("\n")}\n`
     : "";
   return { notes, question: truncateWidth(build("always here"), caps.columns - 1, "") };
 }
