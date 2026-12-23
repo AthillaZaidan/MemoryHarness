@@ -14,6 +14,7 @@ import type {
 } from "./types.js";
 
 export const HARNESS_TEXT_PREFIX = "[Harness] ";
+export const SETTLED_SWITCH_TEXT = `${HARNESS_TEXT_PREFIX}You take over this session from another model. Every request in the handoff above is finished, so do not repeat or continue that work and do not call tools. Reply with one short sentence that you are ready, then wait for the user's next message.`;
 
 const DEFAULT_ENRICHMENT_TIMEOUT_MS = 10_000;
 const MAX_CONSTRAINT_CHARS = 8_000;
@@ -27,6 +28,9 @@ const MAX_COMMAND_CHARS = 200;
 const MAX_REFS = 20;
 const MAX_FILES = 60;
 const MAX_ASSISTANT_CHARS = 1_500;
+const MAX_CONCLUSIONS_CHARS = 12_000;
+const MAX_CONCLUSION_CHARS = 1_500;
+const MAX_REQUEST_ECHO_CHARS = 120;
 const MAX_DELTA_MESSAGES = 12;
 const MAX_MODEL_ITEM_CHARS = 400;
 const MAX_MODEL_ITEMS = 8;
@@ -126,11 +130,53 @@ function selectConstraints(messages: readonly string[]): string[] {
   ];
 }
 
-function lastAssistantText(records: readonly SessionRecord[]): string[] {
-  const event = records
-    .filter(isKind("turn_event"))
-    .findLast((item) => item.type === "assistant_text" && item.text?.trim());
-  return event ? [truncateText(event.text!.trim(), MAX_ASSISTANT_CHARS)] : [];
+interface Exchange {
+  request: string;
+  answer: string;
+}
+
+function listExchanges(records: readonly SessionRecord[]): Exchange[] {
+  const exchanges: Exchange[] = [];
+  let isGreeting = false;
+  for (const event of records.filter(isKind("turn_event"))) {
+    const text = event.text?.trim() ?? "";
+    if (event.type === "user") {
+      isGreeting = text === SETTLED_SWITCH_TEXT;
+      if (!isGreeting) exchanges.push({ request: extractRequest(text), answer: "" });
+    } else if (event.type === "assistant_text" && text && !isGreeting) {
+      if (exchanges.length === 0) exchanges.push({ request: "", answer: "" });
+      exchanges.at(-1)!.answer = text;
+    }
+  }
+  return exchanges.filter(({ answer }) => answer);
+}
+
+function describeConclusions(exchanges: readonly Exchange[]): { items: string[]; isComplete: boolean } {
+  const items: string[] = [];
+  let remaining = MAX_CONCLUSIONS_CHARS;
+  let isComplete = true;
+  for (const { request, answer } of exchanges.toReversed()) {
+    const echo = truncateLine(request.replace(HARNESS_TEXT_PREFIX, ""), MAX_REQUEST_ECHO_CHARS);
+    const item = `${JSON.stringify(echo)} -> ${truncateText(answer, MAX_CONCLUSION_CHARS)}`;
+    if (item.length > remaining) {
+      isComplete = false;
+      break;
+    }
+    if (answer.length > MAX_CONCLUSION_CHARS) isComplete = false;
+    remaining -= item.length;
+    items.unshift(item);
+  }
+  const omitted = exchanges.length - items.length;
+  return { items: [...(omitted > 0 ? [`(${omitted} earlier omitted)`] : []), ...items], isComplete };
+}
+
+function truncateLine(text: string, maxChars: number): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length <= maxChars ? line : `${line.slice(0, maxChars).trimEnd()}…`;
+}
+
+function renderConversation(exchanges: readonly Exchange[]): string {
+  return exchanges.map(({ request, answer }) => `user: ${request}\n\nassistant: ${answer}\n`).join("\n");
 }
 
 function describeFolds(closes: readonly BranchCloseRecord[]): string[] {
@@ -295,7 +341,10 @@ async function inspectWorkspace(
   }
 }
 
-function describeWorkspace({ baseline, changedFiles, knownFiles, diffRef }: WorkspaceState): string[] {
+function describeWorkspace(
+  { baseline, changedFiles, knownFiles, diffRef }: WorkspaceState,
+  label = "Files changed",
+): string[] {
   const files = knownFiles.slice(0, MAX_FILES).join(", ");
   const more =
     knownFiles.length > MAX_FILES ? ` (+${knownFiles.length - MAX_FILES} more)` : "";
@@ -307,7 +356,7 @@ function describeWorkspace({ baseline, changedFiles, knownFiles, diffRef }: Work
         : baseline
           ? "(none detected)"
           : "(no baseline snapshot)";
-  return [`Files changed: ${listed}`, ...(diffRef ? [`Diff: ${diffRef}`] : [])];
+  return [`${label}: ${listed}`, ...(diffRef ? [`Diff: ${diffRef}`] : [])];
 }
 
 function isStringList(value: unknown): value is string[] {
@@ -366,6 +415,7 @@ export class CapsuleCompiler {
     const compiledAtSeq = store.getLastSeq();
     const modelSection = await enrich(options);
     const workspace = await inspectWorkspace(options, 0, true);
+    await this.keepConversation(options);
     const { facts, text } = this.renderCapsule(options, workspace, modelSection);
     const entry = await artifacts.writeArtifact({
       kind: "capsule",
@@ -381,6 +431,21 @@ export class CapsuleCompiler {
       text,
       ...(options.targetKind === "cli" ? { cliRenderedText: text } : {}),
     };
+  }
+
+  private async keepConversation({ store, artifacts }: CompileSources): Promise<void> {
+    const exchanges = listExchanges(visibleRecords(store));
+    const last = exchanges.at(-1);
+    const isLastWhole = !last || last.answer.length <= MAX_ASSISTANT_CHARS;
+    if (isLastWhole && describeConclusions(exchanges.slice(0, -1)).isComplete) return;
+    const entry = await artifacts.writeArtifact({
+      kind: "output",
+      view: "text",
+      refPrefix: "out",
+      tool: "conversation",
+      content: renderConversation(exchanges),
+    });
+    ensureArtifactRecorded(store, entry);
   }
 
   async compileDelta(options: CompileDeltaOptions): Promise<DeltaPayload> {
@@ -407,6 +472,9 @@ export class CapsuleCompiler {
     const registered = indexArtifacts(records);
     const closes = records.filter(isKind("branch_close"));
     const messages = listUserMessages(records);
+    const exchanges = listExchanges(records);
+    const lastAnswer = exchanges.at(-1)?.answer;
+    const conclusions = describeConclusions(exchanges.slice(0, -1)).items;
     const objective = truncateText(messages.at(-1) ?? "", MAX_OBJECTIVE_CHARS);
     const facts: CapsuleFacts = {
       constraints: selectConstraints(messages.slice(0, -1)),
@@ -427,11 +495,12 @@ export class CapsuleCompiler {
       ...section("Active objective (latest user message)", [objective || "(none recorded)"]),
       ...section("Earlier user messages and constraints (verbatim)", bullets(facts.constraints)),
       ...section("Notes from the previous model", linked(describeModelSection(modelSection))),
+      ...section("Earlier requests and how they were answered", linked(bullets(conclusions))),
       ...section("Branch findings", linked(bullets(facts.foldSummaries))),
       ...section("Rejected approaches (do not retry)", linked(bullets(facts.negativeMemory))),
       ...section("Workspace", linked(describeWorkspace(workspace))),
       ...section("Recent commands", linked(bullets(facts.recentCommands))),
-      ...section("Last assistant message", linked(lastAssistantText(records))),
+      ...section("Last assistant message", linked(lastAnswer ? [truncateText(lastAnswer, MAX_ASSISTANT_CHARS)] : [])),
       ...this.renderRecall(facts.recallRefs, registered, artifacts, targetKind),
     ].join("\n");
     return { facts, text };
@@ -470,7 +539,7 @@ export class CapsuleCompiler {
       ...section("Closed branches", linked(branchCloses)),
       ...section(
         "Workspace",
-        describeWorkspace(workspace).map((item) => renderRefs(item, artifacts, targetKind)),
+        describeWorkspace(workspace, "Files changed since your last turn").map((item) => renderRefs(item, artifacts, targetKind)),
       ),
       ...section("Commands", linked(listCommands(recent, registered))),
       ...this.renderRecall(recallRefs, registered, artifacts, targetKind),

@@ -22,10 +22,9 @@ import { AgyCliLane } from "../cli-lane/agy-cli-lane.js";
 import { ClaudeCliLane } from "../cli-lane/claude-cli-lane.js";
 import { createAgyCliAdapter, createClaudeCliAdapter } from "../cli-lane/session-lanes.js";
 import { isUnreadableCall } from "../core/tool-arguments.js";
-import { HARNESS_TEXT_PREFIX } from "../core/capsule.js";
+import { HARNESS_TEXT_PREFIX, SETTLED_SWITCH_TEXT } from "../core/capsule.js";
 import {
   LaneManager,
-  SETTLED_SWITCH_TEXT,
   type ReturnStrategy,
   type SwitchMode,
   type TransferOptions,
