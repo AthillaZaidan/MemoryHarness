@@ -114,6 +114,15 @@ export class HarnessRuntime implements AgentRuntime {
   }
 
   get tools(): readonly HarnessTool[] {
+    const { local, remote } = this.collectTools();
+    return [...local, ...remote].filter(({ definition }) => this.isToolEnabled(definition.name));
+  }
+
+  get remoteToolNames(): ReadonlySet<string> {
+    return new Set(this.collectTools().remote.map(({ definition }) => definition.name));
+  }
+
+  private collectTools(): Record<"local" | "remote", readonly HarnessTool[]> {
     const { mcp, plugins, permissions } = this.options;
     const own = [...this.shells.tools(), ...this.sharedTools];
     const namesOf = (tools: readonly HarnessTool[]): string[] =>
@@ -121,9 +130,7 @@ export class HarnessRuntime implements AgentRuntime {
     const reserved = [...CORE_TOOL_DEFINITIONS.map(({ name }) => name), ...namesOf(own)];
     const added = plugins?.tools(permissions, reserved) ?? [];
     const remote = mcp?.tools(permissions, [...reserved, ...namesOf(added)]) ?? [];
-    return [...own, ...added, ...remote].filter(({ definition }) =>
-      this.isToolEnabled(definition.name),
-    );
+    return { local: [...own, ...added], remote };
   }
 
   get laneExtensions(): LaneExtensions {

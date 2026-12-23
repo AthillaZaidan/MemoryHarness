@@ -20,12 +20,12 @@ describe("the context report", () => {
   ];
   const content = {
     systemPrompt: `Work well.\n\n- a: skill\n\nPROJECT RULES`,
-    tools: [tool("read_file"), tool("mcp__docs__find")],
+    tools: [tool("read_file"), tool("docs_find")],
     nodes,
     countText: (text: string) => Math.ceil(text.length / 4),
     countMedia: () => 0,
   };
-  const options = { instructions: "PROJECT RULES\n", skillList: "- a: skill" };
+  const options = { instructions: "PROJECT RULES\n", skillList: "- a: skill", remoteTools: new Set(["docs_find"]) };
 
   test("adds up to the measured size and names the largest results", () => {
     const { total, parts, largest } = reportContext(content, { ...options, measured: 5_000 });

@@ -3395,6 +3395,7 @@ export class ReplSession {
       measured: lane.estimatedTokens,
       instructions: this.options.instructions?.text,
       skillList: describeSkills(this.customizations.skills),
+      remoteTools: this.runtime.remoteToolNames,
     });
     return renderContextView({ report, modelId: lane.modelId, budget: lane.contextBudgetTokens }, caps, growth);
   }

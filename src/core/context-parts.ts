@@ -1,6 +1,5 @@
 import type { ContextNode, ToolDefinition } from "./types.js";
 
-const REMOTE_TOOL_PREFIX = "mcp__";
 const MAX_LARGEST = 3;
 
 export interface ContextContent {
@@ -33,6 +32,7 @@ export interface ContextReportOptions {
   measured: number;
   instructions?: string;
   skillList?: string;
+  remoteTools?: ReadonlySet<string>;
 }
 
 const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -55,13 +55,13 @@ function listResults({ nodes, countText }: ContextContent): LargeResult[] {
 
 export function reportContext(
   content: ContextContent,
-  { measured, instructions = "", skillList = "" }: ContextReportOptions,
+  { measured, instructions = "", skillList = "", remoteTools = new Set() }: ContextReportOptions,
 ): ContextReport {
   const { systemPrompt, tools, nodes, countText, countMedia } = content;
   const skillTokens = skillList && systemPrompt.includes(skillList) ? countText(skillList) : 0;
   const projectText = instructions.trim();
   const projectTokens = projectText && systemPrompt.includes(projectText) ? countText(projectText) : 0;
-  const isRemote = ({ name }: ToolDefinition): boolean => name.startsWith(REMOTE_TOOL_PREFIX);
+  const isRemote = ({ name }: ToolDefinition): boolean => remoteTools.has(name);
   const remote = tools.filter(isRemote);
   const own = tools.filter((tool) => !isRemote(tool));
   const countTools = (list: readonly ToolDefinition[]): number => (list.length > 0 ? countText(JSON.stringify(list)) : 0);
