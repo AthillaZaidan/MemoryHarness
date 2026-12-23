@@ -212,20 +212,33 @@ describe("login through a vendor command", () => {
 });
 
 describe("the account menu", () => {
-  test("shows each status and takes a number or a name", async () => {
+  test("offers each account with its status, and only the ones in use to sign out", async () => {
     keys.set("BRAVE_API_KEY", KEY);
     const options = tools({ probes: signedIn(() => true), env: { OPENAI_API_KEY: "x" } });
-    expect(await login(undefined, { ...options, ask: async () => "6" })).toBe(findAccount("exa"));
-    expect(printed[0]).toMatch(/1\. claude .*signed in/);
-    expect(printed[0]).toContain("OPENAI_API_KEY is set");
-    expect(printed[0]).toMatch(/7\. brave .*saved/);
-    expect(await login(undefined, { ...options, ask: async () => "Tavily" })).toBe(
-      findAccount("tavily"),
-    );
-    expect(await login(undefined, { ...options, ask: async () => "" })).toBeUndefined();
-    await expect(login(undefined, { ...options, ask: async () => "99" })).rejects.toThrow(
-      "Unknown account",
-    );
+    const menus: { title: string; labels: string[]; details: string }[] = [];
+    const choose = (name: string): LoginTools["pick"] => async (title, items) => {
+      menus.push({
+        title,
+        labels: items.map(({ label }) => label),
+        details: items.map(({ label, detail }) => `${label}: ${detail}`).join("\n"),
+      });
+      return items.find(({ label }) => label === name)?.value;
+    };
+    expect(await login(undefined, { ...options, pick: choose("exa") })).toBe(findAccount("exa"));
+    expect(menus[0]!.details).toMatch(/claude: .*signed in/);
+    expect(menus[0]!.details).toContain("OPENAI_API_KEY is set");
+    expect(menus[0]!.details).toMatch(/brave: .*saved/);
+    expect(await login(undefined, { ...options, pick: choose("nothing") })).toBeUndefined();
+    await expect(login("99", options)).rejects.toThrow("Unknown account");
+
+    await login(undefined, options).catch(() => undefined);
+    expect(printed.join("\n")).toMatch(/1\. claude .*signed in/);
+
+    await logout(undefined, { ...options, pick: choose("brave") });
+    expect(menus.at(-1)).toMatchObject({ title: "Sign out of" });
+    expect(menus.at(-1)!.labels).toContain("brave");
+    expect(menus.at(-1)!.labels).not.toContain("tavily");
+    expect(keys.get("BRAVE_API_KEY")).toBeUndefined();
   });
 });
 

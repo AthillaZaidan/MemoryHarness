@@ -4,6 +4,8 @@ import { KeyStore } from "../core/credentials.js";
 import type { FetchImpl } from "../web/fetch-page.js";
 import { probeAgy, probeClaude, type ProbeDependencies } from "./detect-lane.js";
 import { createInputController, type InputSource } from "./input.js";
+import { pickFromMenu, type MenuItem } from "./menu.js";
+import { modelListRequest } from "./models.js";
 import type { LaneKind } from "./repl.js";
 import { readSecret } from "./secret-input.js";
 import { style, type TermCaps } from "./ui/caps.js";
@@ -68,10 +70,7 @@ export const ACCOUNTS: readonly Account[] = [
     lane: "anthropic",
     variable: "ANTHROPIC_API_KEY",
     page: "https://platform.claude.com/settings/keys",
-    check: (key) => ({
-      url: "https://api.anthropic.com/v1/models?limit=1",
-      headers: { "x-api-key": key, "anthropic-version": "2023-06-01" },
-    }),
+    check: (key) => modelListRequest("anthropic", key, 1),
   },
   {
     type: "key",
@@ -81,10 +80,7 @@ export const ACCOUNTS: readonly Account[] = [
     lane: "gemini",
     variable: "GEMINI_API_KEY",
     page: "https://aistudio.google.com/apikey",
-    check: (key) => ({
-      url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-      headers: { "x-goog-api-key": key },
-    }),
+    check: (key) => modelListRequest("gemini", key, 1),
   },
   {
     type: "key",
@@ -94,10 +90,7 @@ export const ACCOUNTS: readonly Account[] = [
     lane: "openai",
     variable: "OPENAI_API_KEY",
     page: "https://platform.openai.com/api-keys",
-    check: (key) => ({
-      url: `${(process.env["OPENAI_BASE_URL"] || "https://api.openai.com/v1").replace(/\/+$/, "")}/models`,
-      headers: { authorization: `Bearer ${key}` },
-    }),
+    check: (key) => modelListRequest("openai", key),
   },
   {
     type: "key",
@@ -130,6 +123,7 @@ export interface LoginTools {
   caps: TermCaps;
   print: (text: string) => void;
   ask?: (question: string) => Promise<string | undefined>;
+  pick?: (title: string, items: readonly MenuItem<Account>[]) => Promise<Account | undefined>;
   askSecret?: (question: string) => Promise<string | undefined>;
   handOver?: (run: () => Promise<number>) => Promise<number>;
   runVendor?: (binary: string, args: readonly string[]) => Promise<number>;
@@ -180,13 +174,19 @@ export async function renderAccounts(tools: LoginTools): Promise<string> {
   }).join("\n");
 }
 
-async function chooseAccount(tools: LoginTools): Promise<Account | undefined> {
-  const { print, ask } = tools;
-  print(await renderAccounts(tools));
-  if (!ask) return undefined;
-  const answer = (await ask(`Sign in to which one? (1-${ACCOUNTS.length}, or a name; Enter cancels): `))?.trim();
-  if (!answer) return undefined;
-  return /^\d+$/.test(answer) ? (ACCOUNTS[Number(answer) - 1] ?? findAccount(answer)) : findAccount(answer);
+async function chooseAccount(
+  title: string,
+  tools: LoginTools,
+  isOffered: (status: string) => boolean = () => true,
+): Promise<Account | undefined> {
+  const statuses = await Promise.all(ACCOUNTS.map((account) => describeStatus(account, tools)));
+  const items = ACCOUNTS.map((account, index) => ({
+    value: account,
+    label: account.name,
+    detail: [account.label, statuses[index]].filter(Boolean).join("  -  "),
+    isCurrent: Boolean(statuses[index]),
+  })).filter((_item, index) => isOffered(statuses[index]!));
+  return tools.pick!(title, items);
 }
 
 async function runVendor(
@@ -253,7 +253,11 @@ async function saveKey(account: KeyAccount, tools: LoginTools): Promise<boolean>
 }
 
 export async function login(name: string | undefined, tools: LoginTools): Promise<Account | undefined> {
-  const account = name ? findAccount(name) : await chooseAccount(tools);
+  if (!name && !tools.pick) {
+    tools.print(await renderAccounts(tools));
+    return undefined;
+  }
+  const account = name ? findAccount(name) : await chooseAccount("Sign in, or save a key", tools);
   if (!account) return undefined;
   if (account.type === "cli") {
     await signInWithCli(account, tools);
@@ -262,9 +266,13 @@ export async function login(name: string | undefined, tools: LoginTools): Promis
   return (await saveKey(account, tools)) ? account : undefined;
 }
 
-export async function logout(name: string, tools: LoginTools): Promise<void> {
+export async function logout(name: string | undefined, tools: LoginTools): Promise<void> {
   const { keys, print, ask, env = process.env } = tools;
-  const account = findAccount(name);
+  if (!name && !tools.pick) throw new Error("Name the account to sign out of");
+  const account = name
+    ? findAccount(name)
+    : await chooseAccount("Sign out of", tools, (status) => status === "signed in" || status === "saved");
+  if (!account) return;
   if (account.type === "cli") {
     const question = `This signs ${account.binary} out everywhere on this computer, not only in mh. Continue? (y/N): `;
     if (ask && !/^y(?:es)?$/i.test((await ask(question))?.trim() ?? "")) return print("Kept the sign-in.");
@@ -290,6 +298,10 @@ export async function runLoginCommand(
     caps,
     print,
     ask: reader && ((question) => reader.ask(question)),
+    pick:
+      reader &&
+      ((title, items) =>
+        pickFromMenu(title, items, { input: reader, write: (text) => void output.write(text), caps })),
     askSecret: reader
       ? (question) => reader.handOver(() => readSecret(question, { input, output }))
       : input.isTTY
@@ -299,7 +311,7 @@ export async function runLoginCommand(
   };
   try {
     if (action === "logout") {
-      await logout(name!, tools);
+      await logout(name, tools);
       return 0;
     }
     const account = await login(name, tools);
