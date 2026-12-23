@@ -114,7 +114,26 @@ function renderRichRequest(request: PermissionRequest, caps: TermCaps, { fork, r
   const head = isInline
     ? `${question} ${[...(request.preview ? [] : [style(caps, "bold", targetLines[0]!)]), stat].filter(Boolean).join(" ")}${mark}`
     : `${question}${mark}`;
-  return [`${fork}${head}`, ...body.flatMap((line) => hang(line, bar, caps))].join("\n");
+  return [truncateWidth(`${fork}${head}`, caps.columns - 1), ...body.flatMap((line) => hang(line, bar, caps))].join("\n");
+}
+
+async function withPulse<T>(
+  question: string,
+  { write, caps }: Pick<PermissionPromptOptions, "write" | "caps">,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!caps.motion || displayWidth(question) >= caps.columns) return run();
+  const start = question.replace(/\x1b\[[\d;]*m❯\x1b\[39m $/, "");
+  let frame = 0;
+  const timer = setInterval(() => {
+    frame += 1;
+    write(`\r${start}${glow(caps, "ember", 0.3 + 0.7 * breathe(frame * 2), "❯")} `);
+  }, FRAME_MS);
+  try {
+    return await run();
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 async function readDecision(
