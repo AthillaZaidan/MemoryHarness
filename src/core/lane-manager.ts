@@ -21,6 +21,7 @@ const UNAVAILABLE_SNAPSHOT_ID = "snap_unavailable";
 const MAX_BORROWED_ANSWER_CHARS = 8_000;
 const MAX_TASK_ECHO_CHARS = 500;
 const DEFAULT_CONTINUE_TEXT = `${HARNESS_TEXT_PREFIX}Continue the task from the handoff above.`;
+export const SETTLED_SWITCH_TEXT = `${HARNESS_TEXT_PREFIX}You take over this session from another model. Every request in the handoff above is finished, so do not repeat or continue that work and do not call tools. Reply with one short sentence that you are ready, then wait for the user's next message.`;
 const UNACCEPTED_STOP_REASONS: ReadonlySet<string> = new Set(["error", "aborted"]);
 
 export type ReturnStrategy = "resume_delta" | "fresh_capsule";
