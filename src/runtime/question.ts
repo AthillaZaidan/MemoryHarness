@@ -56,7 +56,7 @@ export function createQuestionTool(ask: AskUser | undefined): HarnessTool {
     definition: {
       name: "question",
       description:
-        "Ask the user up to four questions and wait for the answers. Use it only for a decision that is the user's to make and that the request, the code, and sensible defaults do not settle. Put the option you recommend first. The user can always type a different answer, so do not add an option for that.",
+        "Ask the user and wait for the answers. Use it when two readings of the request lead to different work, or before a choice that is hard to reverse, never for something that you can look up or for permission to continue. The user can always type a different answer.",
       inputSchema: objectSchema(
         {
           questions: {
@@ -65,20 +65,20 @@ export function createQuestionTool(ask: AskUser | undefined): HarnessTool {
             maxItems: MAX_QUESTIONS,
             items: objectSchema(
               {
-                question: { type: "string", description: "The complete question." },
+                question: { type: "string" },
                 options: {
                   type: "array",
                   maxItems: MAX_OPTIONS,
-                  description: "Suggested answers. Leave it out for an open question.",
+                  description: "Suggested answers, the recommended one first. Leave out for an open question.",
                   items: objectSchema(
                     {
-                      label: { type: "string", description: "The answer, in a few words." },
+                      label: { type: "string", description: "A few words." },
                       description: { type: "string", description: "What choosing it means." },
                     },
                     ["label"],
                   ),
                 },
-                multiple: { type: "boolean", description: "Allow more than one option." },
+                multiple: { type: "boolean", description: "Allow several options." },
               },
               ["question"],
             ),
