@@ -398,7 +398,7 @@ describe("ReplSession", () => {
     expect(fresh).toContain("Override: --fresh");
     expect(fresh).toContain("Now on claude-cli_2 (fresh_capsule");
     for (const line of ["/switch", "/switch sim --fresh --resume", "/switch sim --what"]) {
-      expect(await type(line)).toContain("Usage: /switch");
+      expect(await type(line)).toContain("Usage: /model");
     }
     expect(await type("/switch mystery")).toContain("Unknown lane or model");
     expect(kinds().filter((kind) => kind === "lane_switch")).toHaveLength(3);
@@ -433,7 +433,7 @@ describe("ReplSession", () => {
     await session.close();
     await open({ lane: "claude-cli" });
     expect(session.manager.activeKey).toBe("sim");
-    expect(session.banner).toContain("use /switch claude-cli");
+    expect(session.banner).toContain("use /model claude-cli");
     expect(await type("/switch claude-cli")).toContain("Now on claude-cli_1 (resume_delta)");
   });
 
@@ -705,19 +705,19 @@ describe("terminal session", () => {
       return calls("c1", "run_shell", { command: "sleep 0.1" });
     });
     const done = runRepl({ projectRoot: root, homeDir: baseDir, createLane }, streams);
-    await waitFor("mh:sim> ");
+    await waitFor("sonnet 5.6 ❯ ");
     streams.input.write("go\r");
-    await waitFor("Allow?");
+    await waitFor("May I run?");
     await Bun.sleep(200);
     streams.input.write("y");
-    await waitFor("KV-cache hit rate");
+    await waitFor("◉ This session");
     expect(prompts).toEqual(["go", "use tabs"]);
-    expect(text()).toContain("> use tabs");
+    expect(text()).toContain("├─❯ use tabs");
     expect(text()).toContain("reply 2");
-    expect(text()).toMatch(/sim \S claude-sonnet-5-6 \S \[/);
+    expect(text()).toMatch(/╰─ ━*╌* \d+% .*1 step/);
     const before = text().length;
     streams.input.write("/clear\r");
-    await waitFor("MemoryHarness session", before);
+    await waitFor("├─╮  MemoryHarness", before);
     streams.input.write("\x03");
     await waitFor("Press Ctrl-C again", before);
     streams.input.write("\x03");
@@ -731,17 +731,76 @@ describe("terminal session", () => {
       { projectRoot: root, homeDir: baseDir, createLane: mockLane, switchConfirmTokens: 0 },
       streams,
     );
-    await waitFor("mh:sim> ");
+    await waitFor("sonnet 5.6 ❯ ");
     streams.input.write("/switch claude-cli\r");
     await waitFor("uncached tokens? [y/N]");
     streams.input.write("n\r");
     await waitFor("Cancelled; still on sim_1");
     streams.input.write("/switch claude-cli --fresh\r");
-    await waitFor("Now on claude-cli_1");
+    await waitFor("⇄ now on ");
     expect(text().split("[y/N]")).toHaveLength(2);
     process.emit("SIGTERM", "SIGTERM");
     expect(await done).toBe(143);
   });
+});
+
+test("commands without an argument open a menu", async () => {
+  const savedTerm = process.env["TERM"];
+  process.env["TERM"] = "xterm-256color";
+  try {
+    const { streams, waitFor, text } = terminal();
+    const done = runRepl(
+      {
+        projectRoot: root,
+        homeDir: baseDir,
+        createLane: mockLane,
+        findModels: async () => [
+          { kind: "sim", modelId: "claude-sonnet-5-6" },
+          { kind: "claude-cli", modelId: "claude-opus-5-6", detail: "the big one" },
+        ],
+      },
+      streams,
+    );
+    await waitFor("sonnet 5.6 ❯ ");
+    streams.input.write("hello\r");
+    await waitFor("╰─ ");
+    let from = text().length;
+    streams.input.write("/model\r");
+    await waitFor("Switch to which model?", from);
+    await waitFor("● sim:claude-sonnet-5-6", from);
+    streams.input.write("big");
+    await Bun.sleep(30);
+    streams.input.write("\r");
+    await waitFor("now on opus 5.6", from);
+    expect(mocks[0]!.inputs[0]!.text).toContain("wait for the user's next message");
+    from = text().length;
+    streams.input.write("/permissions\r");
+    await waitFor("What may the model do?", from);
+    streams.input.write("\x1b[B\r");
+    await waitFor("opus 5.6 auto-read ❯", from);
+    from = text().length;
+    streams.input.write("/permissions\r");
+    await waitFor("What may the model do?", from);
+    await Bun.sleep(30);
+    streams.input.write("\x1b");
+    await Bun.sleep(100);
+    streams.input.write("/help\r");
+    await waitFor("◉ Conversation", from);
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await done).toBe(143);
+  } finally {
+    if (savedTerm === undefined) delete process.env["TERM"];
+    else process.env["TERM"] = savedTerm;
+  }
+});
+
+test("a switch in the middle of a task tells the new model to continue it", async () => {
+  await open({ createLane: (request) => (request.kind === "sim" ? scripted(() => {
+    throw new Error("the model went away");
+  })!(request) : mockLane!(request)) });
+  await type("build it");
+  await type("/model claude-cli");
+  expect(mocks[0]!.inputs[0]!.text).toContain("Continue the task");
 });
 
 test("Ctrl-C aborts a waiting permission prompt without applying the edit", async () => {
