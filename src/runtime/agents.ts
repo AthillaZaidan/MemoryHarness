@@ -835,7 +835,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   ): Promise<void> {
     while (board.isEmpty && !signal?.aborted) {
       const children = [...this.runs.values()].filter((child) => child.ownerId === ownerId && isUnfinished(child));
-      if (children.length === 0) return;
+      if (children.length === 0) {
+        if (this.ownedBy(ownerId).some((child) => !this.runs.get(child.id)!.isAnnounced)) await nextTick();
+        return;
+      }
       this.idle.add(ownerId);
       this.startQueued();
       let stopWaiting = (): void => undefined;

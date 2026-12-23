@@ -132,6 +132,26 @@ describe("agents", () => {
     ]);
   });
 
+  test("a report that is about to arrive is waited for", async () => {
+    scripts = { ag_1: () => "There is a door." };
+    await open();
+    const { store, agents } = session;
+    const append = store.append.bind(store);
+    let hasReport: Promise<boolean> | undefined;
+    store.append = ((record: Parameters<typeof append>[0]) => {
+      const appended = append(record);
+      if (record.kind === "agent_finish") {
+        hasReport = Promise.resolve()
+          .then(() => agents.waitForUpdate())
+          .then(() => !session["runtime"].notices.isEmpty);
+      }
+      return appended;
+    }) as typeof store.append;
+    await agents.start({ id: "main", depth: 0 }, { description: "look", prompt: "Look." });
+    while (!hasReport) await Bun.sleep(1);
+    expect(await hasReport).toBe(true);
+  });
+
   test("returns the report as the tool result in the foreground", async () => {
     scripts = {
       main: steps(agentCall({ background: false }), "Done."),
