@@ -51,6 +51,8 @@ export interface InputController {
   takeQueuedLines(): string[];
   prefill(text: string): void;
   interject<T>(run: () => Promise<T>): Promise<T>;
+  handOver<T>(run: () => Promise<T>): Promise<T>;
+  readonly isHandedOver: boolean;
   redraw(): void;
   close(): void;
 }
@@ -254,6 +256,7 @@ class ReadlineInputController implements InputController {
   private historyCount = 0;
   private waiter: Waiter | undefined;
   private isClosed = false;
+  private isReleased = false;
   private readonly restoreTerminal = (): void => this.restore();
 
   constructor(options: InputControllerOptions) {
@@ -366,6 +369,30 @@ class ReadlineInputController implements InputController {
 
   prefill(text: string): void {
     this.filter?.prepend(stripAnsi(text).replace(/\r\n?/g, "\n").replace(UNSAFE_PASTED, ""));
+  }
+
+  get isHandedOver(): boolean {
+    return this.isReleased;
+  }
+
+  async handOver<T>(run: () => Promise<T>): Promise<T> {
+    const { filter } = this;
+    const { input, output } = this.options;
+    if (!filter || this.isClosed) return run();
+    this.isReleased = true;
+    input.unpipe(filter);
+    this.restore();
+    input.pause();
+    try {
+      return await run();
+    } finally {
+      this.isReleased = false;
+      if (!this.isClosed) {
+        output.write(ENABLE_BRACKETED_PASTE);
+        input.setRawMode?.(true);
+        input.pipe(filter);
+      }
+    }
   }
 
   redraw(): void {
