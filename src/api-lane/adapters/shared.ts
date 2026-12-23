@@ -15,7 +15,7 @@ const BILLING_CODES: ReadonlySet<string> = new Set([
   "insufficient_credits",
   "insufficient_quota",
 ]);
-const BILLING_MESSAGE =
+export const BILLING_MESSAGE =
   /credit balance|insufficient (?:credits|balance|funds|quota)|(?:credits|balance) (?:is|are|has been) (?:depleted|exhausted)|spend(?:ing)? (?:cap|limit)|exceeded your current quota/i;
 const ERROR_STATUS_BY_TYPE: Readonly<Record<string, number>> = {
   invalid_request_error: 400,

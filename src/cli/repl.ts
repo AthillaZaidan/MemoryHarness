@@ -100,6 +100,7 @@ import {
   renderMcpTools,
   signInFromTerminal,
 } from "./mcp-commands.js";
+import { findAccountProblem, offerWaysOut, type AccountFailure } from "./account-problems.js";
 import { login, logout, type LoginTools } from "./login.js";
 import { expandMentions } from "./mentions.js";
 import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
@@ -193,6 +194,7 @@ const MODEL_LIST_TTL_MS = 300_000;
 const REPORT_CAPS: TermCaps = { ...detectTermCaps({ stream: {}, plain: true }), columns: 1_000 };
 const ACCOUNTLESS_LANES: ReadonlySet<LaneKind> = new Set(["sim", "ollama"]);
 const MAX_PLANNED_TURNS = 20;
+const SIGNED_IN_TEXT = `${HARNESS_TEXT_PREFIX}The account works again. Continue with the user's last request.`;
 const SLOW_COMMAND_MS = 2_000;
 const MAX_TASK_TITLE = 100;
 const WATCH_HINT = "ctrl-t to open";
@@ -2900,13 +2902,16 @@ export class ReplSession {
     if (!(await this.prepare())) return this.print("Interrupted.");
     this.request = input;
     this.isSteerable = true;
+    let failure: AccountFailure | undefined;
     let isFinished = false;
     try {
       await this.withTurn(async (signal, view) => {
         for await (const event of this.runLaneTurn(input, signal)) {
           view.show(event);
+          if (event.type === "error" && !event.retryable) failure = event;
           if (event.type === "turn_end") {
             isFinished = event.stopReason === "end_turn";
+            if (event.stopReason !== "error") failure = undefined;
           }
           if (event.type === "turn_end" && ["max_tokens", "refusal"].includes(event.stopReason)) {
             this.print(`Turn ended early: ${event.stopReason}`);
@@ -2920,6 +2925,21 @@ export class ReplSession {
       this.isSteerable = false;
       if (!isFinished) this.planned = [];
     }
+    if (failure) await this.offerWayOut(failure);
+  }
+
+  private async offerWayOut(failure: AccountFailure): Promise<void> {
+    const problem = findAccountProblem(failure);
+    const target = this.targets.get(this.manager.activeKey!);
+    if (!problem || !target || !this.isInteractive) return;
+    const menu = offerWaysOut(problem, { lane: target.kind, ready: this.options.agentLanes ?? [] });
+    const way = menu && (await this.pick(menu.title, menu.items));
+    if (!way) return;
+    if (way.type === "switch") {
+      if (this.findOpenBranch()) await this.closeBranch("fold");
+      return this.switchLane(way.lane, { isConfirmed: true });
+    }
+    if (await login(way.account.name, this.loginTools)) await this.runPrompt({ text: SIGNED_IN_TEXT });
   }
 
   private findOpenBranch(): { branchId: string; lane: ApiLane } | undefined {
@@ -3040,7 +3060,7 @@ export class ReplSession {
     return undefined;
   }
 
-  private async switchLane(rest: string): Promise<void> {
+  private async switchLane(rest: string, { isConfirmed = false } = {}): Promise<void> {
     const words = rest.split(/\s+/).filter(Boolean);
     const names = words.filter((word) => !word.startsWith("--"));
     const flags = new Set(words.filter((word) => word.startsWith("--")));
@@ -3060,7 +3080,7 @@ export class ReplSession {
       : flags.has("--resume")
         ? "resume_delta"
         : undefined;
-    const key = await this.prepareTransfer(names[0]!, "switch", forceStrategy !== undefined);
+    const key = await this.prepareTransfer(names[0]!, "switch", isConfirmed || forceStrategy !== undefined);
     if (key === undefined) return;
     if (forceStrategy) this.print(`Override: ${[...flags][0]}`);
     const isSettled = this.isLastTurnSettled();

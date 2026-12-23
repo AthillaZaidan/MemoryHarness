@@ -17,6 +17,8 @@ const REPORTED_FAILURE = /\b[1-9]\d* (?:fail(?:ed|ing|ures?)?|errors?)\b/i;
 
 const laneKindOf = (lane: string): string => lane.split(":", 1)[0]!;
 
+export const providerOf = (lane: string): string | undefined => PROVIDERS[laneKindOf(lane)];
+
 export function describeLane(lane: string): string {
   const provider = PROVIDERS[laneKindOf(lane)];
   return provider ? `${lane} (${provider})` : lane;
