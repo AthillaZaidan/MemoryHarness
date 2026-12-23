@@ -197,6 +197,21 @@ function describeChoices(
   ].join("  ");
 }
 
+function foldRequest(
+  block: string,
+  decision: PermissionDecision,
+  { grants, caps, frame }: { grants: readonly PermissionRule[]; caps: TermCaps; frame: TrunkFrame },
+): string {
+  const lines = block.split("\n");
+  const fits = lines.length < caps.rows && lines.every((line) => displayWidth(line) < caps.columns);
+  const outcome = style(caps, decision === "deny" ? "warning" : "success", OUTCOMES[decision]);
+  if (!fits) return `\r\x1b[J${frame.rail}${style(caps, "warning", "╹")} ${outcome}\n`;
+  const erased = `\x1b[${lines.length - 1}A\r\x1b[J`;
+  if (decision === "allow" || decision === "deny") return erased;
+  const scope = decision === "allow_project" ? `  ${style(caps, "muted", describeGrants(grants).join(", "))}` : "";
+  return `${erased}${truncateWidth(`${frame.fork}${style(caps, "success", "◆")} ${outcome}${scope}`, caps.columns - 1)}\n`;
+}
+
 export async function promptPermission(
   request: PermissionRequest,
   options: PermissionPromptOptions,
@@ -216,9 +231,9 @@ export async function promptPermission(
   if (signal?.aborted) return "deny";
   const answer = await readDecision(choices.question, options);
   const decision = signal?.aborted ? "deny" : answer;
-  if (input.isInteractive) {
-    const outcome = style(caps, decision === "deny" ? "warning" : "success", OUTCOMES[decision]);
-    write(isFramed ? `\r\x1b[J${frame.rail}${style(caps, "warning", "╹")} ${outcome}\n` : `${outcome}\n`);
+  if (isFramed) write(foldRequest(block, decision, { grants, caps, frame }));
+  else if (input.isInteractive) {
+    write(`${style(caps, decision === "deny" ? "warning" : "success", OUTCOMES[decision])}\n`);
   }
   return decision;
 }
