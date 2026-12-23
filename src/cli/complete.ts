@@ -9,7 +9,7 @@ export interface CompletionSources {
 
 export type Completer = (line: string) => [string[], string];
 
-const LANE_COMMANDS: ReadonlySet<string> = new Set(["/switch", "/borrow", "/lane"]);
+const LANE_COMMANDS: ReadonlySet<string> = new Set(["/model", "/switch", "/borrow", "/lane"]);
 const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold", "/diff"]);
 const SESSION_COMMANDS: ReadonlySet<string> = new Set(["/resume", "/session", "/sessions"]);
 const REF_FRAGMENT = /^(?:out|br|cap|ep)_/;
@@ -30,13 +30,13 @@ function candidatesFor(
   }
   const isFirstArgument = words.length === 1;
   if (LANE_COMMANDS.has(command)) {
-    if (command === "/switch" && fragment.startsWith("--")) return ["--fresh", "--resume"];
+    const canForce = command === "/model" || command === "/switch";
+    if (canForce && fragment.startsWith("--")) return ["--fresh", "--resume"];
     if (!isFirstArgument) return [];
     const [lane, model] = fragment.split(":", 2);
     if (model !== undefined) return models.map((name) => `${lane}:${name}`);
     return [...lanes, ...models];
   }
-  if (command === "/model" && isFirstArgument) return models;
   if (SESSION_COMMANDS.has(command) && isFirstArgument) return sessionIds?.() ?? [];
   if (REF_COMMANDS.has(command) && isFirstArgument) return artifactRefs?.() ?? [];
   return REF_FRAGMENT.test(fragment) ? (artifactRefs?.() ?? []) : [];
