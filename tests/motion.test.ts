@@ -9,11 +9,12 @@ import {
   play,
   renderEmber,
   renderSap,
+  renderWave,
   shimmer,
   SHOW_CURSOR,
   wipe,
 } from "../src/cli/ui/motion.js";
-import { renderLivePrompt, renderTrunkPrompt, Trunk } from "../src/cli/ui/trunk.js";
+import { renderLivePrompt, renderTrunkPrompt, summarizeThought, Trunk } from "../src/cli/ui/trunk.js";
 import { displayWidth, stripAnsi } from "../src/cli/ui/width.js";
 
 const env = { LANG: "en_US.UTF-8", TERM: "xterm-256color" };
@@ -262,10 +263,34 @@ describe("live work", () => {
     expect(lines[1]).toMatch(/^├─ ag_1 {3}read a\.ts/);
   });
 
-  test("grows a shoot while the model thinks", () => {
-    const length = (now: number): number => /[─━]+/.exec(show({ now, phase: "thinking" })[1]!)![0].length;
-    expect(length(8_000)).toBeGreaterThan(length(0));
-    expect(length(600_000)).toBeLessThan(30);
+  test("grows a shoot once, and then keeps its width", () => {
+    const at = (now: number, phase = "waiting"): string => show({ now, phase })[1]!;
+    const length = (now: number): number => /[─━]+/.exec(at(now))![0].length;
+    expect(length(300)).toBeGreaterThan(length(0));
+    expect(length(60_000)).toBe(length(1_000));
+    for (const line of [at(0), at(9_000), at(0, "thinking"), at(9_000, "thinking")]) {
+      expect(line.search(/waiting|thinking/)).toBe(at(9_000).indexOf("waiting"));
+    }
+  });
+
+  test("moves the wave evenly while the model thinks", () => {
+    const caps = richCaps(80);
+    expect(stripAnsi(renderWave(caps, "ember", 5, 14, 0))).toBe("─".repeat(14));
+    for (let frame = 0; frame < 60; frame += 1) {
+      const wave = stripAnsi(renderWave(caps, "ember", frame, 14, 1));
+      expect(displayWidth(wave)).toBe(14);
+      expect(wave).toMatch(/[\u2800-\u28ff]{10}/);
+    }
+  });
+
+  test("shows the latest whole thought", () => {
+    expect(summarizeThought("Let me coun")).toBe("");
+    expect(summarizeThought("First I count. Then I ch")).toBe("First I count.");
+    expect(summarizeThought("**Counting cases**\n\nThere are `9` of them. And")).toBe("Counting cases");
+    expect(summarizeThought("One line\nanother one\n")).toBe("another one");
+    expect(show({ phase: "thinking", thought: "Counting cases" })[1]).toEndWith("thinking  5s  Counting cases");
+    const line = stripAnsi(new Trunk({ caps: richCaps(80), heat: "ember" }).thought(6_400, "Counting cases"));
+    expect(line).toMatch(/^│\n├─ think {2}Counting cases +6\.4s$/);
   });
 });
 
