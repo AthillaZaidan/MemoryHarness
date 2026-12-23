@@ -6,6 +6,7 @@ import { FileArtifactStore } from "../src/core/artifact-store.js";
 import {
   CapsuleCompiler,
   HARNESS_TEXT_PREFIX,
+  SETTLED_SWITCH_TEXT,
   type CompileCapsuleOptions,
 } from "../src/core/capsule.js";
 import { FileSessionStore } from "../src/core/session-store.js";
@@ -108,6 +109,38 @@ describe("compileCapsule", () => {
     expect(capsule.text).not.toContain(store.sessionDir);
     expect(artifacts.get("cap_1")).toMatchObject({ kind: "capsule", view: "text", relPath: "outputs/cap_1.txt" });
     expect(await artifacts.readViewText("cap_1")).toBe(capsule.text);
+  });
+
+  test("carries what earlier turns concluded, and skips the greeting of a handoff", async () => {
+    event("user", { text: "Why did the jobs fail?" });
+    event("assistant_text", { text: "Let me look." });
+    event("assistant_text", { text: "HERON-12 runs 4750 ms ahead." });
+    event("user", { text: "Name two designs" });
+    event("assistant_text", { text: "Linear is simple, exponential backs off faster." });
+    event("user", { text: SETTLED_SWITCH_TEXT }, "b");
+    event("assistant_text", { text: "Ready." }, "b");
+    const { text, recallRefs } = await compile();
+    expect(text).toContain('- "Why did the jobs fail?" -> HERON-12 runs 4750 ms ahead.');
+    expect(text).toContain("## Last assistant message\nLinear is simple, exponential backs off faster.");
+    expect(text).not.toContain("Let me look.");
+    expect(text).not.toContain("Ready.");
+    expect(recallRefs).toEqual([]);
+  });
+
+  test("stores the whole conversation when the answers do not fit", async () => {
+    for (let index = 0; index < 30; index += 1) {
+      event("user", { text: `Question ${index}` });
+      event("assistant_text", { text: `Answer ${index} ${"x".repeat(1_000)}` });
+    }
+    const { text, recallRefs } = await compile();
+    expect(text).toContain("earlier omitted)");
+    expect(text).toContain("Answer 28 ");
+    expect(text.length).toBeLessThan(18_000);
+    expect(recallRefs).toEqual(["out_1"]);
+    expect(text).toContain("out_1 output conversation");
+    const conversation = await artifacts.readViewText("out_1");
+    expect(conversation).toContain("user: Question 0\n\nassistant: Answer 0 ");
+    expect(conversation).toContain("assistant: Answer 29 ");
   });
 
   test("renders absolute paths for cli targets and leaves user text verbatim", async () => {
