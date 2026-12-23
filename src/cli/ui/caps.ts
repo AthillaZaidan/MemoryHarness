@@ -9,6 +9,7 @@ export interface TermStream {
 export interface TermCaps {
   readonly isTTY: boolean;
   readonly color: boolean;
+  readonly truecolor: boolean;
   readonly cursor: boolean;
   readonly plain: boolean;
   readonly unicode: boolean;
@@ -128,6 +129,7 @@ export function detectTermCaps(options: DetectTermCapsOptions): TermCaps {
   return {
     isTTY,
     color,
+    truecolor: color && /^(?:truecolor|24bit)$/i.test(env["COLORTERM"] ?? ""),
     cursor,
     plain: !color && !cursor,
     unicode,
