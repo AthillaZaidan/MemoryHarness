@@ -34,6 +34,7 @@ Session options:
   --cache-retention <time>  Prompt cache lifetime on the anthropic lane: 5m (default) or 1h
   --plain                   No colors, spinner, or cursor movement
   --no-color                No colors
+  --no-motion               No animations
 
 Permission modes:
   ask             Ask before each edit and shell command; without a terminal, deny them
@@ -107,6 +108,7 @@ const SESSION_OPTIONS = {
   "cache-retention": { type: "string" },
   print: { type: "string", short: "p" },
   json: { type: "boolean" },
+  "no-motion": { type: "boolean" },
 } as const;
 const MCP_OPTIONS = {
   ...REPORT_OPTIONS,
@@ -138,6 +140,7 @@ interface DisplayOptions {
 
 export interface SessionCommand extends DisplayOptions {
   command: "repl";
+  noMotion?: boolean;
   lane?: string;
   modelId?: string;
   sessionId?: string;
@@ -281,6 +284,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     cacheRetention: pickValue("cache-retention", values["cache-retention"], CACHE_RETENTIONS),
     prompt: values.print,
     json: values.json,
+    noMotion: values["no-motion"],
     ...readDisplayOptions(values),
   };
 }
@@ -432,7 +436,7 @@ async function startSession(
   { input, output, error }: CliStreams,
   signal: AbortSignal,
 ): Promise<number> {
-  const { dir, prompt, json, plain, noColor, permissionMode, cacheRetention } = command;
+  const { dir, prompt, json, plain, noColor, noMotion, permissionMode, cacheRetention } = command;
   requireDirectory(dir);
   const { chooseLane, hasSession, runHeadless, runRepl } = await import("./repl.js");
   const target = await readTarget(command);
@@ -445,6 +449,7 @@ async function startSession(
     cacheRetention,
     plain,
     noColor,
+    motion: noMotion ? false : undefined,
     ...target,
   };
   const isResumed = sessionId !== undefined && hasSession(dir, sessionId);
