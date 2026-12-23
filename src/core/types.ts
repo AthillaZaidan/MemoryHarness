@@ -257,6 +257,7 @@ export interface AgentStartRecord extends SessionRecordBase {
   lane: string;
   modelId: string;
   isUserLed?: boolean;
+  copy?: "merge" | "keep";
 }
 
 export interface AgentFinishRecord extends SessionRecordBase {

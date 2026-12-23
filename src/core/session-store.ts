@@ -56,6 +56,7 @@ export type RecordOfKind<K extends SessionRecord["kind"]> = Extract<SessionRecor
 
 export interface FileSessionStoreOptions {
   projectRoot: string;
+  stateRoot?: string;
   sessionId?: string;
   baseDir?: string;
   isGitRepo?: boolean;
@@ -344,7 +345,7 @@ export class FileSessionStore implements SessionStore {
     if (!SESSION_ID_PATTERN.test(this.sessionId)) {
       throw new Error(`Invalid session id: ${JSON.stringify(this.sessionId)}`);
     }
-    this.sessionDir = resolveSessionDir(this.projectRoot, this.sessionId, options.baseDir);
+    this.sessionDir = resolveSessionDir(options.stateRoot ?? this.projectRoot, this.sessionId, options.baseDir);
     mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
     chmodSync(this.sessionDir, 0o700);
     this.lockPath = path.join(this.sessionDir, "session.lock");

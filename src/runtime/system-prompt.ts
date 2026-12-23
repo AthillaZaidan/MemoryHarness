@@ -88,7 +88,7 @@ const CONTEXT_GUIDANCE = [
 ];
 
 const AGENT_GUIDANCE = [
-  "Do small or tightly coupled work yourself. Give agents that work at the same time separate files.",
+  "Do small or tightly coupled work yourself. Give agents that work at the same time separate files, or a copy each when their files overlap.",
   "You are told when an agent finishes. Continue with other work or end your turn; do not poll.",
   "A report is a claim, not a fact. Check what matters, and summarize it for the user, who does not see it.",
 ];

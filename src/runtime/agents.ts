@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { evaluateRules } from "../core/permission-rules.js";
 import { recordsOfKind, FileSessionStore } from "../core/session-store.js";
@@ -12,6 +13,7 @@ import type {
 import type { AgentDefinition } from "../customize/agents.js";
 import { describeElapsed } from "./background-shells.js";
 import { describeNotice, type BackgroundNotice, type Hurry, type NoticeBoard } from "./notices.js";
+import { WorkCopy, type CopySource } from "./work-copy.js";
 
 export const MAIN_AGENT_ID = "main";
 export const MAX_AGENT_DEPTH = 2;
@@ -21,6 +23,10 @@ const MAX_OPEN_IDLE = 4;
 const MAX_REPORT_CHARS = 24_000;
 const CLOSE_GRACE_MS = 3_000;
 const ARTIFACT_DIRECTORIES = ["outputs", "branches"];
+const COPY_DIRECTORY = "worktrees";
+const MAX_NAMED_FILES = 12;
+
+export type CopyMode = "merge" | "keep";
 
 export interface AgentTarget {
   lane: string;
@@ -104,6 +110,7 @@ export interface AgentView extends AgentSeat {
   readonly usage: Readonly<AgentUsage>;
   readonly isUserLed: boolean;
   readonly userMessages: readonly string[];
+  readonly copy: CopyMode | undefined;
 }
 
 export interface StartAgentOptions {
@@ -112,6 +119,7 @@ export interface StartAgentOptions {
   definition?: string;
   lane?: string;
   isUserLed?: boolean;
+  copy?: CopyMode;
 }
 
 interface OpenSession<R extends AgentRuntime> {
@@ -134,13 +142,24 @@ interface AgentRun<R extends AgentRuntime> extends AgentView {
   isAnnounced: boolean;
   controller: AbortController;
   session: OpenSession<R> | undefined;
+  opening: Promise<void> | undefined;
   finished: Promise<void>;
+  home: AgentRun<R> | undefined;
+  outer: AgentRun<R> | undefined;
+  workCopy: WorkCopy | undefined;
+  folder: Promise<void>;
+  copyState: "changing" | "saved" | "clean";
 }
 
 const clip = (text: string): string =>
   text.length <= MAX_REPORT_CHARS
     ? text
     : `${text.slice(0, MAX_REPORT_CHARS)}\n[cut at ${MAX_REPORT_CHARS} characters; ask the agent for the rest]`;
+
+const listFiles = (files: readonly string[]): string =>
+  files.length <= MAX_NAMED_FILES
+    ? files.join(", ")
+    : `${files.slice(0, MAX_NAMED_FILES).join(", ")} and ${files.length - MAX_NAMED_FILES} more`;
 
 function describeActivity({ name, args }: { name: string; args: Record<string, unknown> }): string {
   const detail = Object.values(args).find((value) => typeof value === "string" && value.trim());
@@ -151,6 +170,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   private readonly options: AgentManagerOptions<R>;
   private readonly runs = new Map<string, AgentRun<R>>();
   private readonly waits = new Map<string, Set<string>>();
+  private landing: Promise<unknown> = Promise.resolve();
   private nextNumber = 1;
   private isClosed = false;
 
@@ -193,10 +213,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return this.runs.get(id);
   }
 
-  describe({ id, definition, target, status, startedAt, endedAt }: AgentView): string {
+  describe({ id, definition, target, status, startedAt, endedAt, copy }: AgentView): string {
     const elapsed = describeElapsed((endedAt ?? this.now()) - startedAt);
     const state = status === "running" ? `running for ${elapsed}` : `${status} after ${elapsed}`;
-    return `${id} (${definition} on ${target.lane}) ${state}`;
+    return `${id} (${definition} on ${target.lane}${copy ? ", own copy" : ""}) ${state}`;
   }
 
   findRoomierLane(seat: AgentSeat, definition: string): RoomierLane | undefined {
@@ -216,6 +236,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     this.nextNumber += 1;
     const controller = new AbortController();
     const startedAt = this.now();
+    const copy = definition.isReadOnly ? undefined : options.copy;
+    const outer = this.runs.get(seat.id)?.home;
     const run: AgentRun<R> = {
       id,
       depth: seat.depth + 1,
@@ -236,13 +258,23 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       isAnnounced: false,
       controller,
       session: undefined,
+      opening: undefined,
       finished: Promise.resolve(),
+      copy,
+      home: outer,
+      outer,
+      workCopy: undefined,
+      folder: Promise.resolve(),
+      copyState: "changing",
     };
+    if (copy) run.home = run;
     this.runs.set(id, run);
     try {
-      this.openSession(run);
+      if (run.home) await this.openInCopy(run);
+      else this.openSession(run);
     } catch (error) {
       this.runs.delete(id);
+      await run.workCopy?.remove();
       throw error;
     }
     store.append({
@@ -256,6 +288,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       lane: target.lane,
       modelId: target.modelId,
       ...(run.isUserLed ? { isUserLed: true } : {}),
+      ...(copy ? { copy } : {}),
     });
     this.launch(run, this.composeBrief(run, options.prompt));
     return run;
@@ -275,6 +308,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     }
     const run = this.require(id);
     const text = `Message from ${source}:\n${message}`;
+    await this.prepareFolder(run);
     if (run.status === "running") {
       run.session!.runtime.notices.post({ source: seat.id, title: `Message from ${source}`, text });
       return run;
@@ -283,8 +317,9 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return run;
   }
 
-  tell(id: string, message: string, context = ""): AgentView {
+  async tell(id: string, message: string, context = ""): Promise<AgentView> {
     const run = this.require(id);
+    await this.prepareFolder(run);
     const text = [message, context].filter(Boolean).join("\n\n");
     const notice = { source: "user", title: "Message from the user", text, isTyped: true };
     if (run.status === "running") run.session!.runtime.notices.post(notice);
@@ -375,6 +410,9 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     await Promise.race([Promise.all(running.map(({ finished }) => finished)), grace]);
     clearTimeout(timer);
     await Promise.all([...this.runs.values()].map((run) => this.closeSession(run)));
+    for (const run of [...this.runs.values()].reverse()) {
+      if (run.copyState !== "changing") await this.removeCopy(run);
+    }
   }
 
   private get running(): AgentRun<R>[] {
@@ -390,12 +428,13 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const finishes = recordsOfKind(store, "agent_finish");
     for (const record of recordsOfKind(store, "agent_start")) {
       const { agentId, lane, modelId, ownerId, depth, sessionId, description, definition } = record;
-      const { isUserLed = false } = record;
+      const { isUserLed = false, copy } = record;
       const own = finishes.filter((finish) => finish.agentId === agentId);
       const last = own.at(-1);
       const startedAt = Date.parse(record.ts);
       const endedAt = last ? Date.parse(last.ts) : startedAt;
-      this.runs.set(agentId, {
+      const outer = this.runs.get(ownerId)?.home;
+      const run: AgentRun<R> = {
         id: agentId,
         depth,
         ownerId,
@@ -415,8 +454,17 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         isAnnounced: true,
         controller: new AbortController(),
         session: undefined,
+        opening: undefined,
         finished: Promise.resolve(),
-      });
+        copy,
+        home: outer,
+        outer,
+        workCopy: undefined,
+        folder: Promise.resolve(),
+        copyState: "saved",
+      };
+      if (copy) run.home = run;
+      this.runs.set(agentId, run);
       this.nextNumber = Math.max(this.nextNumber, Number(/\d+$/.exec(agentId)?.[0] ?? 0) + 1);
     }
   }
@@ -468,9 +516,91 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return [
       `You are agent ${run.id}, started by ${owner} for this task: ${run.description}`,
       ...(peers.length > 0 ? [`Other running agents: ${peers.join("; ")}`] : []),
+      ...(run.workCopy ? [this.describeCopy(run, run.workCopy)] : []),
       "",
       prompt,
     ].join("\n");
+  }
+
+  private describeCopy({ copy }: AgentRun<R>, { shared }: WorkCopy): string {
+    return [
+      "You work in your own copy of the repository (a git worktree), so other agents do not see your edits.",
+      "Ignored files such as .env and build output are not in it.",
+      ...(shared.length > 0 ? [`${listFiles(shared)}: shared with the original, so do not install packages.`] : []),
+      `Do not commit: your changed files are ${copy === "merge" ? "merged into the workspace" : "kept for comparison"} when you finish.`,
+    ].join(" ");
+  }
+
+  private copyDirectory({ id }: AgentRun<R>): string {
+    return path.join(this.options.store.sessionDir, COPY_DIRECTORY, id);
+  }
+
+  private async openInCopy(run: AgentRun<R>): Promise<void> {
+    run.opening = this.createCopy(run.home!).then(() => this.openSession(run));
+    await run.opening;
+  }
+
+  private createCopy(home: AgentRun<R>): Promise<void> {
+    return this.changeFolder(home, async () => {
+      if (home.workCopy) return;
+      if (home.outer) await this.createCopy(home.outer);
+      const source: CopySource = home.outer?.workCopy ?? { workspace: this.options.store.projectRoot };
+      home.workCopy = await WorkCopy.create(source, this.copyDirectory(home));
+    });
+  }
+
+  private changeFolder(home: AgentRun<R>, change: () => Promise<void>): Promise<void> {
+    const changed = home.folder.then(change);
+    home.folder = changed.catch(() => undefined);
+    return changed;
+  }
+
+  private async prepareFolder(run: AgentRun<R>): Promise<void> {
+    if (run.status === "running") return run.opening;
+    if (!run.home || run.home.workCopy) return;
+    const patchPath = `${this.copyDirectory(run.home)}.patch`;
+    await this.createCopy(run.home);
+    if (!existsSync(patchPath)) return;
+    this.openSession(run);
+    run.session!.runtime.notices.post({
+      source: "your folder",
+      title: "",
+      text: `Your copy of the repository was made anew from the current workspace. What you changed before is only in ${patchPath}.`,
+    });
+  }
+
+  private async bringBack(run: AgentRun<R>, status: AgentStatus): Promise<string> {
+    const { workCopy, copy } = run;
+    if (!workCopy) return "";
+    try {
+      const changes = await workCopy.collect();
+      run.copyState = changes ? "saved" : "clean";
+      if (!changes) return "[Harness: it changed no files.]";
+      const { files, summary, patchPath } = changes;
+      const place = `Folder, until the session closes: ${workCopy.workspace}\nPatch, for git apply in the workspace: ${patchPath}`;
+      if (copy === "keep" || status !== "done") {
+        return `[Harness: its changes are only in its own copy (${summary}): ${listFiles(files)}]\n${place}`;
+      }
+      const landing = this.landing.then(() => workCopy.land());
+      this.landing = landing.catch(() => undefined);
+      const landed = await landing;
+      if ("files" in landed) {
+        run.copyState = "clean";
+        return `[Harness: its changes are now in the workspace (${summary}): ${listFiles(files)}]`;
+      }
+      return `[Harness: its changes are NOT in the workspace, because both sides changed ${listFiles(landed.conflicts)}. Read the patch and make the changes yourself.]\n${place}`;
+    } catch (error) {
+      return `[Harness: its changes are only in its own copy, ${workCopy.workspace}: ${error instanceof Error ? error.message : String(error)}]`;
+    }
+  }
+
+  private removeCopy(run: AgentRun<R>): Promise<void> {
+    return this.changeFolder(run, async () => {
+      const { workCopy } = run;
+      if (!workCopy || this.running.some(({ home }) => home === run)) return;
+      run.workCopy = undefined;
+      await workCopy.remove();
+    });
   }
 
   private openSession(run: AgentRun<R>): void {
@@ -480,7 +610,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       this.options.definitions.find(({ name }) => name === run.definition) ??
       this.requireDefinition("general");
     const store = FileSessionStore.open({
-      projectRoot: parent.projectRoot,
+      projectRoot: run.home?.workCopy?.workspace ?? parent.projectRoot,
+      stateRoot: parent.projectRoot,
       sessionId: run.sessionId,
       parentSessionId: parent.sessionId,
       baseDir,
@@ -509,7 +640,10 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         permissions,
         runtime,
         takeUpdates: () => notices.take().map(describeNotice),
-        readableRoots: ARTIFACT_DIRECTORIES.map((name) => path.join(parent.sessionDir, name)),
+        readableRoots: [
+          ...ARTIFACT_DIRECTORIES.map((name) => path.join(parent.sessionDir, name)),
+          ...(run.home?.workCopy?.sharedRoots ?? []),
+        ],
       });
       run.session = { store, lane, runtime };
     } catch (error) {
@@ -534,7 +668,12 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       .sort((left, right) => (left.endedAt ?? 0) - (right.endedAt ?? 0));
     for (const run of idle.slice(0, Math.max(0, idle.length - MAX_OPEN_IDLE))) {
       await this.closeSession(run);
+      if (run.copyState === "clean" && !this.isInUse(run)) await this.removeCopy(run);
     }
+  }
+
+  private isInUse(home: AgentRun<R>): boolean {
+    return [...this.runs.values()].some((run) => run.session && (run.home === home || run.outer === home));
   }
 
   private resume(
@@ -554,6 +693,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       endedAt: undefined,
       isAnnounced: false,
       controller: new AbortController(),
+      copyState: "changing",
     });
     this.launch(run, describeNotice(notice));
   }
@@ -653,7 +793,8 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     status: Exclude<AgentStatus, "running">,
   ): Promise<void> {
     await run.session?.runtime.settle().catch(() => undefined);
-    run.report = clip(run.report);
+    const outcome = await this.bringBack(run, status);
+    run.report = [clip(run.report), outcome].filter(Boolean).join("\n\n");
     run.status = status;
     run.endedAt = this.now();
     run.periods.at(-1)!.endedAt = run.endedAt;

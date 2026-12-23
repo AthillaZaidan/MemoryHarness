@@ -1739,7 +1739,7 @@ export class ReplSession {
         supportsMedia: () => false,
       });
       if (attached.length > 0) feed.output(this.describeAttached(attached));
-      this.agents.tell(id, text, context);
+      await this.agents.tell(id, text, context);
     } catch (error) {
       feed.record({ type: "error", message: describeError(error), retryable: false });
     }

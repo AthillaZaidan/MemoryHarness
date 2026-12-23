@@ -15,6 +15,7 @@ import {
   type AgentRuntime,
   type AgentSeat,
   type AgentView,
+  type CopyMode,
 } from "./agents.js";
 import { describeLane } from "./second-opinion.js";
 
@@ -32,6 +33,12 @@ function readIds(args: Record<string, unknown>): string[] | undefined {
   if (ids === undefined || ids === null) return undefined;
   if (Array.isArray(ids) && ids.length > 0 && ids.every((id) => typeof id === "string")) return ids;
   throw new ToolArgumentError("ids must be a list of agent ids");
+}
+
+function readCopyMode(args: Record<string, unknown>): CopyMode | undefined {
+  const mode = readOptionalText(args, "copy");
+  if (mode === undefined || mode === "merge" || mode === "keep") return mode;
+  throw new ToolArgumentError("copy must be merge or keep");
 }
 
 export function createAgentTools<R extends AgentRuntime>({
@@ -106,6 +113,12 @@ export function createAgentTools<R extends AgentRuntime>({
             type: "string",
             description: `Provider, as <lane> or <lane>:<model>. Defaults to yours. Use another for a second opinion or when the user names one.${lanes}`,
           },
+          copy: {
+            type: "string",
+            enum: ["merge", "keep"],
+            description:
+              "Own copy of the git repository, so agents can change the same files at once. merge: its changes come into the workspace when it finishes. keep: they stay apart, to compare.",
+          },
           background: { type: "boolean", description: "Defaults to true. False waits for the report." },
         },
         ["description", "prompt"],
@@ -118,6 +131,7 @@ export function createAgentTools<R extends AgentRuntime>({
       const lane = named ?? roomier?.lane;
       const description = readTextArgument(args, "description").split("\n", 1)[0]!.slice(0, 120);
       const prompt = readTextArgument(args, "prompt");
+      const copy = readCopyMode(args);
       const isBackground = args["background"] === undefined || readOptionalFlag(args, "background");
       const decision = await permissions.check({
         toolName: "agent",
@@ -131,7 +145,7 @@ export function createAgentTools<R extends AgentRuntime>({
       if (decision === "deny") {
         return { rawText: `Permission denied to start the agent ${definition}.`, isError: true };
       }
-      const agent = await manager.start(seat, { description, prompt, definition, lane });
+      const agent = await manager.start(seat, { description, prompt, definition, lane, copy });
       if (isBackground) {
         return {
           rawText: `Started ${agent.id} (${agent.definition} on ${agent.target.lane}) in the background.${roomier ? ` It runs there because ${roomier.reason}.` : ""} Its report arrives when it finishes.`,
