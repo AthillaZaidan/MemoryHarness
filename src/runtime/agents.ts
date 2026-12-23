@@ -11,7 +11,7 @@ import type {
 } from "../core/types.js";
 import type { AgentDefinition } from "../customize/agents.js";
 import { describeElapsed } from "./background-shells.js";
-import { describeNotice, type BackgroundNotice, type NoticeBoard } from "./notices.js";
+import { describeNotice, type BackgroundNotice, type Hurry, type NoticeBoard } from "./notices.js";
 
 export const MAIN_AGENT_ID = "main";
 export const MAX_AGENT_DEPTH = 2;
@@ -78,7 +78,14 @@ export interface AgentUsage {
   costUsd: number;
 }
 
+export interface AgentPeriod {
+  startedAt: number;
+  endedAt?: number;
+}
+
 export interface AgentView extends AgentSeat {
+  readonly ownerId: string;
+  readonly periods: readonly AgentPeriod[];
   readonly description: string;
   readonly definition: string;
   readonly target: AgentTarget;
@@ -90,6 +97,7 @@ export interface AgentView extends AgentSeat {
   readonly activity: string;
   readonly usage: Readonly<AgentUsage>;
   readonly isUserLed: boolean;
+  readonly userMessages: readonly string[];
 }
 
 export interface StartAgentOptions {
@@ -108,6 +116,7 @@ interface OpenSession<R extends AgentRuntime> {
 
 interface AgentRun<R extends AgentRuntime> extends AgentView {
   ownerId: string;
+  periods: AgentPeriod[];
   status: AgentStatus;
   startedAt: number;
   endedAt: number | undefined;
@@ -115,6 +124,7 @@ interface AgentRun<R extends AgentRuntime> extends AgentView {
   activity: string;
   usage: AgentUsage;
   isUserLed: boolean;
+  userMessages: string[];
   isAnnounced: boolean;
   controller: AbortController;
   session: OpenSession<R> | undefined;
@@ -194,6 +204,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const id = `ag_${this.nextNumber}`;
     this.nextNumber += 1;
     const controller = new AbortController();
+    const startedAt = this.now();
     const run: AgentRun<R> = {
       id,
       depth: seat.depth + 1,
@@ -203,12 +214,14 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       target,
       sessionId: `${store.sessionId}.${id}`,
       status: "running",
-      startedAt: this.now(),
+      startedAt,
+      periods: [{ startedAt }],
       endedAt: undefined,
       report: "",
       activity: "",
       usage: { requests: 0, costUsd: 0 },
       isUserLed: options.isUserLed ?? false,
+      userMessages: [],
       isAnnounced: false,
       controller,
       session: undefined,
@@ -259,12 +272,22 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     return run;
   }
 
-  tell(id: string, text: string): AgentView {
+  tell(id: string, message: string, context = ""): AgentView {
     const run = this.require(id);
+    const text = [message, context].filter(Boolean).join("\n\n");
     const notice = { source: "user", title: "Message from the user", text, isTyped: true };
     if (run.status === "running") run.session!.runtime.notices.post(notice);
     else this.resume(run, { ownerId: MAIN_AGENT_ID, isUserLed: true, notice });
+    run.userMessages.push(message);
     return run;
+  }
+
+  laneOf(id: string): Lane | undefined {
+    return this.runs.get(id)?.session?.lane;
+  }
+
+  hurry(id: string, reason: Hurry): void {
+    this.runs.get(id)?.session?.runtime.notices.hurry(reason);
   }
 
   async wait(
@@ -360,6 +383,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       const own = finishes.filter((finish) => finish.agentId === agentId);
       const last = own.at(-1);
       const startedAt = Date.parse(record.ts);
+      const endedAt = last ? Date.parse(last.ts) : startedAt;
       this.runs.set(agentId, {
         id: agentId,
         depth,
@@ -370,11 +394,13 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         sessionId,
         status: last?.status ?? "stopped",
         startedAt,
-        endedAt: last ? Date.parse(last.ts) : startedAt,
+        periods: [{ startedAt, endedAt }],
+        endedAt,
         report: last?.report ?? "The session ended before this agent finished.",
         activity: "",
         usage: { requests: last?.requests ?? 0, costUsd: last?.costUsd ?? 0 },
         isUserLed,
+        userMessages: [],
         isAnnounced: true,
         controller: new AbortController(),
         session: undefined,
@@ -502,11 +528,14 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   ): void {
     this.requireRoom();
     this.openSession(run);
+    const startedAt = this.now();
+    run.periods.push({ startedAt });
     Object.assign(run, {
       ownerId,
       isUserLed,
+      userMessages: [],
       status: "running",
-      startedAt: this.now(),
+      startedAt,
       endedAt: undefined,
       isAnnounced: false,
       controller: new AbortController(),
@@ -612,6 +641,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     run.report = clip(run.report);
     run.status = status;
     run.endedAt = this.now();
+    run.periods.at(-1)!.endedAt = run.endedAt;
     run.activity = "";
     const { requests, costUsd } = run.usage;
     try {
@@ -641,12 +671,13 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       ownerId = this.runs.get(ownerId)?.ownerId ?? MAIN_AGENT_ID;
     }
     const state = this.describe(run);
+    const asked = run.userMessages.map((message) => `The user then wrote to it: ${message}\n`).join("");
     this.boardOf(ownerId)?.post({
       source: run.id,
       title: `${state}: ${run.description}`,
       text: run.isUserLed
-        ? `Agent ${state}. The user gave it this task directly and has already seen the answer. Task: ${run.description}\nIts answer:\n${run.report}`
-        : `Agent ${state}. Task: ${run.description}\nIts report:\n${run.report}`,
+        ? `Agent ${state}. The user talks to it directly and has already seen the answer. Task: ${run.description}\n${asked}Its answer:\n${run.report}`
+        : `Agent ${state}. Task: ${run.description}\n${asked}Its report:\n${run.report}`,
       ...(run.isUserLed ? { isQuiet: true, answer: run.report } : {}),
     });
   }
