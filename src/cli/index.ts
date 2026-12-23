@@ -14,6 +14,8 @@ Usage:
   mh [options]                 Start an interactive session
   mh -p <prompt> [options]     Run one prompt and print the answer
   mh sessions                  List this project's sessions
+  mh login [account]           Sign in to Claude or Google, or save an API key
+  mh logout <account>          Sign out, or remove a saved API key
   mh mcp <action>              List, add, remove, approve, or sign in to MCP servers
   mh plugins [trust]           List plugins, or approve the ones in this repository
   mh doctor                    Check the runtime, configuration, and model access
@@ -44,6 +46,13 @@ Headless options:
                             of up to 1 MiB is added to the prompt.
   --json                    With -p, print one JSON object per line: session, events, result
 
+Accounts:
+  claude, agy               Sign in through the claude or agy command
+  anthropic, gemini, openai API keys for the lanes
+  exa, brave, tavily        API keys for web search
+  Keys are saved in ~/.memoryharness/auth.json, readable only by you. An environment
+  variable is used before a saved key. In a script: mh login openai < key.txt
+
 MCP actions:
   mh mcp list                          Connect to each server and show its status
   mh mcp add <name> <url>              Add a remote server
@@ -61,7 +70,7 @@ Bench options:
   --json              Print the report as JSON instead of Markdown
 
 API lanes read ANTHROPIC_API_KEY, GEMINI_API_KEY or GOOGLE_API_KEY, and
-OPENAI_API_KEY. Set OPENAI_BASE_URL to use another OpenAI-compatible server, and
+OPENAI_API_KEY, or a key saved with mh login. Set OPENAI_BASE_URL to use another OpenAI-compatible server, and
 OLLAMA_HOST to reach Ollama elsewhere. CLI lanes use the installed claude and agy
 commands. Defaults come from ~/.memoryharness/config.json and .memoryharness.json.
 
@@ -153,6 +162,7 @@ export type CliCommand =
   | ({ command: "doctor" | "sessions" } & DisplayOptions)
   | ({ command: "plugins"; action: "list" | "trust" } & DisplayOptions)
   | ({ command: "mcp"; request: Omit<McpCommand, "projectRoot"> } & DisplayOptions)
+  | ({ command: "login" | "logout"; account?: string } & DisplayOptions)
   | SessionCommand;
 
 export interface CliStreams {
@@ -236,6 +246,13 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     const values = parseOptions(argv.slice(isTrust ? 2 : 1), REPORT_OPTIONS);
     if (values.help) return { command: "help" };
     return { command: "plugins", action: isTrust ? "trust" : "list", ...readDisplayOptions(values) };
+  }
+  if (first === "login" || first === "logout") {
+    const account = argv[1]?.startsWith("-") ? undefined : argv[1];
+    const values = parseOptions(argv.slice(account === undefined ? 1 : 2), REPORT_OPTIONS);
+    if (values.help) return { command: "help" };
+    if (first === "logout" && !account) throw new CliUsageError("mh logout needs an account name");
+    return { command: first, account, ...readDisplayOptions(values) };
   }
   if (first === "doctor" || first === "sessions") {
     const values = parseOptions(argv.slice(1), REPORT_OPTIONS);
@@ -485,6 +502,10 @@ async function dispatch(
       return 0;
   }
   enableTypeScriptImports();
+  if (import.meta.main) {
+    const { KeyStore, useSavedKeys } = await import("../core/credentials.js");
+    useSavedKeys(new KeyStore());
+  }
   switch (command.command) {
     case "bench":
       return runBench(command, streams.output);
@@ -498,6 +519,16 @@ async function dispatch(
       const { output } = streams;
       const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
       return runPluginCommand({ action, projectRoot }, { output, caps });
+    }
+    case "login":
+    case "logout": {
+      const { command: action, account: name, plain, noColor } = command;
+      const { detectTermCaps } = await import("./ui/caps.js");
+      const { runLoginCommand } = await import("./login.js");
+      const { input, output, error } = streams;
+      const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
+      const readPiped = (): Promise<string> => readPipedInput(input, error);
+      return runLoginCommand({ action, name }, { input, output, caps, readPiped });
     }
     case "repl":
       return startSession(command, streams, signal);
