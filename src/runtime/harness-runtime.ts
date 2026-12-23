@@ -127,6 +127,7 @@ export class HarnessRuntime implements AgentRuntime {
       extensions: () => this.tools,
       isToolEnabled: (name) => this.isToolEnabled(name),
       startBackground: this.shells.start,
+      shellHandOff: this.shells.handOff,
       toolHooks: plugins?.hooksFor(this.membership?.seat.id ?? MAIN_AGENT_ID),
       systemPrompt: () => this.renderSystemPrompt(),
       workspaceHooks: this.isMain || !workspaceHooks ? [] : [workspaceHooks],
