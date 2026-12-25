@@ -406,6 +406,28 @@ describe("model lists", () => {
     expect(found.map(({ kind }) => kind)).toEqual(["claude-cli", "anthropic"]);
     expect(found.every(({ detail }) => detail === "default in mh")).toBe(true);
   });
+
+  test("reads context window sizes reported by provider model endpoints", async () => {
+    const found = await listModels(["anthropic", "gemini", "openai"], {
+      env: { ANTHROPIC_API_KEY: "a", GEMINI_API_KEY: "g", OPENAI_API_KEY: "o" },
+      fetch: async (url) => {
+        if (url.includes("anthropic")) {
+          return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-5-6", max_input_tokens: 1_000_000 }] }));
+        }
+        if (url.includes("generativelanguage")) {
+          return new Response(
+            JSON.stringify({
+              models: [{ name: "models/gemini-4", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 1_048_576 }],
+            }),
+          );
+        }
+        return new Response(JSON.stringify({ data: [{ id: "deepseek/r1", context_length: 163_840 }] }));
+      },
+    });
+    expect(found.find(({ modelId }) => modelId === "claude-sonnet-5-6")?.contextWindowTokens).toBe(1_000_000);
+    expect(found.find(({ modelId }) => modelId === "gemini-4")?.contextWindowTokens).toBe(1_048_576);
+    expect(found.find(({ modelId }) => modelId === "deepseek/r1")?.contextWindowTokens).toBe(163_840);
+  });
 });
 
 describe("links", () => {

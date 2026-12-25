@@ -18,6 +18,7 @@ export interface ModelChoice {
   kind: LaneKind;
   modelId: string;
   detail?: string;
+  contextWindowTokens?: number;
 }
 
 type KeyedLane = "anthropic" | "gemini" | "openai";
@@ -53,6 +54,10 @@ function listOf(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter(isJsonObject) : [];
 }
 
+function readContextWindow(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1_000 ? value : undefined;
+}
+
 function parseApiModels(kind: KeyedLane, body: unknown): FoundModel[] {
   const { data, models } = (isJsonObject(body) ? body : {}) as { data?: unknown; models?: unknown };
   if (kind === "gemini") {
@@ -60,13 +65,32 @@ function parseApiModels(kind: KeyedLane, body: unknown): FoundModel[] {
       const methods = model["supportedGenerationMethods"];
       const modelId = readText(model["name"])?.replace(/^models\//, "");
       if (!modelId || !Array.isArray(methods) || !methods.includes("generateContent")) return [];
-      return [{ modelId, detail: readText(model["displayName"]) }];
+      const contextWindowTokens = readContextWindow(model["inputTokenLimit"]);
+      return [
+        {
+          modelId,
+          detail: readText(model["displayName"]),
+          ...(contextWindowTokens ? { contextWindowTokens } : {}),
+        },
+      ];
     });
   }
   return listOf(data).flatMap((model) => {
     const modelId = readText(model["id"]);
     if (!modelId || (kind === "openai" && OTHER_OPENAI_MODELS.test(modelId))) return [];
-    return [{ modelId, detail: readText(model["display_name"]) }];
+    const contextWindowTokens = readContextWindow(
+      model["max_input_tokens"] ??
+        model["context_length"] ??
+        model["max_model_len"] ??
+        model["context_window"],
+    );
+    return [
+      {
+        modelId,
+        detail: readText(model["display_name"]),
+        ...(contextWindowTokens ? { contextWindowTokens } : {}),
+      },
+    ];
   });
 }
 
