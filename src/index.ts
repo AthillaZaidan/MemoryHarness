@@ -43,6 +43,13 @@ export { FileArtifactStore } from "./core/artifact-store.js";
 export { WorkspaceSnapshotService } from "./core/snapshot.js";
 export { DEFAULT_UNFOLD_MAX_CHARS, executeUnfold } from "./core/unfold.js";
 export {
+  defaultContextBudgetTokens,
+  FALLBACK_CONTEXT_BUDGET_TOKENS,
+  OLLAMA_CONTEXT_BUDGET_TOKENS,
+  resolveModelContextWindow,
+  type DefaultContextBudgetOptions,
+} from "./core/context-window.js";
+export {
   computeUsageCostUsd,
   detectPrefixDivergence,
   loadPricingTable,
