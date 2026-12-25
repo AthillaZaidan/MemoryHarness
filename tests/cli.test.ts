@@ -904,3 +904,24 @@ test("@file and !command reach the model with the next prompt only", async () =>
     .flatMap((record) => (record.kind === "turn_event" && record.type === "user" ? [record.text] : []));
   expect(users).toEqual(["explain @a.txt:2", "thanks"]);
 });
+
+test("/effort shows, switches, validates, and persists reasoning effort", async () => {
+  const seenEfforts: string[] = [];
+  const createLane = scripted(({ effort }) => {
+    seenEfforts.push(effort);
+    return { stopReason: "end_turn", text: `ok (${effort})` };
+  });
+  await open({ createLane });
+  expect(await type("/effort")).toContain("Effort: high");
+  await type("first");
+  expect((await type("/effort low")).trim()).toBe("Effort: low");
+  await type("second");
+  expect((await type("/effort xhigh")).trim()).toBe("Effort: xhigh");
+  expect(await type("/effort bogus")).toContain("Usage: /effort");
+  expect(seenEfforts).toEqual(["high", "low"]);
+  await session.close();
+  await open({ createLane });
+  expect(await type("/effort")).toContain("Effort: xhigh");
+  await type("third");
+  expect(seenEfforts).toEqual(["high", "low", "xhigh"]);
+});

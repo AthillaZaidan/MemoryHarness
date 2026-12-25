@@ -89,7 +89,14 @@ import { createAgentHost, listReadyLanes } from "./agent-host.js";
 import { PermissionDesk, showAgentWindow, type WindowState } from "./agent-window.js";
 import { createCompleter } from "./complete.js";
 import { createPathLister } from "./complete-paths.js";
-import { loadConfig, PERMISSION_MODES, readMcpServers, readPermissionRules } from "./config.js";
+import {
+  EFFORTS,
+  loadConfig,
+  PERMISSION_MODES,
+  readMcpServers,
+  readPermissionRules,
+  type EffortLevel,
+} from "./config.js";
 import {
   detectLane,
   ollamaBaseUrl,
@@ -192,6 +199,15 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
 ];
 
 const SWITCH_CONFIRM_TOKENS = 10_000;
+const EFFORT_TEXT: Readonly<Record<EffortLevel, string>> = {
+  none: "turn off extra reasoning",
+  minimal: "shortest thinking",
+  low: "quick answers, less thinking",
+  medium: "balanced speed and depth",
+  high: "deeper reasoning (default)",
+  xhigh: "extended reasoning for hard work",
+  max: "maximum reasoning budget",
+};
 const SHUTDOWN_GRACE_MS = 5_000;
 const MAX_STARTUP_PROBLEMS = 3;
 const SELF_SHOWN_TOOLS: ReadonlySet<string> = new Set(["branch", "fold", "discard", "question"]);
@@ -479,6 +495,11 @@ function defaultContextBudget({
     pricingTable,
     discoveredContextWindow,
   });
+}
+
+function parseEffort(value: string): EffortLevel | undefined {
+  const normalized = value.trim().toLowerCase();
+  return EFFORTS.find((level) => level === normalized);
 }
 
 export function createDefaultLane(request: CreateLaneRequest): Lane {
@@ -1883,6 +1904,13 @@ export class ReplSession {
         run: (rest) => this.switchLane(rest),
       },
       {
+        name: "effort",
+        group: "Models",
+        usage: `/effort [${EFFORTS.join("|")}]`,
+        summary: "Show or change the model's reasoning effort",
+        run: (rest) => this.changeEffort(rest),
+      },
+      {
         name: "borrow",
         isInstant: true,
         group: "Models",
@@ -2576,6 +2604,58 @@ export class ReplSession {
     } finally {
       this.screen.setStatus(undefined);
     }
+  }
+
+  private get currentEffort(): string {
+    const lane = this.activeLane;
+    if (lane instanceof ApiLane) return lane.effort;
+    return this.settings.effort ?? "high";
+  }
+
+  private async changeEffort(rest: string): Promise<void> {
+    const trimmed = rest.trim();
+    if (!trimmed) {
+      const current = this.currentEffort;
+      if (!this.isInteractive) {
+        this.print(`Effort: ${current} (options: ${EFFORTS.join(", ")})`);
+        return;
+      }
+      const chosen = await this.pick(
+        "Reasoning effort",
+        EFFORTS.map((value) => ({
+          value,
+          label: value,
+          detail: EFFORT_TEXT[value],
+          isCurrent: value === current,
+        })),
+      );
+      if (chosen === undefined || chosen === current) return;
+      this.applyEffort(chosen);
+      return;
+    }
+    const parts = trimmed.split(/\s+/);
+    const level = parts.length === 1 ? parseEffort(parts[0]!) : undefined;
+    if (!level) throw new Error(`Usage: /effort [${EFFORTS.join("|")}]`);
+    this.applyEffort(level);
+  }
+
+  private applyEffort(level: EffortLevel): void {
+    const lane = this.activeLane;
+    if (!(lane instanceof ApiLane)) {
+      throw new Error(`/effort cannot run on ${lane.id}: its vendor CLI manages the session.`);
+    }
+    this.settings.effort = level;
+    for (const entry of this.manager.listLanes()) {
+      if (entry.lane instanceof ApiLane) entry.lane.setEffort(level);
+    }
+    const target = this.targets.get(this.manager.activeKey!);
+    const note =
+      target?.kind === "agy-cli"
+        ? " (agy-cli picks effort from the model name, e.g. /model)"
+        : target?.kind === "ollama"
+          ? " (ollama ignores reasoning effort)"
+          : "";
+    this.print(`Effort: ${level}${note}`);
   }
 
   private async managePermissions(rest: string): Promise<void> {

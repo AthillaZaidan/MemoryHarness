@@ -309,6 +309,8 @@ describe("completion", () => {
     ["/unfold out", ["out_1", "out_2"], "out"],
     ["/resume ", ["sess_a"], ""],
     ["/model g", ["gpt-b"], "g"],
+    ["/effort m", ["max", "medium", "minimal"], "m"],
+    ["/effort low m", [], "m"],
     ["explain br_", ["br_1"], "br_"],
     ["plain words", [], "words"],
   ])("%s", (line, matches, fragment) => {

@@ -57,7 +57,8 @@ interface Rule {
 
 const THEMES: readonly Theme[] = ["auto", "dark", "light", "none"];
 export const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
-const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type EffortLevel = (typeof EFFORTS)[number];
 const MODEL_ID = /^[A-Za-z0-9][\w./:@-]{0,127}$/;
 const SECRET_KEY = /api_?-?key|token$|secret|password|credential/i;
 const PRICE_FIELDS = [
