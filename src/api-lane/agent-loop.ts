@@ -1,5 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { defaultContextBudgetTokens } from "../core/context-window.js";
+import {
+  defaultContextBudgetTokens,
+  FALLBACK_CONTEXT_BUDGET_TOKENS,
+} from "../core/context-window.js";
 import type { ContextContent } from "../core/context-parts.js";
 import { estimateMediaTokens, type LoadMedia, type RawMedia } from "../core/media-store.js";
 import { ensureArtifactRecorded, recordsOfKind, recordsOfLane } from "../core/session-store.js";
@@ -374,7 +377,11 @@ export class ApiLane implements Lane {
     this._effort = config.effort;
     this.endpoint = config.endpoint ?? options.endpoint;
     this.ttlMs = config.ttlMs;
-    this.contextBudgetTokens = config.contextBudgetTokens;
+    this.contextBudgetTokens =
+      options.contextBudgetTokens ??
+      (config.contextBudgetTokens === FALLBACK_CONTEXT_BUDGET_TOKENS
+        ? defaultContextBudgetTokens(config.modelId, { provider: config.provider })
+        : config.contextBudgetTokens);
     const laneConfigs = recordsOfKind(this.store, "lane_config").filter(
       ({ laneId }) => laneId === this.id,
     );
