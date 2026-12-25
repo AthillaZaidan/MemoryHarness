@@ -172,8 +172,8 @@ function describeFreshPrompt({ nodes, loadMedia }: AdapterRequest): VendorPart[]
   ];
 }
 
-function prefixKeyOf({ systemPrompt, tools }: AdapterRequest): string {
-  return JSON.stringify([systemPrompt, tools]);
+function prefixKeyOf({ systemPrompt, tools, effort }: AdapterRequest): string {
+  return JSON.stringify([systemPrompt, tools, effort]);
 }
 
 function isResumeTargetMissing(error: unknown): boolean {

@@ -477,3 +477,16 @@ test("asks claude for the cache lifetime of the lane", async () => {
   expect(await lifetimeWith()).toEqual([undefined, 3_600_000]);
   expect(await lifetimeWith("5m")).toEqual(["5m", 300_000]);
 });
+
+test("restarts claude with the new --effort flag when effort changes mid-session", async () => {
+  start("claude");
+  vendor.play({ text: "First." }, { text: "Second." });
+  await turn("One");
+  lane().setEffort("low");
+  await turn("Two");
+  expect(vendor.spawns).toHaveLength(2);
+  expect(vendor.spawns[0]).toContain("--effort");
+  expect(vendor.spawns[0]![vendor.spawns[0]!.indexOf("--effort") + 1]).toBe("high");
+  expect(vendor.spawns[1]![vendor.spawns[1]!.indexOf("--effort") + 1]).toBe("low");
+  expect(sessionsSeen()[1]).toBe(sessionsSeen()[0]!);
+});
