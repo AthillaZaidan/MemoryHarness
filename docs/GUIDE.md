@@ -31,6 +31,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
 | `/unfold [ref] [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
 | `/model [lane\|model] [--fresh\|--resume]` | Hand the session to another model; without a name it opens a menu of the models your accounts can use. `/switch` does the same |
+| `/effort [level]` | Show or change the model's reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level it opens a menu |
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working; [more](#borrow-a-model) |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/compact [focus]` | Summarise the conversation and start a new context from it |

@@ -37,7 +37,7 @@ It is written from scratch in TypeScript and has no runtime dependencies.
 
 A small branch is merged whole, because a summary would save nothing. Discarding a branch drops it from context only. It never reverts files; the model is told which files changed.
 
-If a conversation still grows past its budget (120,000 tokens by default), `mh` stores the full history on disk and starts a new context from a summary.
+If a conversation still grows past its budget (each model's default context window unless you set `contextBudgetTokens`), `mh` stores the full history on disk and starts a new context from a summary.
 
 ## Install
 
@@ -105,6 +105,7 @@ Type a request and press Enter. Type `/` to search commands, `@` to attach a fil
 | --- | --- |
 | `/branch [goal]` | Explore a goal in a branch |
 | `/model [lane\|model]` | Move the session to another model. It changes at once, and your next message brings the summary along |
+| `/effort [level]` | Show or change the model's reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working |
 | `/tasks` | Show agents and background commands, or stop them |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
@@ -217,7 +218,7 @@ Defaults come from `~/.memoryharness/config.json`, then `.memoryharness.json` in
   "lane": "anthropic",
   "model": "claude-sonnet-5-6",
   "effort": "medium",
-  "contextBudgetTokens": 120000,
+  "contextBudgetTokens": 1000000,
   "theme": "auto",
   "motion": true
 }
