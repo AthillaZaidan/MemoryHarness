@@ -70,6 +70,46 @@ describe("the lane behind a vendor command", () => {
     expect(lane.contextBudgetTokens).toBe(163_840);
   });
 
+  test("upgrades a resumed lane recorded at the legacy 120k budget to the model's context window", () => {
+    store.append({
+      kind: "lane_create",
+      laneId: "legacy_api",
+      laneKind: "api",
+      provider: "anthropic",
+      modelId: "claude-sonnet-5-6",
+      effort: "high",
+      systemPrompt: "",
+      toolsJson: "[]",
+      ttlMs: 300_000,
+      contextBudgetTokens: 120_000,
+    });
+    store.append({
+      kind: "lane_create",
+      laneId: "legacy_cli",
+      laneKind: "cli",
+      provider: "gemini",
+      modelId: "gemini-4-neon-high",
+      effort: "default",
+      systemPrompt: "",
+      toolsJson: "[]",
+      ttlMs: 3_600_000,
+      contextBudgetTokens: 120_000,
+    });
+    const base = { store, permissions: new AllowAllPermissionPolicy(), clock: { now: () => Date.now() } };
+    const resumedApi = createDefaultLane({ ...base, kind: "claude-cli", modelId: "claude-sonnet-5-6", laneId: "legacy_api" });
+    const resumedCli = createDefaultLane({ ...base, kind: "agy-cli", modelId: "gemini-4-neon-high", laneId: "legacy_cli" });
+    const overridden = createDefaultLane({
+      ...base,
+      kind: "claude-cli",
+      modelId: "claude-sonnet-5-6",
+      laneId: "legacy_api",
+      contextBudgetTokens: 250_000,
+    });
+    expect(resumedApi.contextBudgetTokens).toBe(1_000_000);
+    expect(resumedCli.contextBudgetTokens).toBe(1_048_576);
+    expect(overridden.contextBudgetTokens).toBe(250_000);
+  });
+
   test.each(LANES)("%s runs on the mh loop, except in a session from before it", (kind, modelId, Legacy) => {
     const create = (laneId: string) =>
       createDefaultLane({

@@ -4,7 +4,10 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { sha256Hex } from "../core/artifact-store.js";
 import { CapsuleCompiler } from "../core/capsule.js";
-import { defaultContextBudgetTokens } from "../core/context-window.js";
+import {
+  defaultContextBudgetTokens,
+  FALLBACK_CONTEXT_BUDGET_TOKENS,
+} from "../core/context-window.js";
 import { WorkspaceSnapshotService } from "../core/snapshot.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { truncateText } from "../core/summarizer.js";
@@ -486,7 +489,14 @@ export abstract class CliLane implements Lane {
     this.provider = config.provider;
     this.modelId = config.modelId;
     this.ttlMs = config.ttlMs;
-    this.contextBudgetTokens = config.contextBudgetTokens;
+    this.contextBudgetTokens =
+      options.contextBudgetTokens ??
+      (config.contextBudgetTokens === FALLBACK_CONTEXT_BUDGET_TOKENS
+        ? defaultContextBudgetTokens(config.modelId, {
+            provider: config.provider,
+            pricingTable: options.pricingTable,
+          })
+        : config.contextBudgetTokens);
     for (const record of this.store.getRecords()) {
       if (record.kind === "usage_record") this.restoreCumulativeCost(record);
       if (record.kind !== "lane_update" || record.laneId !== this.id) continue;
