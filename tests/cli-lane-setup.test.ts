@@ -33,7 +33,16 @@ describe("the lane behind a vendor command", () => {
   test.each([
     ["claude-cli", "claude-haiku-5-5", undefined, 90_000],
     ["claude-cli", "claude-haiku-5-5", 200_000, 200_000],
-    ["claude-cli", "claude-sonnet-5-6", undefined, 120_000],
+    ["claude-cli", "claude-sonnet-5-6", undefined, 1_000_000],
+    ["claude-cli", "claude-opus-5-6", undefined, 1_000_000],
+    ["claude-cli", "claude-fable-5-2", undefined, 1_000_000],
+    ["anthropic", "claude-haiku-4-5-20251001", undefined, 200_000],
+    ["gemini", "gemini-4", undefined, 1_048_576],
+    ["agy-cli", "gemini-4-neon-high", undefined, 1_048_576],
+    ["openai", "gpt-5-6", undefined, 1_050_000],
+    ["openai", "gpt-5-mini", undefined, 400_000],
+    ["openai", "o3", undefined, 200_000],
+    ["openai", "custom-model", undefined, 120_000],
     ["ollama", "qwen3", undefined, 32_768],
   ] as const)("%s with %s and a budget of %p keeps %i tokens", (kind, modelId, contextBudgetTokens, budget) => {
     const lane = createDefaultLane({
@@ -46,6 +55,19 @@ describe("the lane behind a vendor command", () => {
       clock: { now: () => Date.now() },
     });
     expect(lane.contextBudgetTokens).toBe(budget);
+  });
+
+  test("uses a discovered context window for an otherwise unknown model", () => {
+    const lane = createDefaultLane({
+      kind: "openai",
+      modelId: "deepseek/deepseek-r1",
+      discoveredContextWindow: 163_840,
+      laneId: "discovered",
+      store,
+      permissions: new AllowAllPermissionPolicy(),
+      clock: { now: () => Date.now() },
+    });
+    expect(lane.contextBudgetTokens).toBe(163_840);
   });
 
   test.each(LANES)("%s runs on the mh loop, except in a session from before it", (kind, modelId, Legacy) => {

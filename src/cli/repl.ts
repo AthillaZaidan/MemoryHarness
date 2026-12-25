@@ -39,11 +39,12 @@ import {
 import type { PermissionRule } from "../core/permission-rules.js";
 import { killAllChildProcesses, terminateAllChildProcesses } from "../core/process-registry.js";
 import { reportContext } from "../core/context-parts.js";
+import { defaultContextBudgetTokens } from "../core/context-window.js";
 import { KeyStore } from "../core/credentials.js";
 import { describeLimit, describeReset, LimitBook, percentLeft } from "../core/limits.js";
 import { ProjectGrants } from "../core/project-grants.js";
 import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
-import { findPricingEntry, loadPricingTable } from "../core/telemetry.js";
+import { loadPricingTable } from "../core/telemetry.js";
 import {
   systemClock,
   type AdapterRequest,
@@ -190,8 +191,6 @@ const MODEL_FAMILIES: readonly { pattern: RegExp; api: LaneKind; cli?: LaneKind 
   { pattern: /^(gpt-|o\d)/, api: "openai" },
 ];
 
-const OLLAMA_CONTEXT_BUDGET_TOKENS = 32_768;
-const CHEAP_PROMPT_SHARE = 0.9;
 const SWITCH_CONFIRM_TOKENS = 10_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const MAX_STARTUP_PROBLEMS = 3;
@@ -241,6 +240,7 @@ export interface CreateLaneRequest extends LaneTarget, LaneSettings, LaneExtensi
   clock: Clock;
   instructions?: string;
   getSteering?: () => string[];
+  discoveredContextWindow?: number;
 }
 
 export type CreateLane = (request: CreateLaneRequest) => Lane;
@@ -468,10 +468,17 @@ function resolveEndpoint({ kind, endpoint }: LaneTarget): string | undefined {
   return kind === "ollama" ? (endpoint ?? ollamaBaseUrl()) : undefined;
 }
 
-function defaultContextBudget({ kind, modelId, pricingTable }: CreateLaneRequest): number | undefined {
-  if (kind === "ollama") return OLLAMA_CONTEXT_BUDGET_TOKENS;
-  const { longPrompt } = findPricingEntry(pricingTable ?? loadPricingTable(), modelId) ?? {};
-  return longPrompt && longPrompt.aboveTokens * CHEAP_PROMPT_SHARE;
+function defaultContextBudget({
+  kind,
+  modelId,
+  pricingTable,
+  discoveredContextWindow,
+}: CreateLaneRequest): number {
+  return defaultContextBudgetTokens(modelId, {
+    provider: kind === "ollama" ? "ollama" : undefined,
+    pricingTable,
+    discoveredContextWindow,
+  });
 }
 
 export function createDefaultLane(request: CreateLaneRequest): Lane {
@@ -479,6 +486,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
   const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground, shellHandOff } = request;
   const { toolHooks, readableRoots } = request;
+  const resolvedBudget = contextBudgetTokens ?? defaultContextBudget(request);
   if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
     const options = {
@@ -489,7 +497,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
       clock,
       permissionMode: permissionMode === "yolo" ? "allow-session" : permissionMode,
       pricingTable,
-      contextBudgetTokens,
+      contextBudgetTokens: resolvedBudget,
     };
     return kind === "claude-cli" ? new ClaudeCliLane(options) : new AgyCliLane(options);
   }
@@ -510,7 +518,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     shellHandOff,
     readableRoots,
     toolHooks,
-    contextBudgetTokens: contextBudgetTokens ?? defaultContextBudget(request),
+    contextBudgetTokens: resolvedBudget,
     store,
     permissions,
     laneId,
@@ -1422,6 +1430,9 @@ export class ReplSession {
 
   private buildLane({ kind, modelId, endpoint }: LaneTarget, laneId: string): Lane {
     const { store, permissions, clock, settings } = this;
+    const discoveredContextWindow = this.modelList?.found.find(
+      (model) => model.kind === kind && model.modelId === modelId,
+    )?.contextWindowTokens;
     return this.createLane({
       ...settings,
       instructions: this.options.instructions?.text,
@@ -1430,6 +1441,7 @@ export class ReplSession {
       kind,
       modelId,
       endpoint,
+      discoveredContextWindow,
       laneId,
       store,
       permissions,

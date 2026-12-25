@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { sha256Hex } from "../core/artifact-store.js";
 import { CapsuleCompiler } from "../core/capsule.js";
+import { defaultContextBudgetTokens } from "../core/context-window.js";
 import { WorkspaceSnapshotService } from "../core/snapshot.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { truncateText } from "../core/summarizer.js";
@@ -28,7 +29,6 @@ import {
 
 export const DEFAULT_CLI_TTL_MS = 3_600_000;
 export const SHORT_CLI_TTL_MS = 300_000;
-const DEFAULT_CLI_CONTEXT_BUDGET_TOKENS = 120_000;
 const STDERR_TAIL_CHARS = 2_000;
 const MAX_INLINE_RESULT_BYTES = 16 * 1024;
 const SPILLED_PREVIEW_CHARS = 2_000;
@@ -585,7 +585,9 @@ export abstract class CliLane implements Lane {
         systemPrompt: "",
         toolsJson: "[]",
         ttlMs: ttlMs ?? DEFAULT_CLI_TTL_MS,
-        contextBudgetTokens: contextBudgetTokens ?? DEFAULT_CLI_CONTEXT_BUDGET_TOKENS,
+        contextBudgetTokens:
+          contextBudgetTokens ??
+          defaultContextBudgetTokens(modelId, { provider, pricingTable: this.options.pricingTable }),
       });
     }
     if (

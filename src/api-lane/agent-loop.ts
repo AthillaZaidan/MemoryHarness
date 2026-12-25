@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { defaultContextBudgetTokens } from "../core/context-window.js";
 import type { ContextContent } from "../core/context-parts.js";
 import { estimateMediaTokens, type LoadMedia, type RawMedia } from "../core/media-store.js";
 import { ensureArtifactRecorded, recordsOfKind, recordsOfLane } from "../core/session-store.js";
@@ -43,7 +44,6 @@ import type { ToolExecutor } from "./toolset.js";
 
 export type { ToolExecutor } from "./toolset.js";
 
-const DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_MS = 500;
 const DEFAULT_MAX_STEPS_PER_TURN = 200;
@@ -508,7 +508,9 @@ export class ApiLane implements Lane {
         systemPrompt: options.systemPrompt,
         toolsJson: JSON.stringify(options.tools.definitions ?? CORE_TOOL_DEFINITIONS),
         ttlMs: options.ttlMs ?? adapter.profile.defaultTtlMs,
-        contextBudgetTokens: options.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
+        contextBudgetTokens:
+          options.contextBudgetTokens ??
+          defaultContextBudgetTokens(options.modelId, { provider: adapter.provider }),
         endpoint: options.endpoint,
       });
     }
