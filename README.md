@@ -26,6 +26,10 @@ MemoryHarness controls what enters the model's context and never rewrites what i
 
 It is written from scratch in TypeScript and has no runtime dependencies.
 
+## Architecture
+
+![MemoryHarness Architecture](assets/architecture.svg)
+
 ## Why
 
 | Problem | What goes wrong | What MemoryHarness does |
