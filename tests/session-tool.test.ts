@@ -40,7 +40,9 @@ describe("session tool", () => {
     const { rawText } = await run({ action: "model", argument: " opus ", continue: true });
     expect(rawText).toContain("as soon as your turn ends");
     expect(planned).toEqual([{ name: "model", argument: "opus", continues: true }]);
-    expect(asked.map(({ access }) => access)).toEqual(["read", "read"]);
+    expect(await run({ action: "effort", argument: " low " })).toMatchObject({ isError: false });
+    expect(planned[1]).toEqual({ name: "effort", argument: "low", continues: false });
+    expect(asked.map(({ access }) => access)).toEqual(["read", "read", "read"]);
   });
 
   test("asks for permission before a change to files, and respects a refusal", async () => {

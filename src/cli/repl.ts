@@ -2353,6 +2353,12 @@ export class ReplSession {
         return;
       case "model":
         return this.checkModel(argument);
+      case "effort": {
+        if (!parseEffort(argument)) {
+          throw new ToolArgumentError(`argument must be one of ${EFFORTS.join(", ")}`);
+        }
+        return;
+      }
       case "compact":
         this.requireCompactable();
         return;

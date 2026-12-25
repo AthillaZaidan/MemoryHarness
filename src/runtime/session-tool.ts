@@ -11,7 +11,7 @@ import type { PermissionPolicy } from "../core/types.js";
 export const SESSION_TOOL_NAME = "session";
 
 const REPORTS = ["stats", "context", "tree", "sessions", "permissions", "mcp", "doctor", "help"] as const;
-const CHANGES = ["undo", "redo", "model", "compact", "clear", "resume", "export"] as const;
+const CHANGES = ["undo", "redo", "model", "effort", "compact", "clear", "resume", "export"] as const;
 const FILE_CHANGES: ReadonlySet<SessionChangeName> = new Set(["undo", "redo", "export"]);
 
 export type SessionReportName = (typeof REPORTS)[number];
@@ -42,14 +42,14 @@ export function createSessionTool({ control, permissions }: SessionToolOptions):
     definition: {
       name: SESSION_TOOL_NAME,
       description:
-        "Run a feature of this session that the user asks for in their own words, never on your own idea. You get the text of stats (cost, tokens, limits left), context (its parts), tree, sessions (earlier ones, ids), permissions, mcp, doctor (setup), help. The rest runs when your turn ends: undo, redo (turns with files), model (switch), compact, clear (new session), resume, export.",
+        "Run a session feature the user asks for, never unasked. Returns stats (cost, tokens, limits), context, tree, sessions, permissions, mcp, doctor, help. Runs after your turn: undo, redo, model, effort, compact, clear, resume, export.",
       inputSchema: objectSchema(
         {
           action: { type: "string", enum: [...REPORTS, ...CHANGES] },
           argument: {
             type: "string",
             description:
-              "sessions: words to find. undo, redo: number of turns before this message. model: opus, gemini, ... compact: what to keep. resume: id. export: new file.",
+              "sessions: search words. undo/redo: turn count. model: opus, gemini, ... effort: none..max. compact: focus. resume: id. export: path.",
           },
           continue: {
             type: "boolean",
