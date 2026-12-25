@@ -57,6 +57,7 @@ describe("config", () => {
       m: {
         provider: "openai",
         modelId: "m",
+        contextWindowTokens: 256_000,
         inputPerMTok: 1,
         outputPerMTok: 2,
         cacheWrite5mPerMTok: 1,

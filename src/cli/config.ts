@@ -86,11 +86,16 @@ function isLongPromptRates(value: unknown): boolean {
   return isObject(value) && isPrice(value["aboveTokens"]) && PRICE_FIELDS.every((field) => isPrice(value[field]));
 }
 
+function isContextWindow(value: unknown): boolean {
+  return Number.isInteger(value) && (value as number) >= 1_000 && (value as number) <= 10_000_000;
+}
+
 function isPricingEntry(value: unknown): boolean {
   return (
     isObject(value) &&
     typeof value["provider"] === "string" &&
     typeof value["modelId"] === "string" &&
+    (value["contextWindowTokens"] === undefined || isContextWindow(value["contextWindowTokens"])) &&
     (value["longPrompt"] === undefined || isLongPromptRates(value["longPrompt"])) &&
     PRICE_FIELDS.every((field) => isPrice(value[field]))
   );

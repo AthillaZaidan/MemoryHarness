@@ -701,6 +701,7 @@ export interface TokenRates {
 export interface PricingEntry extends TokenRates {
   provider: string;
   modelId: string;
+  contextWindowTokens?: number;
   longPrompt?: TokenRates & { aboveTokens: number };
   cacheWriteEffectiveDate?: string;
   cacheWriteBeforeDatePerMTok?: number;
