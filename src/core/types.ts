@@ -290,6 +290,7 @@ export interface LaneConfigRecord extends SessionRecordBase {
   laneId: string;
   systemPrompt: string;
   toolsJson: string;
+  effort?: string;
 }
 
 export interface LaneUpdateRecord extends SessionRecordBase {

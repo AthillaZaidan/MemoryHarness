@@ -355,7 +355,7 @@ export class ApiLane implements Lane {
   private readonly adapter: ProviderAdapter;
   private readonly clock: Clock;
   private branches: BranchController;
-  private readonly effort: string;
+  private _effort: string;
   private systemPrompt = "";
   private tools: readonly ToolDefinition[] = [];
   private staticTokens = 0;
@@ -371,14 +371,16 @@ export class ApiLane implements Lane {
     const config = this.loadOrCreateConfig();
     this.provider = config.provider;
     this.modelId = config.modelId;
-    this.effort = config.effort;
+    this._effort = config.effort;
     this.endpoint = config.endpoint ?? options.endpoint;
     this.ttlMs = config.ttlMs;
     this.contextBudgetTokens = config.contextBudgetTokens;
-    this.applyPrefix(
-      recordsOfKind(this.store, "lane_config").findLast(({ laneId }) => laneId === this.id) ??
-        config,
+    const laneConfigs = recordsOfKind(this.store, "lane_config").filter(
+      ({ laneId }) => laneId === this.id,
     );
+    this.applyPrefix(laneConfigs.at(-1) ?? config);
+    const savedEffort = laneConfigs.findLast(({ effort }) => effort !== undefined)?.effort;
+    if (savedEffort !== undefined) this._effort = savedEffort;
     this.tree = ContextNodeTree.reconstructFromStore(this.store, this.id);
     this.branches = this.createBranchController();
     this.restoreProgress();
@@ -392,6 +394,23 @@ export class ApiLane implements Lane {
     this.estimatedTokens = 0;
     this.contextTokensAt.clear();
     this.restoreProgress();
+  }
+
+  get effort(): string {
+    return this._effort;
+  }
+
+  setEffort(effort: string): void {
+    if (this.running) throw new Error("Cannot change effort while a turn is running");
+    if (effort === this._effort) return;
+    this._effort = effort;
+    this.store.append({
+      kind: "lane_config",
+      laneId: this.id,
+      systemPrompt: this.systemPrompt,
+      toolsJson: JSON.stringify(this.tools),
+      effort,
+    });
   }
 
   get activeBranch(): Readonly<BranchState> | null {
@@ -548,6 +567,7 @@ export class ApiLane implements Lane {
       laneId: this.id,
       systemPrompt,
       toolsJson,
+      effort: this._effort,
     });
     this.applyPrefix(record);
   }
