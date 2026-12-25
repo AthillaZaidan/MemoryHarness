@@ -925,3 +925,8 @@ test("/effort shows, switches, validates, and persists reasoning effort", async 
   await type("third");
   expect(seenEfforts).toEqual(["high", "low", "xhigh"]);
 });
+
+test("--effort parses valid effort levels and rejects invalid ones", () => {
+  expect(parseCliArgs(["--effort", "low"])).toMatchObject({ command: "repl", effort: "low" });
+  expect(() => parseCliArgs(["--effort", "turbo"])).toThrow(CliUsageError);
+});

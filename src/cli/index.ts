@@ -4,6 +4,7 @@ import nodeModule from "node:module";
 import path from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import type { TermStream } from "./ui/caps.js";
+import type { EffortLevel } from "./config.js";
 import type { McpCommand } from "./mcp-commands.js";
 import type { PermissionMode } from "../core/types.js";
 import type { EvalArm, ScenarioId } from "../eval/harness.js";
@@ -29,6 +30,7 @@ Session options:
   --lane <lane>             sim, anthropic, gemini, openai, ollama, claude-cli, agy-cli
                             (default: the first one that is ready)
   --model <id>              Model for the lane; without --lane, the model picks the lane
+  --effort <level>          Reasoning effort: none, minimal, low, medium, high, xhigh, max
   --continue                Resume the latest session in this workspace
   --resume <id>             Resume an existing session
   --session <id>            Resume a session, or name a new one
@@ -84,6 +86,7 @@ Exit codes: 0 success, 1 failure or failed bench gate, 2 invalid usage, 130 inte
 const MAX_PIPED_BYTES = 1 << 20;
 const PIPE_NOTICE_DELAY_MS = 3_000;
 const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
+const EFFORTS: readonly EffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MCP_ACTIONS = ["list", "add", "remove", "trust", "login", "logout"] as const;
 const CACHE_RETENTIONS = ["5m", "1h"] as const;
 const CLOSED_STREAM_CODES: ReadonlySet<string | undefined> = new Set([
@@ -104,6 +107,7 @@ const SESSION_OPTIONS = {
   version: { type: "boolean", short: "v" },
   lane: { type: "string" },
   model: { type: "string" },
+  effort: { type: "string" },
   session: { type: "string" },
   continue: { type: "boolean" },
   resume: { type: "string" },
@@ -156,6 +160,7 @@ export interface SessionCommand extends DisplayOptions {
   noMotion?: boolean;
   lane?: string;
   modelId?: string;
+  effort?: EffortLevel;
   sessionId?: string;
   resumeId?: string;
   continueLatest?: boolean;
@@ -334,6 +339,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     command: "repl",
     lane: values.lane,
     modelId: values.model,
+    effort: pickValue("effort", values.effort, EFFORTS),
     sessionId: values.session,
     resumeId: values.resume,
     continueLatest: values.continue,
@@ -523,7 +529,7 @@ async function startSession(
   { input, output, error }: CliStreams,
   signal: AbortSignal,
 ): Promise<number> {
-  const { dir, prompt, json, plain, noColor, noMotion, permissionMode, cacheRetention } = command;
+  const { dir, prompt, json, plain, noColor, noMotion, effort, permissionMode, cacheRetention } = command;
   requireDirectory(dir);
   const { chooseLane, hasSession, runHeadless, runRepl } = await import("./repl.js");
   const target = await readTarget(command);
@@ -532,6 +538,7 @@ async function startSession(
   const options = {
     projectRoot: dir,
     sessionId,
+    effort,
     permissionMode,
     cacheRetention,
     plain,
