@@ -190,8 +190,17 @@ describe("bwrap argument generation", () => {
       mode: "strict",
       workspaceRoot: workspace,
       cwd: workspace,
+      extraWritePaths: ["/tmp", "/tmp/mh-session-extra"],
     });
     expect(strictArgs).toContain("--unshare-net");
+    expect(strictArgs).not.toContain("/tmp\0");
+    // Host /tmp itself stays isolated by --tmpfs /tmp, while a specific subdir under /tmp is bound.
+    const bindPairs: Array<[string, string]> = [];
+    for (let i = 0; i < strictArgs.length; i += 1) {
+      if (strictArgs[i] === "--bind") bindPairs.push([strictArgs[i + 1]!, strictArgs[i + 2]!]);
+    }
+    expect(bindPairs.some(([src]) => src === "/tmp" || src === "/private/tmp")).toBe(false);
+    expect(bindPairs.some(([src]) => src.endsWith("/tmp/mh-session-extra"))).toBe(true);
     expect(strictArgs.slice(-4)).toEqual(["--", "sh", "-c", "echo hi"]);
   });
 

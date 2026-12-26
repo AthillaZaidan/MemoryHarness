@@ -237,10 +237,17 @@ export function buildBwrapArgs(command: string, options: BwrapArgsOptions): stri
     workspace,
     workspace,
   ];
-  const seen = new Set<string>([workspace, "/tmp"]);
+  const tmpCanonical = resolveCanonicalPath("/tmp");
+  const seen = new Set<string>([workspace]);
   for (const extra of options.extraWritePaths ?? []) {
     const resolved = resolveCanonicalPath(extra);
-    if ([...seen].some((root) => isInsideOrEqual(root, resolved))) continue;
+    if (
+      resolved === "/tmp" ||
+      resolved === tmpCanonical ||
+      [...seen].some((root) => isInsideOrEqual(root, resolved))
+    ) {
+      continue;
+    }
     seen.add(resolved);
     args.push("--bind", resolved, resolved);
   }
