@@ -7,6 +7,8 @@ export interface CompletionSources {
   artifactRefs?: () => readonly string[];
   branchIds?: () => readonly string[];
   sessionIds?: () => readonly string[];
+  swarmWorkers?: () => readonly string[];
+  swarmChannels?: () => readonly string[];
   paths?: (fragment: string) => readonly string[];
 }
 
@@ -20,6 +22,10 @@ const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold"]);
 const DIFF_COMMANDS: ReadonlySet<string> = new Set(["/diff"]);
 const RESTORE_COMMANDS: ReadonlySet<string> = new Set(["/restore"]);
 const SESSION_COMMANDS: ReadonlySet<string> = new Set(["/resume", "/session", "/sessions"]);
+const SWARM_COMMAND = "/swarm";
+const SWARM_SUBCOMMANDS = ["board", "status", "post", "channel", "kill", "monitor"] as const;
+const SWARM_CHANNEL_OPS = ["list", "create", "subscribe", "unsubscribe", "archive"] as const;
+const SWARM_MONITOR_OPS = ["on", "off", "status"] as const;
 const REF_FRAGMENT = /^(?:out|br|cap|ep)_/;
 
 function withSlash(command: string): string {
@@ -52,6 +58,37 @@ function candidatesFor(
   }
   if (EFFORT_COMMANDS.has(command) && isFirstArgument) return EFFORTS;
   if (PLAN_COMMANDS.has(command) && isFirstArgument) return PLAN_SUBCOMMANDS;
+  if (command === SWARM_COMMAND) {
+    const workers = sources.swarmWorkers?.() ?? [];
+    const channels = sources.swarmChannels?.() ?? [];
+    if (isFirstArgument) return SWARM_SUBCOMMANDS;
+    const sub = words[1]?.toLowerCase();
+    if (sub === "board" && words.length === 2) return ["*", ...channels];
+    if (sub === "monitor" && words.length === 2) return SWARM_MONITOR_OPS;
+    if (sub === "kill") {
+      if (fragment.startsWith("--")) return ["--delete-branch"];
+      if (words.length === 2) return ["all", ...workers];
+      return [];
+    }
+    if (sub === "post" && words.length === 2 && fragment.startsWith("#")) {
+      return channels.map((name) => `#${name}`);
+    }
+    if (sub === "channel") {
+      if (words.length === 2) return SWARM_CHANNEL_OPS;
+      const op = words[2]?.toLowerCase();
+      if (
+        words.length === 3 &&
+        (op === "subscribe" || op === "unsubscribe" || op === "archive")
+      ) {
+        return channels;
+      }
+      if (words.length === 4 && (op === "subscribe" || op === "unsubscribe")) {
+        return ["coordinator", ...workers];
+      }
+      return [];
+    }
+    return [];
+  }
   if (SESSION_COMMANDS.has(command) && isFirstArgument) return sessionIds?.() ?? [];
   if (DIFF_COMMANDS.has(command) && isFirstArgument) {
     return [...(branchIds?.() ?? []), ...(artifactRefs?.() ?? [])];

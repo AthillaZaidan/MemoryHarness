@@ -42,6 +42,13 @@ interface SharedOptions {
   sandboxExtraWritePaths?: readonly string[];
 }
 
+export interface SwarmToolsContext {
+  isMain: boolean;
+  memberName?: string;
+  description?: string;
+  permissions: PermissionPolicy;
+}
+
 export interface HarnessRuntimeOptions extends SharedOptions {
   store: SessionStore;
   permissions: PermissionPolicy;
@@ -49,6 +56,7 @@ export interface HarnessRuntimeOptions extends SharedOptions {
   sessionControl?: SessionControl;
   agentHost?: AgentHost<HarnessRuntime>;
   baseDir?: string;
+  swarmToolsFor?: (context: SwarmToolsContext) => readonly HarnessTool[];
 }
 
 interface Membership {
@@ -87,6 +95,7 @@ export class HarnessRuntime implements AgentRuntime {
   private readonly customizations: Customizations;
   private readonly environment: PromptEnvironment;
   private readonly sharedTools: readonly HarnessTool[];
+  private swarmTools: readonly HarnessTool[] = [];
   private readonly stuckWatch: StuckWatch | undefined;
 
   constructor(options: HarnessRuntimeOptions, membership?: Membership) {
@@ -107,7 +116,12 @@ export class HarnessRuntime implements AgentRuntime {
       (this.agents && { manager: this.agents, seat: { id: MAIN_AGENT_ID, depth: 0 } });
     this.allowedTools = membership?.definition && listAllowedTools(membership.definition);
     this.sharedTools = this.createTools();
+    this.swarmTools = this.createInitialSwarmTools();
     this.stuckWatch = this.createStuckWatch();
+  }
+
+  setSwarmTools(tools: readonly HarnessTool[]): void {
+    this.swarmTools = tools;
   }
 
   get isPreparing(): boolean {
@@ -131,7 +145,7 @@ export class HarnessRuntime implements AgentRuntime {
 
   private collectTools(): Record<"local" | "remote", readonly HarnessTool[]> {
     const { mcp, plugins, permissions } = this.options;
-    const own = [...this.shells.tools(), ...this.sharedTools];
+    const own = [...this.shells.tools(), ...this.sharedTools, ...this.swarmTools];
     const namesOf = (tools: readonly HarnessTool[]): string[] =>
       tools.map(({ definition }) => definition.name);
     const reserved = [...CORE_TOOL_DEFINITIONS.map(({ name }) => name), ...namesOf(own)];
@@ -214,6 +228,20 @@ export class HarnessRuntime implements AgentRuntime {
         : []),
       ...(this.membership ? createAgentTools({ ...this.membership, permissions }) : []),
     ];
+  }
+
+  private createInitialSwarmTools(): readonly HarnessTool[] {
+    const { swarmToolsFor, permissions } = this.options;
+    if (!swarmToolsFor) return [];
+    const description = (this.membership?.seat as { description?: string } | undefined)?.description;
+    const match = typeof description === "string" ? /^swarm:(.+)$/.exec(description) : null;
+    if (!this.isMain && !match) return [];
+    return swarmToolsFor({
+      isMain: this.isMain,
+      memberName: match?.[1],
+      description,
+      permissions,
+    });
   }
 
   private renderSystemPrompt(): string {

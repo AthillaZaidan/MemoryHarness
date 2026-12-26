@@ -84,6 +84,14 @@ import {
 } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import type { HookRunner } from "../runtime/hooks.js";
+import { createSwarmTools } from "../runtime/swarm-tools.js";
+import {
+  COORDINATOR_NAME,
+  SwarmManager,
+  type SwarmModelInfo,
+  type SwarmTarget,
+  type SwarmWorkerHandle,
+} from "../runtime/swarm.js";
 import type { PlannedChange, SessionControl, SessionReportName } from "../runtime/session-tool.js";
 import { describeElapsed } from "../runtime/background-shells.js";
 import { describeNotice, type BackgroundNotice } from "../runtime/notices.js";
@@ -121,7 +129,13 @@ import { renderDoctorReport, runDoctor } from "./doctor.js";
 import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
 import { createHookRunner, describeHookProblems, renderHooks } from "./hook-commands.js";
-import { BACKGROUND_KEY, createInputController, type InputController, WATCH_KEY } from "./input.js";
+import {
+  BACKGROUND_KEY,
+  createInputController,
+  type InputController,
+  SWARM_BOARD_KEY,
+  WATCH_KEY,
+} from "./input.js";
 import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
 import {
   createMcpHub,
@@ -142,6 +156,12 @@ import { promptQuestions } from "./question-prompt.js";
 import { readSecret } from "./secret-input.js";
 import { searchSessions } from "./session-search.js";
 import { formatAge, listSessions, renderSessionList, type SessionSummary } from "./sessions.js";
+import { hasActiveSwarmState, isSwarmInstantSubcommand, runSwarmCommand } from "./swarm-commands.js";
+import {
+  createSwarmWindowState,
+  showSwarmBoardWindow,
+  type SwarmWindowState,
+} from "./swarm-window.js";
 import { detectTermCaps, isRich, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
 import { describeToolCall, renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
 import { renderContextView } from "./ui/context-view.js";
@@ -242,6 +262,7 @@ const SIGNED_IN_TEXT = `${HARNESS_TEXT_PREFIX}The account works again. Continue 
 const SLOW_COMMAND_MS = 2_000;
 const MAX_TASK_TITLE = 100;
 const WATCH_HINT = "ctrl-t to open";
+const SWARM_WATCHER_SEAT = { id: "__swarm_watcher__", depth: 0 } as const;
 const STEP_REVEAL_MS = 260;
 const THOUGHT_ENDS: ReadonlySet<LaneEvent["type"]> = new Set(["text", "text_delta", "tool_call"]);
 const FOOTER_REVEAL_MS = 420;
@@ -886,7 +907,7 @@ interface Command {
   group: CommandGroup;
   usage: string;
   summary: string;
-  isInstant?: boolean;
+  isInstant?: boolean | ((rest: string) => boolean);
   run(rest: string): Promise<CommandOutcome | void> | CommandOutcome | void;
 }
 
@@ -938,7 +959,10 @@ export class ReplSession {
   private shellDetach: AbortController | undefined;
   private watcher: AbortController | undefined;
   private readonly window: WindowState = { selected: "", scroll: 0, drafts: new Map() };
+  private readonly swarmWindow: SwarmWindowState = createSwarmWindowState();
+  private swarmManager: SwarmManager<HarnessRuntime> | undefined;
   private isWindowWanted = false;
+  private windowKind: "agents" | "board" = "agents";
   private desk: PermissionDesk | undefined;
   private queued: (() => void) | undefined;
   private mirror: AgentFeed | undefined;
@@ -1029,6 +1053,17 @@ export class ReplSession {
       mcp: options.mcp,
       plugins: options.plugins,
       hooks: options.hooks,
+      swarmToolsFor: ({ isMain, memberName, permissions }) => {
+        const manager = this.swarmManager;
+        if (!manager || !manager.isActive()) return [];
+        if (isMain) {
+          return createSwarmTools({ manager, memberName: COORDINATOR_NAME, permissions });
+        }
+        if (memberName && manager.status().members.some((m) => m.name === memberName)) {
+          return createSwarmTools({ manager, memberName, permissions });
+        }
+        return [];
+      },
       sessionControl: options.io.isHeadless ? undefined : this.createSessionControl(),
       askUser: options.io.isHeadless
         ? options.onQuestion
@@ -1127,6 +1162,23 @@ export class ReplSession {
 
   get branchIds(): string[] {
     return listBranches(this.store).map(({ branchId }) => branchId);
+  }
+
+  get swarm(): SwarmManager<HarnessRuntime> | undefined {
+    return this.swarmManager;
+  }
+
+  get swarmWorkerNames(): string[] {
+    if (!this.swarmManager?.isActive()) return [];
+    return this.swarmManager
+      .status()
+      .members.filter((m) => m.role === "worker" && m.state !== "killed")
+      .map((m) => m.name);
+  }
+
+  get swarmChannelNames(): string[] {
+    if (!this.swarmManager?.isActive()) return [];
+    return this.swarmManager.status().channels.map((ch) => ch.name);
   }
 
   get prompt(): string {
@@ -1442,6 +1494,7 @@ export class ReplSession {
     this.watcher?.abort();
     for (const job of this.jobs) job.abort();
     this.screen.close();
+    if (this.swarmManager) await this.swarmManager.close();
     await this.agents.close();
     await this.options.hooks?.drain();
     this.runtime.close();
@@ -1484,6 +1537,13 @@ export class ReplSession {
     }
     await this.manager.activate(plan.activeKey);
     this.notices.push(`Resumed on lane ${plan.activeKey}.`);
+    if (hasActiveSwarmState(this.store.sessionDir)) {
+      const swarm = this.ensureSwarmManager();
+      const status = swarm.status();
+      this.notices.push(
+        `Swarm "${status.title}" restored (${status.members.length} members, board #${status.headSeq}). Alt-S opens the board.`,
+      );
+    }
     if (requested && laneKey(requested) !== plan.activeKey) {
       this.declinedLane = laneKey(requested);
       this.notices.push(`To move to ${laneKey(requested)}, use /model ${laneKey(requested)}.`);
@@ -1639,8 +1699,13 @@ export class ReplSession {
       this.queued?.();
     }
     if (!this.busy || !input) return;
-    const isInstant = (line: string): boolean =>
-      line.trim().startsWith("/") && this.findCommand(parseSlash(line.trim()).name)?.isInstant === true;
+    const isInstant = (line: string): boolean => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("/")) return false;
+      const { name, rest } = parseSlash(trimmed);
+      const flag = this.findCommand(name)?.isInstant;
+      return typeof flag === "function" ? flag(rest) : flag === true;
+    };
     for (let line = input.takeQueuedCommand(isInstant); line; line = input.takeQueuedCommand(isInstant)) {
       const { name, rest } = parseSlash(line.trim());
       const command = this.findCommand(name)!;
@@ -1677,51 +1742,102 @@ export class ReplSession {
   }
 
   async watchAgents(id?: string): Promise<void> {
+    if (this.watcher || !isRich(this.screen.caps) || !this.isInteractive) return;
+    await this.runWindowLoop({ kind: "agents", id });
+  }
+
+  async watchSwarmBoard(channel?: string): Promise<void> {
+    if (this.watcher || !isRich(this.screen.caps) || !this.isInteractive) return;
+    if (!this.swarmManager?.isActive()) return;
+    await this.runWindowLoop({ kind: "board", channel });
+  }
+
+  private async runWindowLoop(
+    initial: { kind: "agents"; id?: string } | { kind: "board"; channel?: string },
+  ): Promise<void> {
     const { caps } = this.screen;
     const { input, suggest } = this.io;
     if (this.watcher || !isRich(caps) || !this.isInteractive) return;
-    const { window } = this;
-    window.selected = id ?? this.choosePerson();
-    window.scroll = 0;
+    if (initial.kind === "agents") {
+      this.window.selected = initial.id ?? this.choosePerson();
+      this.window.scroll = 0;
+    } else if (initial.channel) {
+      this.swarmWindow.activeChannel = initial.channel.toLowerCase().replace(/^#/, "") || "main";
+      this.swarmWindow.scroll = 0;
+    }
+    this.windowKind = initial.kind;
     this.isWindowWanted = true;
     this.seenAnswers.set(MAIN_AGENT_ID, this.feedOf(MAIN_AGENT_ID).answers);
     while (this.isWindowWanted) {
       const watcher = new AbortController();
       const desk = new PermissionDesk();
       this.watcher = watcher;
+      let switchedTo: "agents" | "board" | undefined;
       try {
-        await this.withPrompt(
-          (write) => {
-            this.desk = desk;
-            return showAgentWindow({
-              input: input!,
-              write,
-              caps,
-              signal: watcher.signal,
-              state: window,
-              desk,
-              suggest,
-              listPeople: () => this.listPeople(),
-              transcriptOf: (personId, frame) => this.renderTranscript(personId, frame),
-              queued: () => (this.busy ? input!.typedAhead.lines : []),
-              status: () => ({
-                mode: this.permissions.mode === "ask" ? undefined : this.permissions.mode,
-                costUsd: this.footerState(undefined).costUsd,
+        if (this.windowKind === "agents") {
+          const exit = await this.withPrompt(
+            (write) => {
+              this.desk = desk;
+              return showAgentWindow({
+                input: input!,
+                write,
+                caps,
+                signal: watcher.signal,
+                state: this.window,
+                desk,
+                suggest,
+                listPeople: () => this.listPeople(),
+                transcriptOf: (personId, frame) => this.renderTranscript(personId, frame),
+                queued: () => (this.busy ? input!.typedAhead.lines : []),
+                status: () => ({
+                  mode: this.permissions.mode === "ask" ? undefined : this.permissions.mode,
+                  costUsd: this.footerState(undefined).costUsd,
+                }),
+                send: (personId, text) => this.sendFromWindow(personId, text),
+                stop: (personId) => this.stopPerson(personId),
+                background: (personId) => {
+                  if (personId === MAIN_AGENT_ID) this.moveToBackground();
+                  else this.agents.hurry(personId, "background");
+                },
+                canOpenBoard: () => this.swarmManager?.isActive() === true,
+              });
+            },
+            { isWatching: true },
+          );
+          if (exit === "board" && this.swarmManager?.isActive()) switchedTo = "board";
+        } else {
+          const manager = this.swarmManager;
+          if (!manager?.isActive()) {
+            this.isWindowWanted = false;
+            break;
+          }
+          const result = await this.withPrompt(
+            (write) =>
+              showSwarmBoardWindow({
+                input: input!,
+                write,
+                caps,
+                signal: watcher.signal,
+                state: this.swarmWindow,
+                manager,
+                desk,
               }),
-              send: (personId, text) => this.sendFromWindow(personId, text),
-              stop: (personId) => this.stopPerson(personId),
-              background: (personId) => {
-                if (personId === MAIN_AGENT_ID) this.moveToBackground();
-                else this.agents.hurry(personId, "background");
-              },
-            });
-          },
-          { isWatching: true },
-        );
+            { isWatching: true },
+          );
+          if (result.switchTo === "agents") switchedTo = "agents";
+        }
       } finally {
         this.watcher = undefined;
         this.desk = undefined;
         desk.close();
+      }
+      if (switchedTo) {
+        this.windowKind = switchedTo;
+        if (switchedTo === "agents") {
+          this.window.selected = this.choosePerson();
+          this.window.scroll = 0;
+        }
+        continue;
       }
       if (!watcher.signal.aborted || this.isClosing) this.isWindowWanted = false;
     }
@@ -2117,6 +2233,14 @@ export class ReplSession {
         usage: "/plan [on|off|status|<goal>]",
         summary: "Toggle or enter read-only plan mode (saves and restores permission mode)",
         run: (rest) => this.handlePlan(rest),
+      },
+      {
+        name: "swarm",
+        group: "Tools",
+        isInstant: isSwarmInstantSubcommand,
+        usage: "/swarm [<goal> | board | status | post | channel | kill | monitor]",
+        summary: "Coordinate a native agent swarm on a shared board (Alt-S opens the board)",
+        run: (rest) => this.handleSwarm(rest),
       },
       {
         name: "sessions",
@@ -2912,6 +3036,203 @@ export class ReplSession {
     await this.runPrompt(await this.readInput(trimmed));
   }
 
+  private async handleSwarm(rest: string): Promise<void> {
+    await runSwarmCommand(rest, {
+      getManager: () => this.swarmManager,
+      ensureSwarm: (options) => this.ensureSwarmManager(options),
+      runCoordinatorTurn: async (goal, guidance) => {
+        const input = await this.readInput(goal);
+        await this.runPrompt({
+          ...input,
+          typed: input.typed ?? goal,
+          text: `${guidance}\n\nGoal:\n${input.text}`,
+        });
+      },
+      openBoardWindow: (channel) => this.watchSwarmBoard(channel),
+      print: (text) => this.print(text),
+      caps: this.screen.caps,
+      isInteractive: this.isInteractive,
+    });
+  }
+
+  private currentSwarmTarget(): SwarmTarget {
+    const active = this.targets.get(this.manager.activeKey!);
+    if (active) {
+      return { lane: active.kind, modelId: active.modelId };
+    }
+    const [lane, ...rest] = (this.manager.activeKey ?? "sim:claude-sonnet-5-6").split(":");
+    return { lane: lane || "sim", modelId: rest.join(":") || this.activeLane.modelId };
+  }
+
+  private resolveActorAgentId(memberName: string): string {
+    return (
+      this.swarmManager?.status().members.find((m) => m.name === memberName)?.agentId ??
+      MAIN_AGENT_ID
+    );
+  }
+
+  private ensureSwarmManager(options: { title?: string } = {}): SwarmManager<HarnessRuntime> {
+    const coordinatorTarget = this.currentSwarmTarget();
+    if (!this.swarmManager) {
+      this.swarmManager = new SwarmManager<HarnessRuntime>({
+        store: this.store,
+        agentManager: this.agents,
+        clock: this.clock,
+        coordinatorTarget,
+        listModels: () => {
+          const found = this.modelList?.found;
+          if (found && found.length > 0) {
+            return found.map(
+              (m): SwarmModelInfo => ({
+                lane: m.kind,
+                modelId: m.modelId,
+                label: `${m.kind}:${m.modelId}`,
+                available: true,
+              }),
+            );
+          }
+          const lanes = this.options.agentLanes ?? [];
+          if (lanes.length > 0) {
+            return lanes.map((lane): SwarmModelInfo => {
+              const resolved = resolveLaneTarget(lane);
+              return {
+                lane: resolved.kind,
+                modelId: resolved.modelId,
+                label: laneKey(resolved),
+                available: true,
+              };
+            });
+          }
+          const current = this.currentSwarmTarget();
+          return [
+            {
+              lane: current.lane,
+              modelId: current.modelId,
+              label: `${current.lane}:${current.modelId}`,
+              available: true,
+            },
+          ];
+        },
+        resolveTarget: async ({ lane, model, current }) => {
+          const fallback = current ?? this.currentSwarmTarget();
+          const ready = this.options.agentLanes ?? [];
+          const active = this.targets.get(this.manager.activeKey!);
+          const spec =
+            lane && model
+              ? lane.includes(":")
+                ? lane
+                : `${lane}:${model}`
+              : lane
+                ? lane
+                : model
+                  ? `${fallback.lane}:${model}`
+                  : `${fallback.lane}:${fallback.modelId}`;
+          const resolved = resolveReadyTarget(spec, { active, ready });
+          const finalTarget =
+            resolved.kind === "ollama" ? await findOllamaModel(resolved) : resolved;
+          return { lane: finalTarget.kind, modelId: finalTarget.modelId };
+        },
+        spawnWorker: async (launch) => {
+          const agentView = await this.agents.start(
+            {
+              id:
+                launch.member.addedBy === COORDINATOR_NAME
+                  ? MAIN_AGENT_ID
+                  : this.resolveActorAgentId(launch.member.addedBy),
+              depth: 0,
+            },
+            {
+              description: `swarm:${launch.member.name}`,
+              prompt: launch.prompt,
+              lane: launch.target.lane.includes(":")
+                ? launch.target.lane
+                : `${launch.target.lane}:${launch.target.modelId}`,
+              projectRoot: launch.projectRoot,
+              ...(launch.sessionId ? { sessionId: launch.sessionId } : {}),
+            },
+          );
+          const agentId = agentView.id;
+          const wrapFinished = () =>
+            this.agents.wait(SWARM_WATCHER_SEAT, [agentId]).then(() => undefined);
+          const handle: SwarmWorkerHandle = {
+            agentId,
+            sessionId: agentView.sessionId,
+            finished: wrapFinished(),
+            abort: async () => {
+              await this.agents.stop(agentId);
+            },
+            wake: async (message, target) => {
+              const agentTarget = target
+                ? {
+                    lane: target.lane.includes(":")
+                      ? target.lane
+                      : `${target.lane}:${target.modelId}`,
+                    modelId: target.modelId,
+                  }
+                : undefined;
+              await this.agents.wake(agentId, message, {
+                source: "swarm-board",
+                title: `Swarm update for ${launch.member.name}`,
+                projectRoot: launch.member.worktree?.path ?? this.store.projectRoot,
+                ...(agentTarget ? { target: agentTarget } : {}),
+              });
+              handle.finished = wrapFinished();
+            },
+            switchTarget: async (target) => {
+              await this.agents.switchTarget(agentId, {
+                lane: target.lane.includes(":")
+                  ? target.lane
+                  : `${target.lane}:${target.modelId}`,
+                modelId: target.modelId,
+              });
+            },
+            park: () => this.agents.park(agentId),
+            unpark: () => this.agents.unpark(agentId),
+          };
+          return handle;
+        },
+        onSwitchCoordinator: async (target, notice) => {
+          const key = this.ensureRegistered({
+            kind: target.lane as LaneKind,
+            modelId: target.modelId,
+          });
+          await this.manager.activate(key);
+          this.print(style(this.screen.caps, "muted", `[swarm] ${notice}`));
+        },
+        onWakeCoordinator: (messages) => {
+          const lines = messages
+            .map((m) => `#${m.seq} [${m.channel}] ${m.agent}: ${m.text}`)
+            .join("\n");
+          this.runtime.notices.post({
+            source: "swarm-board",
+            title: `Swarm board update (${messages.length})`,
+            text: `[Swarm board update]\n${lines}`,
+          });
+        },
+        onNotice: (notice) => this.notify(notice),
+      });
+    }
+    const existingTitle = this.swarmManager.status().title;
+    const nextTitle =
+      options.title && (!this.swarmManager.isActive() || existingTitle === "Swarm")
+        ? options.title
+        : undefined;
+    if (!this.swarmManager.isActive() || nextTitle !== undefined) {
+      this.swarmManager.activate({
+        coordinatorTarget,
+        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+      });
+    }
+    this.runtime.setSwarmTools(
+      createSwarmTools({
+        manager: this.swarmManager,
+        memberName: COORDINATOR_NAME,
+        permissions: this.permissions,
+      }),
+    );
+    return this.swarmManager;
+  }
+
   private printPlanState(state: PlanModeState): void {
     if (state.active) {
       this.print(
@@ -3303,6 +3624,7 @@ export class ReplSession {
     let stopReason = "error";
     let elapsedMs = 0;
     const turnStartedAt = this.clock.now();
+    if (this.swarmManager?.isActive()) this.swarmManager.setCoordinatorState("working");
     try {
       await this.withTurn(async (signal, view) => {
         for await (const event of this.runLaneTurn(effectiveInput, signal)) {
@@ -3328,6 +3650,9 @@ export class ReplSession {
     } finally {
       this.isSteerable = false;
       if (!isFinished) this.planned = [];
+      if (this.swarmManager?.isActive() && !this.isClosing) {
+        this.swarmManager.setCoordinatorState("waiting");
+      }
     }
     await this.options.hooks?.runEvent("onTurnEnd", {
       agentId: MAIN_AGENT_ID,
@@ -4339,6 +4664,7 @@ export async function runRepl(
     onShortcut: (key) => {
       if (key === BACKGROUND_KEY) session?.moveToBackground();
       if (key === WATCH_KEY) void session?.watchAgents();
+      if (key === SWARM_BOARD_KEY) void session?.watchSwarmBoard();
     },
     suggest,
     history: isInteractive ? openHistory({ filePath: defaultHistoryPath(homeDir) }) : undefined,
@@ -4350,6 +4676,8 @@ export async function runRepl(
       models: [...new Set([...Object.values(DEFAULT_MODELS), ...Object.keys(loadPricingTable().models)])],
       artifactRefs: () => session?.artifactRefs ?? [],
       branchIds: () => session?.branchIds ?? [],
+      swarmWorkers: () => session?.swarmWorkerNames ?? [],
+      swarmChannels: () => session?.swarmChannelNames ?? [],
       paths: createPathLister(projectRoot),
       sessionIds: () => listSessions({ projectRoot, baseDir }).map(({ sessionId }) => sessionId),
     }),
