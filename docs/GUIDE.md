@@ -41,6 +41,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/remember [--kind decision\|rule\|fact\|pitfall] [--tag <t>] <text>` | Save a structured project memory outside the repo (`memories.json`, mode `0600`) |
 | `/memory [list \| search <words> \| remove <id> \| audit \| clear]` | List, search, remove, clear, or audit project memories and `AGENTS.md`/`CLAUDE.md`/`MEMORY.md` references |
 | `/stats` | Show cache hit rate, cost, tokens, lane warmth and [what is left of your limits](#when-a-limit-is-reached); `/cost` does the same |
+| `/analytics [--all] [--days <n>]` | Show cross-session cost, estimated cache reuse savings, output offloading savings, branch exits, model/tool breakdowns and recent daily activity |
 | `/context` | Show what fills the context: instructions, tools, skills, messages, answers and tool results, with the largest results |
 | `/permissions` | Show or change the mode and this project's saved approvals |
 | `/tasks [<id> \| stop <id\|all>]` | Show agents and background commands, or stop them |
@@ -64,9 +65,11 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 - `/model` changes the model at once and sends nothing. Your next message carries the summary, or for a model that was here before, what changed since. If the new model does not answer, `mh` names the command that goes back. After an interrupted or failed turn, `/model` starts the new model right away so that it can continue the work.
 - Tab completes commands, lanes, models, session ids, branch ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
-- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/swarm board`, `/swarm status`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/diff`, `/memory`, `/memory list`, `/memory search`, `/memory audit`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
+- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/swarm board`, `/swarm status`, `/permissions`, `/stats`, `/analytics`, `/context`, `/tree`, `/unfold`, `/diff`, `/memory`, `/memory list`, `/memory search`, `/memory audit`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
 - Ctrl-T opens the [agent window](#the-agent-window). Alt-S opens the live Swarm Board when a swarm is active, and Ctrl-T / Alt-S toggle seamlessly between both windows. Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
+
+From a shell, `mh analytics [--all] [--days <n>] [--json] [--dir <workspace>]` prints the same cross-session report (or JSON) without starting a session. Use `--all` to aggregate across all project folders under `~/.memoryharness/projects/` and `--days <n>` to limit to sessions active in the last `n` days. Cache dollar savings and offloaded token counts are labeled as estimates.
 
 ### Say it in plain words
 
