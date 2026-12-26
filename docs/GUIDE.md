@@ -30,6 +30,8 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/discard [reason]` | Drop a paused branch and record why; files stay as they are |
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
 | `/unfold [ref] [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
+| `/diff [branchId]` | Show the workspace diff of a branch |
+| `/restore [branchId] [--force]` | Revert workspace file changes made during a branch |
 | `/model [lane\|model] [--fresh\|--resume]` | Hand the session to another model; without a name it opens a menu of the models your accounts can use. `/switch` does the same |
 | `/effort [level]` | Show or change the model's reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level it opens a menu |
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working; [more](#borrow-a-model) |
@@ -55,9 +57,9 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 
 - To pick a lane and a model together, write `<lane>:<model>`, for example `/model anthropic:claude-opus-5-6`. `mh` shows the estimated cost and asks first when a switch would send more than 10,000 tokens.
 - `/model` changes the model at once and sends nothing. Your next message carries the summary, or for a model that was here before, what changed since. If the new model does not answer, `mh` names the command that goes back. After an interrupted or failed turn, `/model` starts the new model right away so that it can continue the work.
-- Tab completes commands, lanes, models, session ids and refs. The up arrow recalls earlier prompts.
+- Tab completes commands, lanes, models, session ids, branch ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
-- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
+- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/diff`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
 - Ctrl-T opens the [agent window](#the-agent-window). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
