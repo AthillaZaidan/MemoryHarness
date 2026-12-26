@@ -165,9 +165,12 @@ export interface ArtifactStore {
   resolveSafePath(ref: string): string;
 }
 
+export type UnfoldMode = "literal" | "fts" | "regex";
+
 export interface UnfoldArgs {
   ref: string;
   pattern?: string;
+  mode?: UnfoldMode;
   startLine?: number;
   endLine?: number;
   charOffset?: number;
@@ -175,10 +178,11 @@ export interface UnfoldArgs {
 
 export interface UnfoldResult {
   ref: string;
-  view: ArtifactView;
+  view: ArtifactView | "multi";
   totalLines: number;
   totalChars: number;
   matched: boolean;
+  mode?: UnfoldMode;
   outline?: string;
   content: string;
   nextStartLine?: number;

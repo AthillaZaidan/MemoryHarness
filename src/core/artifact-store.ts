@@ -11,6 +11,7 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { ARTIFACT_INDEX_FILENAME, ArtifactIndex } from "./artifact-index.js";
 import type {
   ArtifactEntry,
   ArtifactKind,
@@ -549,6 +550,7 @@ export class FileArtifactStore implements ArtifactStore {
   private readonly store: SessionStore;
   private readonly viewCache: ArtifactViewCache;
   private readonly entries = new Map<string, ArtifactEntry>();
+  private index: ArtifactIndex | undefined;
   private readonly counters = new Map<"out" | "br" | "cap" | "ep", number>([
     ["out", 0],
     ["br", 0],
@@ -561,6 +563,26 @@ export class FileArtifactStore implements ArtifactStore {
     this.viewCache = viewCache;
     this.ensureDirectories();
     this.loadFromLedger();
+  }
+
+  get sessionDir(): string {
+    return this.store.sessionDir;
+  }
+
+  getIndex(): ArtifactIndex {
+    if (this.index === undefined) {
+      this.index = new ArtifactIndex({
+        dbPath: resolve(this.store.sessionDir, ARTIFACT_INDEX_FILENAME),
+      });
+    }
+    return this.index;
+  }
+
+  closeIndex(): void {
+    if (this.index !== undefined) {
+      this.index.close();
+      this.index = undefined;
+    }
   }
 
   private ensureDirectories(): void {
