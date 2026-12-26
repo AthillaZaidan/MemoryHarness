@@ -38,6 +38,8 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working; [more](#borrow-a-model) |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/compact [focus]` | Summarise the conversation and start a new context from it |
+| `/remember [--kind decision\|rule\|fact\|pitfall] [--tag <t>] <text>` | Save a structured project memory outside the repo (`memories.json`, mode `0600`) |
+| `/memory [list \| search <words> \| remove <id> \| audit \| clear]` | List, search, remove, clear, or audit project memories and `AGENTS.md`/`CLAUDE.md`/`MEMORY.md` references |
 | `/stats` | Show cache hit rate, cost, tokens, lane warmth and [what is left of your limits](#when-a-limit-is-reached); `/cost` does the same |
 | `/context` | Show what fills the context: instructions, tools, skills, messages, answers and tool results, with the largest results |
 | `/permissions` | Show or change the mode and this project's saved approvals |
@@ -62,7 +64,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 - `/model` changes the model at once and sends nothing. Your next message carries the summary, or for a model that was here before, what changed since. If the new model does not answer, `mh` names the command that goes back. After an interrupted or failed turn, `/model` starts the new model right away so that it can continue the work.
 - Tab completes commands, lanes, models, session ids, branch ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
-- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/swarm board`, `/swarm status`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/diff`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
+- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/swarm board`, `/swarm status`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/diff`, `/memory`, `/memory list`, `/memory search`, `/memory audit`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
 - Ctrl-T opens the [agent window](#the-agent-window). Alt-S opens the live Swarm Board when a swarm is active, and Ctrl-T / Alt-S toggle seamlessly between both windows. Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
@@ -352,6 +354,15 @@ On workspaces with source files, `mh` builds an incremental polyglot code map ou
 - **Smart `read_file`:** Recognized source files over 350 lines (with 3+ symbols) automatically return an `OUTLINE ONLY` view plus the first 30 lines verbatim. Pass `startLine`/`endLine` or `full: true` to read bodies verbatim, or `outline: true` to request an outline of any supported file.
 
 Disable it for a run with `--no-code-map`, or set `"codeMap": false` in `.memoryharness.json` or `~/.memoryharness/config.json`.
+
+### Project memory and stale-docs audit
+
+Store durable, structured project notes outside the repository (`~/.memoryharness/projects/<hash>/memories.json`, mode `0600`, max 200 entries) and verify that docs and memories have not drifted from the codebase:
+
+- `/remember [--kind decision|rule|fact|pitfall] [--tag <t>] <text>` saves an entry with an assigned `mem_N` ID and automatically extracts explicit workspace file paths from `<text>`.
+- `/memory` (or `/memory list`), `/memory search <words>`, `/memory remove <id>`, and `/memory clear` inspect and manage saved entries.
+- `/memory audit` scans `AGENTS.md`, `CLAUDE.md`, and `MEMORY.md` (walking from the git root to the workspace) plus saved memories for missing file paths and, with the code map enabled, stale `path:Symbol` or backticked symbol references. URLs, glob wildcards, and placeholders such as `<path>` or `foo/...` are ignored.
+- When at least one memory exists, a compact frozen `<project_memory>` block (at most 1,200 UTF-8 bytes) is included at session start for KV-cache stability. When no memories are saved, zero bytes are added to the prompt.
 
 ## Skills
 
