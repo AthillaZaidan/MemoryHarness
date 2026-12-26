@@ -21,6 +21,8 @@ Usage:
   mh plugins [trust]           List plugins, or approve the ones in this repository
   mh doctor                    Check the runtime, configuration, and model access
   mh bench [--scenarios S1,S2] [--arms A,B1,B2,B3] [--no-conformance] [--json]
+  mh bench --live --lane <lane> [--model <id>] [--samples <n>]
+           [--max-spend-usd <n>] [--scenarios S1,S2] [--arms A,B3] [--json]
   mh behavior --lane <lane> [--model <id>] [--cases undo,cost] [--samples <n>]
               [--max-spend-usd <n>] [--json]
                                Ask a real model and check which tools it picks
@@ -70,10 +72,15 @@ MCP actions:
   --sse               With add: use the older SSE transport
 
 Bench options:
-  --scenarios <list>  Scenarios to run, S1 to S6 (default: all)
-  --arms <list>       Arms to compare: A, B1, B2, B3 (default: all)
-  --no-conformance    Skip the conformance checks
-  --json              Print the report as JSON instead of Markdown
+  --scenarios <list>   Scenarios to run, S1 to S6 (default: all)
+  --arms <list>        Arms to compare: A, B1, B2, B3 (default: all)
+  --no-conformance     Skip the conformance checks (offline only)
+  --live               Run live scenarios against a real model and calibrate cache sim
+  --lane <lane>        With --live: lane to run against
+  --model <id>         With --live: model id for the lane
+  --samples <n>        With --live: runs per scenario/arm (default: 1)
+  --max-spend-usd <n>  With --live: required on API-key lanes; stop before exceeding cap
+  --json               Print the report as JSON instead of Markdown
 
 API lanes read ANTHROPIC_API_KEY, GEMINI_API_KEY or GOOGLE_API_KEY, and
 OPENAI_API_KEY, or a key saved with mh login. Set OPENAI_BASE_URL to use another OpenAI-compatible server, and
@@ -129,6 +136,11 @@ const BENCH_OPTIONS = {
   scenarios: { type: "string" },
   arms: { type: "string" },
   "no-conformance": { type: "boolean" },
+  live: { type: "boolean" },
+  lane: { type: "string" },
+  model: { type: "string" },
+  samples: { type: "string" },
+  "max-spend-usd": { type: "string" },
   json: { type: "boolean" },
 } as const;
 
@@ -179,6 +191,11 @@ export type CliCommand =
       arms?: string;
       includeConformance: boolean;
       json: boolean;
+      live?: boolean;
+      lane?: string;
+      modelId?: string;
+      samples?: number;
+      maxSpendUsd?: number;
     }
   | {
       command: "behavior";
@@ -284,10 +301,22 @@ function parseBehaviorArgs(args: string[]): CliCommand {
   };
 }
 
-export function parseCliArgs(argv: readonly string[]): CliCommand {
-  if (argv[0] === "bench") {
-    const values = parseOptions(argv.slice(1), BENCH_OPTIONS);
-    if (values.help) return { command: "help" };
+function readPositiveInteger(option: string, value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (Number.isInteger(number) && number >= 1) return number;
+  throw new CliUsageError(`--${option} needs a positive integer`);
+}
+
+function parseBenchArgs(args: string[]): CliCommand {
+  const values = parseOptions(args, BENCH_OPTIONS);
+  if (values.help) return { command: "help" };
+  if (!values.live) {
+    for (const flag of ["lane", "model", "samples", "max-spend-usd"] as const) {
+      if (values[flag] !== undefined) {
+        throw new CliUsageError(`--${flag} requires --live`);
+      }
+    }
     return {
       command: "bench",
       scenarios: values.scenarios,
@@ -296,6 +325,30 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
       json: values.json ?? false,
     };
   }
+  if (!values.lane) {
+    throw new CliUsageError("mh bench --live needs --lane, because it sends prompts to a real model");
+  }
+  const samples = readPositiveInteger("samples", values.samples) ?? 1;
+  const maxSpendUsd = readPositive("max-spend-usd", values["max-spend-usd"]);
+  if (!values.lane.endsWith("-cli") && maxSpendUsd === undefined) {
+    throw new CliUsageError(`mh bench --live on ${values.lane} needs --max-spend-usd`);
+  }
+  return {
+    command: "bench",
+    scenarios: values.scenarios,
+    arms: values.arms,
+    includeConformance: !values["no-conformance"],
+    json: values.json ?? false,
+    live: true,
+    lane: values.lane,
+    ...(values.model !== undefined ? { modelId: values.model } : {}),
+    samples,
+    ...(maxSpendUsd !== undefined ? { maxSpendUsd } : {}),
+  };
+}
+
+export function parseCliArgs(argv: readonly string[]): CliCommand {
+  if (argv[0] === "bench") return parseBenchArgs(argv.slice(1));
   const first = argv[0];
   if (first === "behavior") return parseBehaviorArgs(argv.slice(1));
   if (first === "mcp") return parseMcpArgs(argv.slice(1));
@@ -396,8 +449,7 @@ async function runBench(
   options: Extract<CliCommand, { command: "bench" }>,
   output: NodeJS.WritableStream,
 ): Promise<number> {
-  const { parseList } = await import("./repl.js");
-  const { formatEvalReportMarkdown, runEvalSuite, SCENARIO_IDS } = await import("../eval/runner.js");
+  const { isLaneKind, LANE_KINDS, parseList } = await import("./repl.js");
   const { EVAL_ARMS } = await import("../eval/harness.js");
   const pick = <T extends string>(option: "scenarios" | "arms", known: readonly T[]) =>
     chooseFrom(option, options[option] === undefined ? undefined : parseList(options[option]), known);
@@ -405,6 +457,34 @@ async function runBench(
   const onInterrupt = (): void => interrupted.abort();
   process.once("SIGINT", onInterrupt);
   try {
+    if (options.live) {
+      const {
+        formatLiveEvalReportJson,
+        formatLiveEvalReportMarkdown,
+        LIVE_SCENARIO_IDS,
+        runLiveEvalSuite,
+      } = await import("../eval/live-runner.js");
+      if (!options.lane || !isLaneKind(options.lane)) {
+        throw new CliUsageError(
+          `Unknown lane "${options.lane ?? ""}". Use ${LANE_KINDS.join(", ")}.`,
+        );
+      }
+      const report = await runLiveEvalSuite({
+        lane: options.lane,
+        model: options.modelId,
+        scenarios: pick<ScenarioId>("scenarios", LIVE_SCENARIO_IDS),
+        arms: pick<EvalArm>("arms", EVAL_ARMS),
+        samples: options.samples,
+        maxSpendUsd: options.maxSpendUsd,
+        signal: interrupted.signal,
+      });
+      output.write(
+        options.json ? formatLiveEvalReportJson(report) : formatLiveEvalReportMarkdown(report),
+      );
+      if (report.aborted || interrupted.signal.aborted) return 130;
+      return report.passed ? 0 : 1;
+    }
+    const { formatEvalReportMarkdown, runEvalSuite, SCENARIO_IDS } = await import("../eval/runner.js");
     const report = await runEvalSuite({
       scenarios: pick<ScenarioId>("scenarios", SCENARIO_IDS),
       arms: pick<EvalArm>("arms", EVAL_ARMS),
