@@ -342,6 +342,17 @@ With the `execute` tool the model writes a short JavaScript program that calls i
 
 The script runs in a separate `node` process without access to files or programs of its own. It reaches the outside only through tools, and every call follows your permission rules. This needs Node on your `PATH`.
 
+## Fast navigation
+
+On workspaces with source files, `mh` builds an incremental polyglot code map outside the repository (`~/.memoryharness/projects/<hash>/code-map.sqlite` and `nav-memory.json`, mode `0600`):
+
+- **Turn-1 `<repo_map>`:** A compact summary of key files, exported symbols with `L<start>-L<end>` ranges, git co-change clusters, and up to 4 recent session entries. It is built once at session open and frozen for KV-cache prefix stability.
+- **Worker `<starting_map>`:** Fresh subagents and non-forked `/swarm` workers automatically receive a brief-scoped map of relevant symbols and 1-hop import/co-change neighbors.
+- **`code_map` tool:** Read-only search (`query`, `path`, `kind`, `limit`) backed by SQLite FTS5 with live invalidation after every `edit_file`.
+- **Smart `read_file`:** Recognized source files over 350 lines (with 3+ symbols) automatically return an `OUTLINE ONLY` view plus the first 30 lines verbatim. Pass `startLine`/`endLine` or `full: true` to read bodies verbatim, or `outline: true` to request an outline of any supported file.
+
+Disable it for a run with `--no-code-map`, or set `"codeMap": false` in `.memoryharness.json` or `~/.memoryharness/config.json`.
+
 ## Skills
 
 A skill is a folder with a `SKILL.md` that explains how to do one kind of task. `mh` reads them from `skills/` under `.memoryharness/`, `.agents/` and `.claude/`, in the project and in your home directory, so skills from other tools work unchanged.

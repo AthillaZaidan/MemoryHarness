@@ -160,6 +160,7 @@ To keep everything still, use `--no-motion`, `"motion": false` in the configurat
 | Web search and page reading | [Web](docs/GUIDE.md#web-search-and-pages) |
 | Questions with choices from the model | [Questions](docs/GUIDE.md#questions-from-the-model) |
 | Many tool calls in one script | [Code Mode](docs/GUIDE.md#code-mode) |
+| Fast cold-start navigation (`<repo_map>`, `code_map`, smart `read_file` auto-outline) | [Fast navigation](docs/GUIDE.md#fast-navigation) |
 | Skills and custom slash commands, also from `.claude/` | [Skills](docs/GUIDE.md#skills), [commands](docs/GUIDE.md#custom-commands) |
 | Local and remote MCP servers, with OAuth | [MCP servers](docs/GUIDE.md#mcp-servers) |
 | Plugins with tools, commands and hooks | [Plugins](docs/GUIDE.md#plugins) |
@@ -226,7 +227,8 @@ Defaults come from `~/.memoryharness/config.json`, then `.memoryharness.json` in
   "effort": "medium",
   "contextBudgetTokens": 1000000,
   "theme": "auto",
-  "motion": true
+  "motion": true,
+  "codeMap": true
 }
 ```
 
