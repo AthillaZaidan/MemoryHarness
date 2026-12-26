@@ -63,6 +63,12 @@ import {
   type SessionStore,
   type ToolCall,
 } from "../core/types.js";
+import {
+  inspectBranchDiff,
+  listBranches,
+  previewBranchRestore,
+  restoreBranch,
+} from "../core/branch-restore.js";
 import { executeUnfold } from "../core/unfold.js";
 import {
   isUnfinished,
@@ -131,6 +137,7 @@ import { formatAge, listSessions, renderSessionList, type SessionSummary } from 
 import { detectTermCaps, isRich, style, type TermCaps, type TermStream, type Theme } from "./ui/caps.js";
 import { describeToolCall, renderBranchEvent, renderToolResult, renderToolStart } from "./ui/cards.js";
 import { renderContextView } from "./ui/context-view.js";
+import { renderDiff } from "./ui/diff-view.js";
 import { renderFooter, type FooterState } from "./ui/footer.js";
 import { pickFromMenu, type MenuItem } from "./menu.js";
 import { listModels, type ModelChoice } from "./models.js";
@@ -1077,6 +1084,10 @@ export class ReplSession {
     return this.services.artifacts.list().map(({ ref }) => ref);
   }
 
+  get branchIds(): string[] {
+    return listBranches(this.store).map(({ branchId }) => branchId);
+  }
+
   get prompt(): string {
     const lane = this.activeLane;
     const branch = lane instanceof ApiLane ? lane.activeBranch : null;
@@ -1898,6 +1909,21 @@ export class ReplSession {
         usage: "/unfold <ref> [query]",
         summary: "Read or search a stored artifact (out_N, br_N, cap_N, ep_N)",
         run: (rest) => this.unfold(rest),
+      },
+      {
+        name: "diff",
+        isInstant: true,
+        group: "Context",
+        usage: "/diff [branchId]",
+        summary: "Show the workspace diff of a branch",
+        run: (rest) => this.showBranchDiff(rest),
+      },
+      {
+        name: "restore",
+        group: "Context",
+        usage: "/restore [branchId] [--force]",
+        summary: "Revert workspace file changes made during a branch",
+        run: (rest) => this.restoreBranchChanges(rest),
       },
       {
         name: "model",
@@ -3313,6 +3339,135 @@ export class ReplSession {
     }
   }
 
+  private async showBranchDiff(rest: string): Promise<void> {
+    let branchId = rest.trim();
+    if (!branchId) {
+      if (!this.isInteractive) throw new Error("Usage: /diff <branchId>");
+      const branches = listBranches(this.store);
+      if (branches.length === 0) {
+        this.print("No branches recorded in this session yet.");
+        return;
+      }
+      const chosen = await this.pick(
+        "Branch diffs",
+        branches.map((branch) => ({
+          value: branch.branchId,
+          label: `${branch.branchId} [${branch.exit ?? branch.status}]`,
+          detail: `${sanitizeLine(branch.goal)} (${branch.changedFilesSummary})`,
+        })),
+      );
+      if (chosen === undefined) return;
+      branchId = chosen;
+    }
+
+    const info = await inspectBranchDiff(
+      this.store,
+      this.services.snapshots,
+      this.services.artifacts,
+      branchId,
+    );
+    const { caps } = this.screen;
+    const title = `${info.branchId} (${info.exit ?? info.status}) · ${sanitizeLine(info.goal)}`;
+    if (!info.unifiedDiff.trim()) {
+      this.print(style(caps, "bold", title));
+      this.print(
+        info.status === "open"
+          ? "Branch is still open; no exit snapshot has been recorded yet."
+          : "No file changes recorded.",
+      );
+      return;
+    }
+    this.print(renderDiff(info.unifiedDiff, { caps, title, maxLines: 200 }));
+    const meta = [
+      `source: ${info.source}${info.diffArtifactRef ? ` (${info.diffArtifactRef})` : ""}`,
+      ...(info.unknownChanges ? ["some file changes were unknown"] : []),
+    ];
+    this.print(style(caps, "muted", meta.join(" · ")));
+    if (info.source === "artifact" && info.caveats[0]?.includes("unavailable")) {
+      this.print(style(caps, "warning", info.caveats[0]));
+    }
+  }
+
+  private async restoreBranchChanges(rest: string): Promise<void> {
+    const usage = "Usage: /restore [branchId] [--force]";
+    const tokens = rest.trim().split(/\s+/).filter(Boolean);
+    let force = false;
+    const positional: string[] = [];
+    for (const token of tokens) {
+      if (token === "--force") {
+        force = true;
+      } else if (token.startsWith("--")) {
+        throw new Error(`Unknown option "${token}". ${usage}`);
+      } else {
+        positional.push(token);
+      }
+    }
+    if (positional.length > 1) throw new Error(usage);
+
+    let branchId = positional[0];
+    if (!branchId) {
+      if (!this.isInteractive) throw new Error("Usage: /restore <branchId> [--force]");
+      const closed = listBranches(this.store).filter((branch) => branch.status === "closed");
+      if (closed.length === 0) {
+        this.print("No closed branches to restore.");
+        return;
+      }
+      const chosen = await this.pick(
+        "Restore branch files",
+        closed.map((branch) => ({
+          value: branch.branchId,
+          label: `${branch.branchId} [${branch.exit}]`,
+          detail: `${sanitizeLine(branch.goal)} (${branch.changedFilesSummary})`,
+        })),
+      );
+      if (chosen === undefined) return;
+      branchId = chosen;
+    }
+
+    const preview = await previewBranchRestore(this.store, this.services.snapshots, branchId);
+    const { caps } = this.screen;
+    if (preview.files.length === 0) {
+      this.print(`No file changes to revert for ${branchId}.`);
+      return;
+    }
+    this.print(
+      `Restore ${branchId} (${preview.branch.exit}): reverting ${plural(preview.files.length, "file")} to ${preview.branch.entrySnapshotId}`,
+    );
+    for (const file of preview.files) {
+      this.print(`  ${sanitizeLine(file)}`);
+    }
+    if (force) {
+      this.print(style(caps, "warning", "Force mode: post-branch edits to these files will be overwritten."));
+    }
+
+    const decision = await this.permissions.check({
+      toolName: "restore",
+      target: `${branchId} (${preview.files.join(", ")})`,
+      reason: force
+        ? `Force-revert ${plural(preview.files.length, "file")} from ${branchId} (overwrites post-branch edits)`
+        : `Revert ${plural(preview.files.length, "file")} changed during ${branchId}`,
+      args: { branchId, force, files: preview.files },
+      access: "write",
+      subjects: preview.files,
+      grantScope: `restore:${branchId}`,
+    });
+    if (decision === "deny") {
+      this.print("Restore cancelled (permission denied).");
+      return;
+    }
+
+    const result = await restoreBranch(this.store, this.services.snapshots, branchId, { force });
+    if (result.restored.length > 0) {
+      this.print(`Restored ${plural(result.restored.length, "file")}: ${result.restored.map(sanitizeLine).join(", ")}`);
+    }
+    for (const { path: name, reason } of result.skipped) {
+      this.print(style(caps, "warning", `Left ${sanitizeLine(name)} alone because ${reason}.`));
+    }
+    if (result.hasUnknownChanges) {
+      this.print(style(caps, "warning", "Some file changes during this branch were not tracked."));
+    }
+  }
+
   private async prepareTransfer(
     name: string,
     mode: SwitchMode,
@@ -4056,6 +4211,7 @@ export async function runRepl(
       lanes: LANE_KINDS,
       models: [...new Set([...Object.values(DEFAULT_MODELS), ...Object.keys(loadPricingTable().models)])],
       artifactRefs: () => session?.artifactRefs ?? [],
+      branchIds: () => session?.branchIds ?? [],
       paths: createPathLister(projectRoot),
       sessionIds: () => listSessions({ projectRoot, baseDir }).map(({ sessionId }) => sessionId),
     }),

@@ -5,6 +5,7 @@ export interface CompletionSources {
   lanes?: readonly string[];
   models?: readonly string[];
   artifactRefs?: () => readonly string[];
+  branchIds?: () => readonly string[];
   sessionIds?: () => readonly string[];
   paths?: (fragment: string) => readonly string[];
 }
@@ -15,7 +16,9 @@ const LANE_COMMANDS: ReadonlySet<string> = new Set(["/model", "/switch", "/borro
 const EFFORT_COMMANDS: ReadonlySet<string> = new Set(["/effort"]);
 const PLAN_COMMANDS: ReadonlySet<string> = new Set(["/plan"]);
 const PLAN_SUBCOMMANDS = ["on", "off", "status"] as const;
-const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold", "/diff"]);
+const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold"]);
+const DIFF_COMMANDS: ReadonlySet<string> = new Set(["/diff"]);
+const RESTORE_COMMANDS: ReadonlySet<string> = new Set(["/restore"]);
 const SESSION_COMMANDS: ReadonlySet<string> = new Set(["/resume", "/session", "/sessions"]);
 const REF_FRAGMENT = /^(?:out|br|cap|ep)_/;
 
@@ -28,7 +31,7 @@ function candidatesFor(
   fragment: string,
   sources: CompletionSources,
 ): readonly string[] {
-  const { lanes = [], models = [], artifactRefs, sessionIds } = sources;
+  const { lanes = [], models = [], artifactRefs, branchIds, sessionIds } = sources;
   const command = words[0];
   if (command === undefined) {
     return fragment.startsWith("/") ? sources.commands.map((name) => `${withSlash(name)} `) : [];
@@ -42,9 +45,17 @@ function candidatesFor(
     if (model !== undefined) return models.map((name) => `${lane}:${name}`);
     return [...lanes, ...models];
   }
+  if (RESTORE_COMMANDS.has(command)) {
+    if (fragment.startsWith("--")) return ["--force"];
+    if (isFirstArgument) return branchIds?.() ?? [];
+    return [];
+  }
   if (EFFORT_COMMANDS.has(command) && isFirstArgument) return EFFORTS;
   if (PLAN_COMMANDS.has(command) && isFirstArgument) return PLAN_SUBCOMMANDS;
   if (SESSION_COMMANDS.has(command) && isFirstArgument) return sessionIds?.() ?? [];
+  if (DIFF_COMMANDS.has(command) && isFirstArgument) {
+    return [...(branchIds?.() ?? []), ...(artifactRefs?.() ?? [])];
+  }
   if (REF_COMMANDS.has(command) && isFirstArgument) return artifactRefs?.() ?? [];
   return REF_FRAGMENT.test(fragment) ? (artifactRefs?.() ?? []) : [];
 }
