@@ -25,6 +25,13 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import {
+  AUTO_OUTLINE_MIN_LINES,
+  detectOutlineLanguage,
+  extractFileOutline,
+  formatFileOutline,
+  shouldAutoOutline,
+} from "../core/file-outline.js";
 import { sniffMediaType, type RawMedia } from "../core/media-store.js";
 import {
   assertWithinWorkspace,
@@ -108,6 +115,8 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
         startLine: count("First line, from 1."),
         endLine: count("Last line, inclusive."),
         pages: text('PDF pages, such as "3" or "1-5".'),
+        outline: { type: "boolean" },
+        full: { type: "boolean" },
       },
       ["path"],
     ),
@@ -283,6 +292,8 @@ export interface CodingToolsOptions {
   beforeEdit?: (relPath: string) => Promise<void> | void;
   afterEdit?: (relPath: string) => Promise<void> | void;
   afterShell?: (command: string, exitCode: number | undefined) => void;
+  autoOutline?: boolean;
+  onFileModified?: (relPath: string) => Promise<void> | void;
 }
 
 class ToolInputError extends Error {}
@@ -1146,8 +1157,41 @@ export class CodingTools {
       };
     }
     const content = bytes.toString("utf8");
+    const outline = optionalFlag(args, "outline");
+    const full = optionalFlag(args, "full");
+    if (outline) {
+      const extracted = extractFileOutline(target, content);
+      const rawText = extracted
+        ? formatFileOutline({ relPath: target, content, outline: extracted, mode: "explicit" })
+        : `[outline | ${target}] Outline is not supported for this file type. Use read_file with startLine and endLine (or full: true).`;
+      return { rawText, isError: false, path: target, startLine: 1 };
+    }
     const lines = content.split("\n");
     if (lines.at(-1) === "") lines.pop();
+    if (
+      this.options.autoOutline &&
+      startLine === undefined &&
+      endLine === undefined &&
+      !full &&
+      lines.length > AUTO_OUTLINE_MIN_LINES &&
+      detectOutlineLanguage(target) !== undefined
+    ) {
+      const extracted = extractFileOutline(target, content);
+      if (extracted && shouldAutoOutline(target, content, extracted)) {
+        return {
+          rawText: formatFileOutline({
+            relPath: target,
+            content,
+            outline: extracted,
+            mode: "auto",
+            headLines: 30,
+          }),
+          isError: false,
+          path: target,
+          startLine: 1,
+        };
+      }
+    }
     const first = startLine ?? 1;
     if (startLine !== undefined && first > lines.length) {
       throw new ToolInputError(`startLine ${first} is past the end (${lines.length} lines)`);
@@ -1223,6 +1267,13 @@ export class CodingTools {
       await writeSynced(resolved, plan.after);
     }
     await this.options.afterEdit?.(relative);
+    if (this.options.onFileModified) {
+      try {
+        await this.options.onFileModified(relative);
+      } catch {
+        // Live code-map invalidation is best-effort and must never fail an edit.
+      }
+    }
     const summary = plan.exists
       ? `Edited ${target} (${plural(plan.edits.length, "replacement")})`
       : `Created ${target}`;

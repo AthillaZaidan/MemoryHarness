@@ -77,7 +77,11 @@ type ToolTuning = Pick<
 
 export type WorkspaceHooks = Pick<CodingToolsOptions, "beforeEdit" | "afterEdit" | "afterShell">;
 
-export interface LaneExtensions extends Pick<CodingToolsOptions, "startBackground" | "shellHandOff" | "readableRoots"> {
+export interface LaneExtensions
+  extends Pick<
+    CodingToolsOptions,
+    "startBackground" | "shellHandOff" | "readableRoots" | "autoOutline" | "onFileModified"
+  > {
   systemPrompt?: string | (() => string);
   extensions?: () => readonly HarnessTool[];
   isToolEnabled?: (name: string) => boolean;
@@ -339,6 +343,8 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     afterShell: (command, exitCode) => {
       for (const { afterShell } of hooks) afterShell?.(command, exitCode);
     },
+    autoOutline: options.autoOutline,
+    onFileModified: options.onFileModified,
   });
   const toolSet = new ToolSet({
     core: tools,
