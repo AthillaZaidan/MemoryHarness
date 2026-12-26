@@ -40,3 +40,32 @@ jobs:
       - run: bun run build
       - name: Start the build on Node
         run: node dist/cli/index.js --lane sim -p "hello"
+      - name: Build and smoke-test standalone binary
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          bun run build:binary
+          BIN_PATH="$(pwd)/dist/bin/mh"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          (cd "$TMP_DIR" && "$BIN_PATH" --version && "$BIN_PATH" --lane sim -p "hello")
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 26
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run build
+      - name: Verify CLI version and sim lane on Node
+        run: |
+          node dist/cli/index.js --version
+          node dist/cli/index.js --lane sim -p "hello"
+      - name: Run core cross-platform tests
+        run: bun test tests/build-binary.test.ts tests/pricing.test.ts tests/telemetry.test.ts tests/types.test.ts tests/exports.test.ts tests/cli.test.ts
