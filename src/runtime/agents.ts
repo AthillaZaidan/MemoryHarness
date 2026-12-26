@@ -128,6 +128,8 @@ export interface StartAgentOptions {
   lane?: string;
   isUserLed?: boolean;
   copy?: CopyMode;
+  projectRoot?: string;
+  sessionId?: string;
 }
 
 interface OpenSession<R extends AgentRuntime> {
@@ -138,6 +140,7 @@ interface OpenSession<R extends AgentRuntime> {
 
 interface AgentRun<R extends AgentRuntime> extends AgentView {
   ownerId: string;
+  target: AgentTarget;
   periods: AgentPeriod[];
   status: AgentStatus;
   startedAt: number;
@@ -155,6 +158,7 @@ interface AgentRun<R extends AgentRuntime> extends AgentView {
   home: AgentRun<R> | undefined;
   outer: AgentRun<R> | undefined;
   workCopy: WorkCopy | undefined;
+  projectRoot: string | undefined;
   folder: Promise<void>;
   copyState: "changing" | "saved" | "clean";
   brief: string | undefined;
@@ -193,6 +197,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   private readonly runs = new Map<string, AgentRun<R>>();
   private readonly waits = new Map<string, Set<string>>();
   private readonly idle = new Set<string>();
+  private readonly externalParked = new Set<string>();
   private readonly queue: QueuedRun<R>[] = [];
   private landing: Promise<unknown> = Promise.resolve();
   private nextNumber = 1;
@@ -269,7 +274,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const id = `ag_${this.nextNumber}`;
     this.nextNumber += 1;
     const controller = new AbortController();
-    const copy = definition.isReadOnly ? undefined : options.copy;
+    const copy = definition.isReadOnly || options.projectRoot ? undefined : options.copy;
     const outer = this.runs.get(seat.id)?.home;
     const run: AgentRun<R> = {
       id,
@@ -278,7 +283,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       description: options.description,
       definition: definition.name,
       target,
-      sessionId: `${store.sessionId}.${id}`,
+      sessionId: options.sessionId ?? `${store.sessionId}.${id}`,
       status: "running",
       startedAt: this.now(),
       periods: [],
@@ -297,6 +302,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       home: outer,
       outer,
       workCopy: undefined,
+      projectRoot: options.projectRoot,
       folder: Promise.resolve(),
       copyState: "changing",
       brief: options.prompt,
@@ -369,6 +375,56 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
 
   hurry(id: string, reason: Hurry): void {
     this.runs.get(id)?.session?.runtime.notices.hurry(reason);
+  }
+
+  park(id: string): void {
+    this.require(id);
+    this.externalParked.add(id);
+    this.startQueued();
+  }
+
+  unpark(id: string): void {
+    this.externalParked.delete(id);
+  }
+
+  async switchTarget(id: string, target: AgentTarget): Promise<AgentView> {
+    const run = this.require(id);
+    if (isUnfinished(run) && !this.externalParked.has(id)) {
+      throw new Error(`cannot switch target while ${id} is ${run.status}; wait until it is idle or parked`);
+    }
+    run.target = { lane: target.lane, modelId: target.modelId };
+    if (run.session && !isUnfinished(run)) {
+      await this.closeSession(run);
+    }
+    this.options.host.onChange?.(run);
+    return run;
+  }
+
+  async wake(
+    id: string,
+    message: string,
+    options: {
+      source?: string;
+      title?: string;
+      ownerId?: string;
+      isUserLed?: boolean;
+      projectRoot?: string;
+      target?: AgentTarget;
+    } = {},
+  ): Promise<AgentView> {
+    const run = this.require(id);
+    if (options.projectRoot !== undefined) run.projectRoot = options.projectRoot;
+    if (options.target !== undefined && !isUnfinished(run)) {
+      run.target = { lane: options.target.lane, modelId: options.target.modelId };
+    }
+    const source = options.source ?? MAIN_AGENT_ID;
+    const title = options.title ?? `Message from ${source}`;
+    const notice: BackgroundNotice = { source, title, text: message };
+    await this.deliver(run, notice, {
+      ownerId: options.ownerId ?? MAIN_AGENT_ID,
+      isUserLed: options.isUserLed ?? false,
+    });
+    return run;
   }
 
   async wait(
@@ -462,6 +518,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   }
 
   private isParked({ id }: AgentRun<R>): boolean {
+    if (this.externalParked.has(id)) return true;
     const isWaited = [...(this.waits.get(id) ?? [])].some((other) => isUnfinished(this.require(other)));
     return isWaited || (this.idle.has(id) && this.ownedBy(id).some(isUnfinished));
   }
@@ -509,6 +566,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
         home: outer,
         outer,
         workCopy: undefined,
+        projectRoot: undefined,
         folder: Promise.resolve(),
         copyState: "saved",
         brief,
@@ -727,7 +785,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       this.options.definitions.find(({ name }) => name === run.definition) ??
       this.requireDefinition("general");
     const store = FileSessionStore.open({
-      projectRoot: run.home?.workCopy?.workspace ?? parent.projectRoot,
+      projectRoot: run.projectRoot ?? run.home?.workCopy?.workspace ?? parent.projectRoot,
       stateRoot: parent.projectRoot,
       sessionId: run.sessionId,
       parentSessionId: parent.sessionId,
@@ -920,6 +978,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
   }
 
   private finish(run: AgentRun<R>, status: AgentOutcome): void {
+    this.externalParked.delete(run.id);
     run.status = status;
     run.endedAt = this.now();
     run.periods.at(-1)!.endedAt = run.endedAt;
