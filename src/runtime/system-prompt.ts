@@ -50,7 +50,7 @@ const TOOL_CHOICE: readonly Guidance[] = [
   },
   {
     tools: ["code_map"],
-    text: "Use <repo_map>, code_map, or read_file({ outline: true }) to jump straight to startLine..endLine; an outline omits bodies, so read the target lines before editing.",
+    text: "Check <starting_map> and <repo_map> first: when they give a file and Lstart-Lend, jump straight to read_file({ path, startLine, endLine }) instead of grepping or reading whole files. Use code_map to find other symbols before grep/glob. An outline omits bodies, so read the target lines before editing.",
   },
   {
     tools: ["edit_file"],
@@ -63,7 +63,7 @@ const TOOL_CHOICE: readonly Guidance[] = [
 ];
 
 const PARALLEL_CALLS =
-  "Make independent read-only calls in one step: read all the files that you need at once.";
+  "Batch independent read-only calls in one step, reading only the specific files or line ranges needed.";
 
 const SCALE_CHOICE: readonly Guidance[] = [
   {

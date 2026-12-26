@@ -23,7 +23,7 @@ export function createCodeMapTool({
     isConcurrencySafe: true,
     definition: {
       name: CODE_MAP_TOOL_NAME,
-      description: "Search symbols, line ranges, imports, and co-changes in the workspace index.",
+      description: "Fastest way to find symbols, line ranges, imports, and co-changes — prefer over grep/glob for code navigation.",
       inputSchema: objectSchema(
         {
           query: { type: "string" },

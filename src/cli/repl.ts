@@ -1333,13 +1333,24 @@ export class ReplSession {
     const input = (await this.expandSlash(prompt)) ?? (await this.readInput(prompt));
     if (!`${input.text}${suffix}`.trim()) return { stopReason: "end_turn", text: "" };
     this.navigation.notePrompt(input.typed ?? input.text);
+    const isFreshSession = !this.store
+      .getRecords()
+      .some((r) => r.kind === "turn_event" && r.type === "user");
+    const turn1Map = isFreshSession
+      ? await this.navigation.renderTurn1StartingMap(input.typed ?? input.text)
+      : "";
     const turn = new AbortController();
     const stop = (): void => turn.abort();
     if (signal?.aborted) stop();
     signal?.addEventListener("abort", stop, { once: true });
     this.turn = turn;
     this.busy = true;
-    let next: LaneTurnInput = { ...input, text: `${input.text}${suffix}` };
+    const baseText = `${input.text}${suffix}`;
+    let next: LaneTurnInput = {
+      ...input,
+      typed: input.typed ?? input.text,
+      text: turn1Map && !baseText.includes("<starting_map>") ? `${turn1Map}\n\n${baseText}` : baseText,
+    };
     try {
       for (;;) {
         const result = await this.runHeadlessTurn(next, turn.signal, onEvent);
@@ -3635,15 +3646,29 @@ export class ReplSession {
   private async runPrompt(input: LaneTurnInput): Promise<void> {
     if (!(await this.prepare())) return this.print("Interrupted.");
     this.navigation.notePrompt(input.typed ?? input.text);
+    const isFreshSession = !this.store
+      .getRecords()
+      .some((r) => r.kind === "turn_event" && r.type === "user");
+    const turn1Map = isFreshSession
+      ? await this.navigation.renderTurn1StartingMap(input.typed ?? input.text)
+      : "";
     if (this.isInteractive) void this.settings.limits.refresh(this.limitLanes);
-    const effectiveInput: LaneTurnInput =
-      this.planMode.active && !input.text.startsWith(PLAN_MODE_PROMPT_PREFIX)
+    const baseInput: LaneTurnInput =
+      turn1Map && !input.text.includes("<starting_map>")
         ? {
             ...input,
             typed: input.typed ?? input.text,
-            text: this.planMode.formatPlanTurnPrompt(input.text),
+            text: `${turn1Map}\n\n${input.text}`,
           }
         : input;
+    const effectiveInput: LaneTurnInput =
+      this.planMode.active && !baseInput.text.startsWith(PLAN_MODE_PROMPT_PREFIX)
+        ? {
+            ...baseInput,
+            typed: baseInput.typed ?? baseInput.text,
+            text: this.planMode.formatPlanTurnPrompt(baseInput.text),
+          }
+        : baseInput;
     this.request = input;
     this.isSteerable = true;
     let failure: AccountFailure | undefined;

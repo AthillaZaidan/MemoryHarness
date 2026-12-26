@@ -17,7 +17,8 @@ import { systemClock, type Clock } from "../core/types.js";
 export const NAV_MEMORY_FILENAME = "nav-memory.json";
 export const MAX_NAV_MEMORY_ENTRIES = 30;
 export const DEFAULT_REPO_MAP_MAX_BYTES = 2_800;
-export const DEFAULT_STARTING_MAP_MAX_BYTES = 2_200;
+export const DEFAULT_STARTING_MAP_MAX_BYTES = 1_600;
+export const DEFAULT_TURN1_STARTING_MAP_MAX_BYTES = 1_400;
 
 const MAX_SUMMARY_CHARS = 120;
 const MAX_RECENT_MEMORY_ENTRIES = 4;
@@ -291,6 +292,7 @@ export class NavigationContext {
   private readonly modifiedFiles = new Set<string>();
   private frozenMap: string | undefined;
   private frozenHasFiles: boolean | undefined;
+  private turn1MapInjected = false;
   private preparePromise: Promise<string> | undefined;
   private firstPromptSummary: string | undefined;
 
@@ -382,6 +384,27 @@ export class NavigationContext {
 
     const inner = recentBlock ? `${mapBody}\n${recentBlock}` : mapBody;
     return `${REPO_MAP_OPEN}${inner}${REPO_MAP_CLOSE}`;
+  }
+
+  async renderTurn1StartingMap(
+    prompt: string,
+    paths?: readonly string[],
+  ): Promise<string> {
+    if (!this.enabled || this.turn1MapInjected || !this.hasFiles) return "";
+    const trimmed = prompt.trim();
+    if (!trimmed) return "";
+    this.turn1MapInjected = true;
+    const wrapperBytes = utf8Bytes(STARTING_MAP_OPEN) + utf8Bytes(STARTING_MAP_CLOSE);
+    const innerBudget = Math.max(0, DEFAULT_TURN1_STARTING_MAP_MAX_BYTES - wrapperBytes);
+    if (innerBudget === 0) return "";
+    const scoped = await this.codeMap.renderScopedMap({
+      brief: trimmed,
+      paths,
+      maxBytes: innerBudget,
+      fallbackToRepoMap: false,
+    });
+    if (!scoped.trim()) return "";
+    return `${STARTING_MAP_OPEN}${scoped}${STARTING_MAP_CLOSE}`;
   }
 
   async renderWorkerStartingMap(
