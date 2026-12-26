@@ -16,6 +16,7 @@ How to use the features of `mh` beyond the [README](../README.md). Everything he
 - [Custom commands](#custom-commands)
 - [MCP servers](#mcp-servers)
 - [Plugins](#plugins)
+- [Hooks and notifications](#hooks-and-notifications)
 - [SDK](#sdk)
 - [Formulas](#formulas)
 
@@ -44,6 +45,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/login [account]`, `/logout [account]` | Sign in or out, or save or remove an API key |
 | `/mcp` | Show the MCP servers; approve, sign in to or restart them |
 | `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
+| `/hooks [trust]` | Show shell hooks, or approve the ones in this repository |
 | `/skills` | Choose a skill to start |
 | `/clear` | Close this session and start a new one on the same lane |
 | `/fork [name]` | Fork this session into an independent copy (preserving artifacts, snapshots, and history) and switch to it |
@@ -399,6 +401,44 @@ export default definePlugin({
 Install packages with `npm install --prefix ~/.memoryharness <package>`.
 
 **Plugins run with your full access.** Plugins in a repository do not run until you read and approve them with `/plugins trust`, and again after any change.
+
+## Hooks and notifications
+
+You can run shell commands on harness events by adding a `hooks` object to `~/.memoryharness/config.json` or `.memoryharness.json`:
+
+```json
+{
+  "hooks": {
+    "afterEdit": [{ "command": "npx prettier --write \"$MH_PATH\"", "match": "*.ts", "timeoutMs": 15000 }],
+    "beforeTool": [{ "command": "./scripts/guard.sh", "tool": "run_shell", "timeoutMs": 5000 }],
+    "afterTool": [{ "command": "echo finished $MH_TOOL", "tool": "edit_file" }],
+    "onTurnEnd": "echo done",
+    "onPermissionNeeded": [{ "command": "./scripts/ping.sh" }],
+    "onAgentDone": [{ "command": "./scripts/agent-done.sh" }]
+  }
+}
+```
+
+- Supported events are `afterEdit`, `beforeTool`, `afterTool`, `onTurnEnd`, `onPermissionNeeded`, and `onAgentDone`. Each event takes a command string or an array of command strings / `{ command, match?, tool?, timeoutMs? }` objects.
+- Hooks run with API key variables stripped and receive `MH_EVENT`, `MH_WORKSPACE`, `MH_TOOL`, `MH_PATH`, `MH_AGENT_ID`, and `MH_STATUS` where applicable.
+- Default timeout is 10s (up to 60s). Failing hooks log a warning without crashing the session. For `beforeTool`, exit code `2` or JSON stdout `{ "block": "reason" }` blocks the tool call and shows the reason to the model. Output surfaced from `afterEdit` and `afterTool` is capped at 2 KB.
+- **Workspace hooks do not run until you approve them** with `/hooks trust`. Any change to workspace hooks in `.memoryharness.json` requires approval again.
+
+Configure terminal or OS notifications in `~/.memoryharness/config.json`:
+
+```json
+{
+  "notifications": {
+    "enabled": true,
+    "minTurnSeconds": 15,
+    "onPermission": true,
+    "onAgentDone": true,
+    "method": "auto"
+  }
+}
+```
+
+Set `notifications` to `false` to disable all notifications. With `method: "auto"`, `mh` picks OSC 777 (Ghostty, Kitty, WezTerm), OSC 9 (iTerm2, Windows Terminal), or BEL (`\x07`). Set `method: "os"` to use `osascript` on macOS or `notify-send` on Linux. Notifications are automatically disabled in pipes, `--plain`, and non-TTY sessions.
 
 ## SDK
 
