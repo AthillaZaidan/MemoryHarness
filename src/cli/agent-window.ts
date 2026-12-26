@@ -32,11 +32,12 @@ const ZOOM_SPEED = 0.22;
 const MAX_SUGGESTIONS = 6;
 const CARD_QUIET_MS = 400;
 const KEYS =
-  /\x1b\[200~[^]*?\x1b\[201~|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|\x1b[\r\nbf\x7f]|\x1b|[^]/gu;
+  /\x1b\[200~[^]*?\x1b\[201~|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|\x1b[\r\nbfs\x7f]|\x1b|[^]/gu;
 const UNFINISHED = /\x1b\[[<0-9;]*$/;
 const PASTE = /^\x1b\[200~([^]*)\x1b\[201~$/;
 const MOUSE = /^\x1b\[<(\d+);\d+;(\d+)M$/;
 const LEAVE_KEYS: ReadonlySet<string> = new Set(["\x04", "\x14"]);
+const BOARD_KEY = "\x1bs";
 const UP_KEYS: ReadonlySet<string> = new Set(["\x1b[A", "\x1bOA", "\x10"]);
 const DOWN_KEYS: ReadonlySet<string> = new Set(["\x1b[B", "\x1bOB", "\x0e"]);
 const LEFT_KEYS: ReadonlySet<string> = new Set(["\x1b[D", "\x1bOD"]);
@@ -124,6 +125,8 @@ export interface AgentWindowOptions {
   send: (id: string, text: string) => void;
   stop: (id: string) => void;
   background: (id: string) => void;
+  canOpenBoard?: () => boolean;
+  onOpenBoard?: () => void;
   now?: () => number;
 }
 
@@ -136,7 +139,7 @@ function renderSuggestions(found: SuggestionSet, chosen: number, caps: TermCaps)
   );
 }
 
-export async function showAgentWindow(options: AgentWindowOptions): Promise<void> {
+export async function showAgentWindow(options: AgentWindowOptions): Promise<"board" | undefined> {
   const { input, write, caps, signal, state, desk, listPeople, transcriptOf, suggest, now = Date.now } = options;
   let frame = 0;
   let painted: string[] = [];
@@ -150,6 +153,7 @@ export async function showAgentWindow(options: AgentWindowOptions): Promise<void
   let lastKeyAt = 0;
   let asked: PendingCard | undefined;
   let unfinished = "";
+  let exitTarget: "board" | undefined;
 
   const draftOf = (id: string): Draft => {
     const draft = state.drafts.get(id) ?? new Draft();
@@ -296,6 +300,17 @@ export async function showAgentWindow(options: AgentWindowOptions): Promise<void
 
   const press = (key: string): boolean => {
     if (click(key)) return true;
+    if (key === BOARD_KEY) {
+      const allowed = options.canOpenBoard
+        ? options.canOpenBoard()
+        : options.onOpenBoard !== undefined;
+      if (allowed) {
+        exitTarget = "board";
+        options.onOpenBoard?.();
+        return false;
+      }
+      return true;
+    }
     if (LEAVE_KEYS.has(key)) return false;
     const card = desk.current;
     if (card && isCardReady()) {
@@ -365,6 +380,7 @@ export async function showAgentWindow(options: AgentWindowOptions): Promise<void
     clearInterval(timer);
     write(`${LEAVE_SCREEN}${SHOW_CURSOR}`);
   }
+  return exitTarget;
 }
 
 

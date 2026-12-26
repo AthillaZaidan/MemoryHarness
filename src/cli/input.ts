@@ -19,10 +19,11 @@ const MAX_DRAIN_MS = 1_500;
 const MAX_TYPE_AHEAD = 1 << 20;
 const INTERRUPT = "\x03";
 export const WATCH_KEY = "\x14";
+export const SWARM_BOARD_KEY = "\x1bs";
 export const BACKGROUND_KEY = "\x02";
 const SHORTCUTS: Readonly<Record<FilterMode, readonly string[]>> = {
-  line: [WATCH_KEY],
-  idle: [WATCH_KEY, BACKGROUND_KEY],
+  line: [WATCH_KEY, SWARM_BOARD_KEY],
+  idle: [WATCH_KEY, SWARM_BOARD_KEY, BACKGROUND_KEY],
   key: [],
 };
 const RESTING_AFTER_MS = 20_000;
