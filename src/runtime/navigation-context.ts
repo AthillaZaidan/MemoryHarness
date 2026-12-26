@@ -290,6 +290,7 @@ export class NavigationContext {
   private readonly startingMapMaxBytes: number;
   private readonly modifiedFiles = new Set<string>();
   private frozenMap: string | undefined;
+  private frozenHasFiles: boolean | undefined;
   private preparePromise: Promise<string> | undefined;
   private firstPromptSummary: string | undefined;
 
@@ -314,7 +315,8 @@ export class NavigationContext {
   }
 
   get hasFiles(): boolean {
-    return this.enabled && this.codeMap.getFileCount() > 0;
+    if (!this.enabled) return false;
+    return this.frozenHasFiles ?? this.codeMap.getFileCount() > 0;
   }
 
   /**
@@ -331,6 +333,7 @@ export class NavigationContext {
 
   async prepare(signal?: AbortSignal): Promise<string> {
     if (!this.enabled) {
+      this.frozenHasFiles = false;
       this.frozenMap = "";
       return "";
     }
@@ -342,10 +345,12 @@ export class NavigationContext {
     }
     this.preparePromise = this.buildFrozenRepoMap(signal)
       .then((rendered) => {
+        this.frozenHasFiles = this.codeMap.getFileCount() > 0;
         this.frozenMap = rendered;
         return rendered;
       })
       .catch(() => {
+        this.frozenHasFiles = false;
         this.frozenMap = "";
         return "";
       })

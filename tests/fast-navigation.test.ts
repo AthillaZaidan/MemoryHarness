@@ -364,6 +364,14 @@ describe("NavigationContext, NavMemoryStore, and worker Starting Map", () => {
     });
     await runtime.prepare();
     expect(runtime.tools.map((t) => t.definition.name)).not.toContain(CODE_MAP_TOOL_NAME);
+
+    // Adding a source file mid-session must not flip frozen hasFiles or mutate the tool list
+    put("src/created-later.ts", "export function addedAfterStart() { return 1; }\n");
+    await nav.onFileModified("src/created-later.ts");
+    expect(nav.hasFiles).toBe(false);
+    expect(nav.frozenRepoMap).toBe("");
+    expect(runtime.tools.map((t) => t.definition.name)).not.toContain(CODE_MAP_TOOL_NAME);
+
     runtime.close();
     await store.close();
     nav.close();
