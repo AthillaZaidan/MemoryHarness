@@ -17,6 +17,7 @@ export interface FooterState {
   warmRemainingMs?: number;
   costUsd?: number;
   pausedBranchId?: string;
+  planMode?: boolean;
   runningAgents?: number;
   queuedAgents?: number;
   limit?: LimitWindow;
@@ -63,6 +64,7 @@ export function renderFooter(state: FooterState, { caps }: { caps: TermCaps }): 
   const segments: { name: string; text: string | undefined }[] = [
     { name: "lane", text: style(caps, "accent", sanitizeLine(state.lane)) },
     { name: "model", text: sanitizeLine(state.modelId) },
+    { name: "plan", text: state.planMode ? style(caps, "accent", "[PLAN]") : undefined },
     {
       name: "context",
       text: renderContextBar(caps, state.contextTokens, state.contextBudgetTokens),

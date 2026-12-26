@@ -433,6 +433,7 @@ export function renderTrunkFooter(state: TrunkFooterState, caps: TermCaps): stri
     muted(formatDuration(elapsedMs)),
   ].filter((part): part is string => Boolean(part));
   const alerts = [
+    state.planMode && style(caps, "accent", "[PLAN]"),
     limit && style(caps, "warning", limit),
     pausedBranchId && style(caps, "warning", `‖ ${sanitizeLine(pausedBranchId)} paused`),
     runningAgents > 0 && style(caps, "success", `${runningAgents} agent${runningAgents === 1 ? "" : "s"} working${queuedAgents > 0 ? `, ${queuedAgents} queued` : ""}`),

@@ -13,6 +13,8 @@ export type Completer = (line: string) => [string[], string];
 
 const LANE_COMMANDS: ReadonlySet<string> = new Set(["/model", "/switch", "/borrow", "/lane"]);
 const EFFORT_COMMANDS: ReadonlySet<string> = new Set(["/effort"]);
+const PLAN_COMMANDS: ReadonlySet<string> = new Set(["/plan"]);
+const PLAN_SUBCOMMANDS = ["on", "off", "status"] as const;
 const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold", "/diff"]);
 const SESSION_COMMANDS: ReadonlySet<string> = new Set(["/resume", "/session", "/sessions"]);
 const REF_FRAGMENT = /^(?:out|br|cap|ep)_/;
@@ -41,6 +43,7 @@ function candidatesFor(
     return [...lanes, ...models];
   }
   if (EFFORT_COMMANDS.has(command) && isFirstArgument) return EFFORTS;
+  if (PLAN_COMMANDS.has(command) && isFirstArgument) return PLAN_SUBCOMMANDS;
   if (SESSION_COMMANDS.has(command) && isFirstArgument) return sessionIds?.() ?? [];
   if (REF_COMMANDS.has(command) && isFirstArgument) return artifactRefs?.() ?? [];
   return REF_FRAGMENT.test(fragment) ? (artifactRefs?.() ?? []) : [];

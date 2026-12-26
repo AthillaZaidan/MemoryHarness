@@ -44,6 +44,7 @@ import { KeyStore } from "../core/credentials.js";
 import { describeLimit, describeReset, LimitBook, percentLeft } from "../core/limits.js";
 import { ProjectGrants } from "../core/project-grants.js";
 import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
+import { forkSession, validateForkSessionId } from "../core/session-fork.js";
 import { loadPricingTable } from "../core/telemetry.js";
 import {
   systemClock,
@@ -121,6 +122,7 @@ import { findAccountProblem, offerWaysOut, type AccountFailure } from "./account
 import { login, logout, type LoginTools } from "./login.js";
 import { expandMentions } from "./mentions.js";
 import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
+import { PLAN_MODE_PROMPT_PREFIX, PlanModeController, type PlanModeState } from "./plan-mode.js";
 import { describePermission, promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
 import { readSecret } from "./secret-input.js";
@@ -231,7 +233,7 @@ const FOOTER_REVEAL_MS = 420;
 const LIST_REVEAL_MS = 380;
 const BANNER_MS = 1_100;
 const FAREWELL_MS = 700;
-const LEAVES_WINDOW = /^\/(?:login|logout|mcp|plugins|clear|sessions|resume|exit|quit)\b/;
+const LEAVES_WINDOW = /^\/(?:login|logout|mcp|plugins|clear|fork|sessions|resume|exit|quit)\b/;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -889,6 +891,7 @@ export class ReplSession {
   private readonly clock: Clock;
   private readonly settings: LaneSettings & { permissionMode: PermissionMode; limits: LimitBook };
   private readonly permissions: RulePermissionPolicy;
+  private readonly planMode: PlanModeController;
   private readonly grants: ProjectGrants;
   private readonly createLane: CreateLane;
   private readonly runEval: typeof runEvalSuite | undefined;
@@ -952,6 +955,7 @@ export class ReplSession {
       prompt:
         options.onPermission ?? ((request, details) => this.askPermission(request, details)),
     });
+    this.planMode = new PlanModeController(this.permissions);
     this.customizations = options.customizations ?? NO_CUSTOMIZATIONS;
     this.runtime = new HarnessRuntime({
       store,
@@ -2020,6 +2024,20 @@ export class ReplSession {
         run: () => this.startOver(),
       },
       {
+        name: "fork",
+        group: "Conversation",
+        usage: "/fork [name]",
+        summary: "Fork this session into an independent copy and switch to it",
+        run: (rest) => this.forkCurrentSession(rest),
+      },
+      {
+        name: "plan",
+        group: "Conversation",
+        usage: "/plan [on|off|status|<goal>]",
+        summary: "Toggle or enter read-only plan mode (saves and restores permission mode)",
+        run: (rest) => this.handlePlan(rest),
+      },
+      {
         name: "sessions",
         group: "Conversation",
         aliases: ["resume"],
@@ -2375,6 +2393,26 @@ export class ReplSession {
       }
       case "clear":
         return;
+      case "fork": {
+        if (!argument) return;
+        let validated: string;
+        try {
+          validated = validateForkSessionId(argument);
+        } catch (error) {
+          throw new ToolArgumentError(error instanceof Error ? error.message : String(error));
+        }
+        const { projectRoot, baseDir } = this.options;
+        if (hasSession(projectRoot, validated, baseDir)) {
+          throw new ToolArgumentError(`Session ${validated} already exists.`);
+        }
+        return;
+      }
+      case "plan": {
+        if (argument.toLowerCase() === "off") {
+          throw new ToolArgumentError("The model cannot exit plan mode; only the user can run /plan off.");
+        }
+        return;
+      }
     }
   }
 
@@ -2398,6 +2436,15 @@ export class ReplSession {
       for (let index = 0; index < count; index += 1) {
         steps.push({ line: `/${name}`, rewinds: name, skipsLast: isFirst && index === 0 });
       }
+    } else if (name === "plan") {
+      const normalized = argument.toLowerCase();
+      const planArg =
+        normalized === "" || normalized === "on"
+          ? "on"
+          : normalized === "status"
+            ? "status"
+            : argument;
+      steps.push({ line: `/plan ${planArg}` });
     } else {
       steps.push({ line: `/${name}${argument ? ` ${argument}` : ""}` });
     }
@@ -2707,6 +2754,72 @@ export class ReplSession {
     return { sessionId: undefined, lane: kind, modelId, endpoint };
   }
 
+  private forkCurrentSession(rest: string): SessionChange {
+    const sourceSessionId = this.store.sessionId;
+    const requestedId = rest.trim() || undefined;
+    const forked = forkSession({
+      sourceStore: this.store,
+      newSessionId: requestedId,
+    });
+    this.print(
+      [
+        `Forked session ${sourceSessionId} -> ${forked.sessionId}`,
+        `Original preserved. Return anytime with /sessions ${sourceSessionId} or mh --resume ${sourceSessionId}`,
+      ].join("\n"),
+    );
+    return { sessionId: forked.sessionId, lane: undefined, modelId: undefined, endpoint: undefined };
+  }
+
+  private async handlePlan(rest: string): Promise<void> {
+    const trimmed = rest.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed) {
+      this.printPlanState(this.planMode.toggle());
+      return;
+    }
+    if (lower === "on") {
+      this.printPlanState(this.planMode.enter());
+      return;
+    }
+    if (lower === "off") {
+      this.printPlanState(this.planMode.exit());
+      return;
+    }
+    if (lower === "status") {
+      this.printPlanStatus();
+      return;
+    }
+    const wasActive = this.planMode.active;
+    this.planMode.enter(trimmed);
+    if (!wasActive) {
+      this.print("Plan mode ON (read-only: file edits and shell commands disabled). Use /plan off to exit.");
+    }
+    await this.runPrompt(await this.readInput(trimmed));
+  }
+
+  private printPlanState(state: PlanModeState): void {
+    if (state.active) {
+      this.print(
+        `Plan mode ON (read-only: file edits and shell commands disabled; was ${state.previousMode ?? "ask"}). Use /plan off to exit.`,
+      );
+      return;
+    }
+    this.print(`Plan mode OFF (permission mode: ${this.permissions.mode}).`);
+  }
+
+  private printPlanStatus(): void {
+    const state = this.planMode.state;
+    if (!state.active) {
+      this.print(`Plan mode is OFF (permission mode: ${this.permissions.mode}).`);
+      return;
+    }
+    const lines = [
+      `Plan mode is ON (read-only; saved mode: ${state.previousMode ?? "ask"}).`,
+      ...(state.goal ? [`Goal: ${sanitizeLine(state.goal)}`] : []),
+    ];
+    this.print(lines.join("\n"));
+  }
+
   private findSessions(words: string): (SessionSummary & { snippet?: string })[] {
     const { projectRoot, baseDir } = this.options;
     if (!words) return listSessions({ projectRoot, baseDir });
@@ -2842,6 +2955,7 @@ export class ReplSession {
       warmRemainingMs: lane.lastActiveAt + lane.ttlMs - now,
       costUsd: isUnpriced ? undefined : totalCostUsd + this.agents.usage.costUsd,
       pausedBranchId,
+      planMode: this.planMode.active || undefined,
       runningAgents: this.countAgents("running"),
       queuedAgents: this.countAgents("queued"),
     };
@@ -3055,13 +3169,21 @@ export class ReplSession {
   private async runPrompt(input: LaneTurnInput): Promise<void> {
     if (!(await this.prepare())) return this.print("Interrupted.");
     if (this.isInteractive) void this.settings.limits.refresh(this.limitLanes);
+    const effectiveInput: LaneTurnInput =
+      this.planMode.active && !input.text.startsWith(PLAN_MODE_PROMPT_PREFIX)
+        ? {
+            ...input,
+            typed: input.typed ?? input.text,
+            text: this.planMode.formatPlanTurnPrompt(input.text),
+          }
+        : input;
     this.request = input;
     this.isSteerable = true;
     let failure: AccountFailure | undefined;
     let isFinished = false;
     try {
       await this.withTurn(async (signal, view) => {
-        for await (const event of this.runLaneTurn(input, signal)) {
+        for await (const event of this.runLaneTurn(effectiveInput, signal)) {
           view.show(event);
           if (event.type === "error" && !event.retryable) failure = event;
           if (event.type === "turn_end") {
