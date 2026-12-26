@@ -262,7 +262,7 @@ The last two rows are the price of the design. Branches cost more on small work,
 
 Version 0.1.0, not published to npm. Options, file formats and the library interface can still change.
 
-- It is developed on macOS. [CI](.github/workflows/ci.yml) runs the checks on Linux at every push. Windows is not covered.
+- It is developed on macOS. [CI](.github/workflows/ci.yml) runs the full suite and standalone binary smoke test on Linux, optional macOS runs, and typecheck/build/core tests on Windows.
 - The benchmark is offline. `mh behavior` checks [which tools a real model picks](docs/EVALUATION.md#behavior-of-a-real-model), but there are no published results on cost or quality with real models.
 - The `claude-cli` and `agy-cli` lanes depend on the vendor commands, and an update of those can break them. See [their limits](docs/CLI_INTEGRATION.md#limits).
 
@@ -277,6 +277,7 @@ bun run typecheck
 bun test
 bun run bench        # offline: no network, no API key, no cost
 bun run build        # compiles src/ to dist/
+bun run build:binary # compiles standalone mh binary to dist/bin/mh (or .exe on Windows)
 ```
 
 | Document | Contents |
