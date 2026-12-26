@@ -23,6 +23,7 @@ import {
 } from "./agents.js";
 import { BackgroundShells } from "./background-shells.js";
 import { createExecuteTool, EXECUTE_TOOL_NAME, findScriptRuntime } from "./code-mode.js";
+import { composeToolHooks, type HookRunner } from "./hooks.js";
 import { NoticeBoard } from "./notices.js";
 import { createQuestionTool, type AskUser } from "./question.js";
 import { createSessionTool, type SessionControl } from "./session-tool.js";
@@ -35,6 +36,7 @@ interface SharedOptions {
   workspaceHooks?: WorkspaceHooks;
   mcp?: McpHub;
   plugins?: PluginHost;
+  hooks?: HookRunner;
   clock?: Clock;
   sandboxMode?: SandboxMode;
   sandboxExtraWritePaths?: readonly string[];
@@ -139,14 +141,15 @@ export class HarnessRuntime implements AgentRuntime {
   }
 
   get laneExtensions(): LaneExtensions {
-    const { workspaceHooks, plugins } = this.options;
-    const pluginHooks = plugins?.hooksFor(this.membership?.seat.id ?? MAIN_AGENT_ID);
+    const { workspaceHooks, plugins, hooks } = this.options;
+    const agentId = this.membership?.seat.id ?? MAIN_AGENT_ID;
+    const combinedHooks = composeToolHooks(plugins?.hooksFor(agentId), hooks?.hooksFor(agentId));
     return {
       extensions: () => this.tools,
       isToolEnabled: (name) => this.isToolEnabled(name),
       startBackground: this.shells.start,
       shellHandOff: this.shells.handOff,
-      toolHooks: this.stuckWatch?.wrap(pluginHooks) ?? pluginHooks,
+      toolHooks: this.stuckWatch?.wrap(combinedHooks) ?? combinedHooks,
       systemPrompt: () => this.renderSystemPrompt(),
       workspaceHooks: this.isMain || !workspaceHooks ? [] : [workspaceHooks],
     };

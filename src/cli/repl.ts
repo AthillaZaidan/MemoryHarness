@@ -83,6 +83,7 @@ import {
   type AgentView,
 } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
+import type { HookRunner } from "../runtime/hooks.js";
 import type { PlannedChange, SessionControl, SessionReportName } from "../runtime/session-tool.js";
 import { describeElapsed } from "../runtime/background-shells.js";
 import { describeNotice, type BackgroundNotice } from "../runtime/notices.js";
@@ -119,6 +120,7 @@ import {
 import { renderDoctorReport, runDoctor } from "./doctor.js";
 import { exportSession } from "./export.js";
 import { defaultHistoryPath, openHistory } from "./history.js";
+import { createHookRunner, describeHookProblems, renderHooks } from "./hook-commands.js";
 import { BACKGROUND_KEY, createInputController, type InputController, WATCH_KEY } from "./input.js";
 import { loadInstructions, type WorkspaceInstructions } from "./instructions.js";
 import {
@@ -132,6 +134,7 @@ import {
 import { findAccountProblem, offerWaysOut, type AccountFailure } from "./account-problems.js";
 import { login, logout, type LoginTools } from "./login.js";
 import { expandMentions } from "./mentions.js";
+import { Notifier, type NotificationsConfig } from "./notify.js";
 import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
 import { PLAN_MODE_PROMPT_PREFIX, PlanModeController, type PlanModeState } from "./plan-mode.js";
 import { describePermission, promptPermission } from "./permission-prompt.js";
@@ -245,7 +248,7 @@ const FOOTER_REVEAL_MS = 420;
 const LIST_REVEAL_MS = 380;
 const BANNER_MS = 1_100;
 const FAREWELL_MS = 700;
-const LEAVES_WINDOW = /^\/(?:login|logout|mcp|plugins|clear|fork|sessions|resume|exit|quit)\b/;
+const LEAVES_WINDOW = /^\/(?:login|logout|mcp|plugins|hooks|clear|fork|sessions|resume|exit|quit)\b/;
 const BRANCH_REQUEST = /Call branch\(\{ goal: (".*") \}\) as your only tool call\.$/;
 
 export interface LaneTarget {
@@ -308,6 +311,8 @@ export interface ReplSessionOptions extends LaneSettings {
   mcp?: McpHub;
   mcpServers?: readonly McpServerConfig[];
   plugins?: PluginHost;
+  hooks?: HookRunner;
+  notifications?: NotificationsConfig;
   onPermission?: RulePermissionPrompt;
   onQuestion?: AskUser;
   agentLanes?: readonly string[];
@@ -909,6 +914,8 @@ export class ReplSession {
   private readonly grants: ProjectGrants;
   private readonly createLane: CreateLane;
   private readonly runEval: typeof runEvalSuite | undefined;
+  private readonly notifier: Notifier;
+  private readonly agentStates = new Map<string, AgentView["status"]>();
   private readonly targets = new Map<string, LaneTarget>();
   private readonly commands: readonly Command[];
   private readonly customizations: Customizations;
@@ -956,6 +963,11 @@ export class ReplSession {
     this.clock = options.clock ?? systemClock;
     this.createLane = options.createLane ?? createDefaultLane;
     this.runEval = options.runEval;
+    this.notifier = new Notifier({
+      config: options.notifications,
+      caps,
+      write: (text) => options.io.write(text),
+    });
     const { permissionMode = "ask", sandboxMode, cacheRetention, pricingTable } = options;
     const { effort, contextBudgetTokens, limits = new LimitBook() } = options;
     this.settings = {
@@ -991,7 +1003,18 @@ export class ReplSession {
         instructions: options.instructions?.text,
         clock: this.clock,
         lanes: options.agentLanes ?? [],
-        onChange: (agent) => options.onAgentChange?.(agent),
+        onChange: (agent) => {
+          options.onAgentChange?.(agent);
+          const previous = this.agentStates.get(agent.id);
+          this.agentStates.set(agent.id, agent.status);
+          if (
+            previous !== agent.status &&
+            (agent.status === "done" || agent.status === "failed" || agent.status === "stopped")
+          ) {
+            options.hooks?.emitEvent("onAgentDone", { agentId: agent.id, status: agent.status });
+            this.notifier.agentDone(agent.id, agent.status, agent.description);
+          }
+        },
         onEvent: (agent, event) => {
           options.plugins?.emit(event, agent.id);
           this.feedOf(agent.id).record(event);
@@ -1005,6 +1028,7 @@ export class ReplSession {
       search: options.search,
       mcp: options.mcp,
       plugins: options.plugins,
+      hooks: options.hooks,
       sessionControl: options.io.isHeadless ? undefined : this.createSessionControl(),
       askUser: options.io.isHeadless
         ? options.onQuestion
@@ -1039,6 +1063,7 @@ export class ReplSession {
     });
     this.screen.setPinned?.(() => this.renderTypedAhead());
     if (options.plugins) options.plugins.onLog = (message) => this.notify(message);
+    if (options.hooks) options.hooks.onLog = (message) => this.notify(message);
   }
 
   static async open(options: ReplSessionOptions): Promise<ReplSession> {
@@ -1276,6 +1301,10 @@ export class ReplSession {
       } else if (event.type === "error" && !event.retryable) result.error = event.message;
       else if (event.type === "turn_end") result.stopReason = event.stopReason;
     }
+    await this.options.hooks?.runEvent("onTurnEnd", {
+      agentId: MAIN_AGENT_ID,
+      status: result.stopReason,
+    });
     return result;
   }
 
@@ -1414,6 +1443,7 @@ export class ReplSession {
     for (const job of this.jobs) job.abort();
     this.screen.close();
     await this.agents.close();
+    await this.options.hooks?.drain();
     this.runtime.close();
     for (const { lane } of this.manager.listLanes()) lane?.close?.();
     await this.store.close();
@@ -1429,6 +1459,8 @@ export class ReplSession {
       ...describeMcpProblems(this.options.mcp?.list() ?? []),
       ...describePluginProblems(this.options.plugins?.list() ?? []),
       ...(this.options.plugins?.takeMessages() ?? []),
+      ...describeHookProblems(this.options.hooks?.list() ?? []),
+      ...(this.options.hooks?.takeMessages() ?? []),
     );
     const requested =
       lane !== undefined
@@ -2051,6 +2083,13 @@ export class ReplSession {
         run: (rest) => this.managePlugins(rest),
       },
       {
+        name: "hooks",
+        group: "Tools",
+        usage: "/hooks [trust]",
+        summary: "Show shell hooks, or approve the ones in this repository",
+        run: (rest) => this.manageHooks(rest),
+      },
+      {
         name: "skills",
         isInstant: true,
         group: "Tools",
@@ -2173,6 +2212,12 @@ export class ReplSession {
   ): Promise<PermissionDecision> {
     const { io, screen, desk } = this;
     const signal = request.signal ?? this.turn?.signal;
+    this.options.hooks?.emitEvent("onPermissionNeeded", {
+      tool: request.toolName,
+      path: typeof request.args["path"] === "string" ? request.args["path"] : undefined,
+      agentId: request.agent ?? MAIN_AGENT_ID,
+    });
+    this.notifier.permissionNeeded(request.toolName, request.target);
     if (desk) {
       const card = describePermission(request, grants, screen.caps);
       const startedAt = Date.now();
@@ -2678,6 +2723,22 @@ export class ReplSession {
       { value: "trust", label: "Approve and load them" },
     ]);
     if (choice === "trust") await this.managePlugins("trust");
+  }
+
+  private async manageHooks(rest: string): Promise<void> {
+    const { hooks } = this.options;
+    const action = rest.trim();
+    if (action && action !== "trust") throw new Error("Usage: /hooks [trust]");
+    const approved = action ? (hooks?.trust() ?? []) : [];
+    if (action && approved.length === 0) throw new Error("No workspace hooks are waiting for approval.");
+    this.print(renderHooks(hooks?.list() ?? [], this.screen.caps));
+    const isWaiting = !action && (hooks?.hasUntrusted ?? false);
+    if (!isWaiting) return;
+    const choice = await this.pick("Hooks in this repository want to run shell commands", [
+      { value: "later", label: "Not now", detail: "read .memoryharness.json first" },
+      { value: "trust", label: "Approve and enable them" },
+    ]);
+    if (choice === "trust") await this.manageHooks("trust");
   }
 
   private async signInToMcp(mcp: McpHub, name: string): Promise<McpServerView> {
@@ -3239,12 +3300,16 @@ export class ReplSession {
     this.isSteerable = true;
     let failure: AccountFailure | undefined;
     let isFinished = false;
+    let stopReason = "error";
+    let elapsedMs = 0;
+    const turnStartedAt = this.clock.now();
     try {
       await this.withTurn(async (signal, view) => {
         for await (const event of this.runLaneTurn(effectiveInput, signal)) {
           view.show(event);
           if (event.type === "error" && !event.retryable) failure = event;
           if (event.type === "turn_end") {
+            stopReason = event.stopReason;
             isFinished = event.stopReason === "end_turn";
             if (event.stopReason !== "error") failure = undefined;
           }
@@ -3254,12 +3319,21 @@ export class ReplSession {
           const previous = event.type === "turn_end" && event.stopReason === "error" && this.manager.unprovenSwitchFrom;
           if (previous) this.print(`${this.activeLane.modelId} has not answered yet. /model ${previous} goes back.`);
         }
-        if (signal.aborted) isFinished = false;
+        if (signal.aborted) {
+          stopReason = "aborted";
+          isFinished = false;
+        }
+        elapsedMs = Math.max(0, this.clock.now() - turnStartedAt - view.waitedMs);
       });
     } finally {
       this.isSteerable = false;
       if (!isFinished) this.planned = [];
     }
+    await this.options.hooks?.runEvent("onTurnEnd", {
+      agentId: MAIN_AGENT_ID,
+      status: stopReason,
+    });
+    this.notifier.turnEnd(elapsedMs, stopReason);
     if (failure) await this.offerWayOut(failure);
     else this.warnAboutLimit();
   }
@@ -3948,6 +4022,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     theme: options.theme ?? config.theme,
     motion: options.motion ?? config.motion,
     search: options.search ?? user.search,
+    notifications: options.notifications ?? user.notifications,
     mcpServers: options.mcpServers ?? mcp.servers,
     permissionRules: options.permissionRules ?? {
       user: readPermissionRules(user),
@@ -4034,6 +4109,7 @@ export async function runHeadless(
   const { projectRoot, homeDir } = configured;
   const mcp = startMcp(configured);
   const plugins = configured.plugins ?? startPluginHost(configured);
+  const hooks = configured.hooks ?? createHookRunner(configured);
   const emit = (value: object): void => {
     if (json) output.write(`${JSON.stringify({ v: 1, ...value })}\n`);
   };
@@ -4077,6 +4153,7 @@ export async function runHeadless(
       ...configured,
       mcp,
       plugins,
+      hooks,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),
       agentLanes: listReadyLanes(configured.lane),
@@ -4173,6 +4250,7 @@ export async function runRepl(
   const { theme, plain, noColor, motion } = configured;
   const mcp = startMcp(configured);
   const plugins = configured.plugins ?? startPluginHost(configured);
+  const hooks = configured.hooks ?? createHookRunner(configured);
   const caps = detectTermCaps({ stream: output, theme, plain, noColor, motion });
   let session: ReplSession | undefined;
   let interruptedOnce = false;
@@ -4262,6 +4340,7 @@ export async function runRepl(
       ...configured,
       mcp,
       plugins,
+      hooks,
       ...change,
       instructions: loadInstructions({ workspace: projectRoot, homeDir }),
       customizations: loadCustomizations({ workspace: projectRoot, homeDir }),

@@ -11,7 +11,15 @@ import {
   type ParsedMcpServers,
 } from "../mcp/config.js";
 import { isPluginSettings, type PluginSetting } from "../plugins/discover.js";
+import {
+  HOOK_EVENTS,
+  isHooksConfig,
+  parseHooksConfig,
+  type HooksConfig,
+  type ParsedHooks,
+} from "../runtime/hooks.js";
 import { SEARCH_PROVIDERS, type SearchSettings } from "../web/search.js";
+import { NOTIFICATION_METHODS, isNotificationsConfig, type NotificationsConfig } from "./notify.js";
 import { isLaneKind, type LaneKind } from "./repl.js";
 import type { Theme } from "./ui/caps.js";
 import { sanitizeLine, truncateWidth } from "./ui/width.js";
@@ -28,6 +36,7 @@ export interface WorkspaceConfig {
   motion?: boolean;
   permissionRules?: Record<string, unknown>;
   mcpServers?: Record<string, unknown>;
+  hooks?: HooksConfig;
 }
 
 export interface UserConfig extends WorkspaceConfig {
@@ -36,6 +45,7 @@ export interface UserConfig extends WorkspaceConfig {
   pricing?: Record<string, PricingEntry>;
   search?: SearchSettings;
   plugins?: PluginSetting[];
+  notifications?: NotificationsConfig;
 }
 
 export interface LoadedConfig {
@@ -140,6 +150,10 @@ const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
         : undefined,
   },
   mcpServers: { expected: "an object that maps names to MCP servers", accepts: isObject },
+  hooks: {
+    expected: `an object mapping ${HOOK_EVENTS.join(", ")} to a command string or array of strings/objects`,
+    accepts: isHooksConfig,
+  },
 };
 
 const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
@@ -164,6 +178,10 @@ const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
   plugins: {
     expected: "a list of paths or packages, or of [path or package, options] pairs",
     accepts: isPluginSettings,
+  },
+  notifications: {
+    expected: `true, false, or an object with enabled, minTurnSeconds, onPermission, onAgentDone, method (${NOTIFICATION_METHODS.join(", ")})`,
+    accepts: isNotificationsConfig,
   },
 };
 
@@ -242,6 +260,16 @@ export function readMcpServers({
     parseMcpServers(workspace.mcpServers, { scope: "workspace", source: WORKSPACE_CONFIG_NAME }),
     readSharedMcpFile(projectRoot),
   ]);
+}
+
+export function readHooksConfig({
+  user,
+  workspace,
+}: Pick<LoadedConfig, "user" | "workspace">): { user: ParsedHooks; workspace: ParsedHooks } {
+  return {
+    user: parseHooksConfig(user.hooks, { scope: "user", source: USER_CONFIG_LABEL }),
+    workspace: parseHooksConfig(workspace.hooks, { scope: "workspace", source: WORKSPACE_CONFIG_NAME }),
+  };
 }
 
 export function userConfigPath(homeDir: string = homedir()): string {
