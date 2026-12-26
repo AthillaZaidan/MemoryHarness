@@ -238,15 +238,36 @@ These run every time and must all pass:
 
 Offline results show that the harness works as designed. They do not show how a real model behaves: when it chooses to branch, how good its summaries are, or whether it searches well. Those questions need live runs.
 
-A live run of `S1` to `S6` is not implemented yet; `mh bench` runs offline only. [`mh behavior`](#behavior-of-a-real-model) covers a different question: which tools a real model picks. The planned gates for live scenarios are:
+Run the live benchmark suite against a provider lane with `mh bench --live`:
+
+```sh
+mh bench --live --lane anthropic --model claude-sonnet-5-6 --samples 10 --max-spend-usd 5
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--live` | off | Run `S1`–`S6` against a real model via `ApiLane` instead of the offline scripted suite |
+| `--lane <lane>` | required | Provider lane (`anthropic`, `gemini`, `openai`, `ollama`, `claude-cli`, `agy-cli`, `sim`) |
+| `--model <id>` | the lane's default | Model id to evaluate |
+| `--samples <n>` | `1` | Runs per scenario and arm; reports **median** and **IQR** (`Q3 - Q1`) |
+| `--max-spend-usd <n>` | required on non-CLI lanes | Stops cleanly before starting a new run once cumulative estimated spend reaches this cap |
+| `--scenarios <list>` | all six | Scenarios to run, separated by commas |
+| `--arms <list>` | `A,B1,B2,B3` | Arms to compare, separated by commas |
+| `--json` | off | Print the live report as JSON instead of Markdown |
+
+Each sample executes in its own temporary workspace and isolated lane so prompt cache state never leaks across samples. After the run, the runner replays all recorded request shapes and blocks through `CacheSimEngine` (using the matching `anthropic`, `gemini`, or `openai` provider profile) and compares simulated `cacheRead` tokens against provider-reported `cacheRead` tokens. If provider-reported `cacheRead` is `0`, the calibration gate is marked `SKIPPED` (informational); otherwise it must stay within 10%.
+
+The live pass gates are:
 
 - `B3` task success is at least equal to `A`
 - `B3` peak trunk context is at least 40% below `A` in `S3` and `S5`
-- simulated cached-token counts are within 10% of the provider's own counts
+- simulated cached-token counts are within 10% of the provider's own counts (skipped if reported `cacheRead` is `0`)
 - `S3` recall is at least 90%
-- `S4` recall is reported as measured, with 0 invented answers
+- `S4` recall (exact and paraphrased) is reported as measured, with 0 invented answers
 
-Live results vary, so each scenario and arm will need at least 10 runs, reported as a median and interquartile range.
+Live results vary, so use at least 10 samples (`--samples 10`) when evaluating a model; the report summarizes cost USD, cache hit rate, peak trunk context, recall, and task success rate as median and interquartile range. From code, call `runLiveEvalSuite` (and `formatLiveEvalReportMarkdown` / `formatLiveEvalReportJson`) from `src/eval/live-runner.ts` or `src/eval/runner.ts`.
+
+[`mh behavior`](#behavior-of-a-real-model) covers a different question: which tools a real model picks.
 
 ## Behavior of a real model
 
