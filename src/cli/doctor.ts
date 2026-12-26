@@ -2,6 +2,12 @@ import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { describeCredential } from "../core/credentials.js";
+import {
+  detectSandboxSupport,
+  normalizeSandboxConfig,
+  type SandboxMode,
+  type SandboxSupport,
+} from "../core/sandbox.js";
 import { loadConfig, type LoadedConfig } from "./config.js";
 import {
   CLI_PROBE_TIMEOUT_MS,
@@ -38,6 +44,8 @@ export interface DoctorOptions extends ProbeDependencies {
   versions?: { node?: string; bun?: string };
   isWritable?: (directory: string) => boolean;
   loadConfig?: () => LoadedConfig;
+  sandboxMode?: SandboxMode;
+  sandboxSupport?: SandboxSupport;
 }
 
 const API_LANES = [
@@ -113,11 +121,42 @@ function checkConfig(load: () => LoadedConfig): DoctorCheck {
   }
 }
 
+function checkSandbox(
+  mode: SandboxMode,
+  support: SandboxSupport,
+): DoctorCheck {
+  const base = { id: "sandbox", label: "Sandbox" };
+  if (support.supported) {
+    const location = support.path ? ` (${support.path})` : "";
+    return {
+      ...base,
+      status: "ok",
+      detail: `${support.backend}${location}; mode: ${mode}`,
+    };
+  }
+  const reason = support.reason ?? "no OS sandbox backend available";
+  return {
+    ...base,
+    status: mode === "off" ? "warn" : "fail",
+    detail: `${reason}; mode: ${mode}`,
+  };
+}
+
+function readConfiguredSandbox(load: () => LoadedConfig): SandboxMode {
+  try {
+    return normalizeSandboxConfig(load().user.sandbox) ?? "off";
+  } catch {
+    return "off";
+  }
+}
+
 export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
   const { workspace, homeDir = homedir(), isWritable = canWriteDirectory } = options;
   const { env = process.env, run, fetch, versions = process.versions } = options;
   const dependencies: ProbeDependencies = { env, run, fetch };
   const load = options.loadConfig ?? (() => loadConfig({ workspace, homeDir }));
+  const activeSandbox = options.sandboxMode ?? readConfiguredSandbox(load);
+  const sandboxSupport = options.sandboxSupport ?? detectSandboxSupport(process.platform, { env });
   const [git, isClaudeReady, isAgyReady, ollama] = await Promise.all([
     checkGit(dependencies),
     probeClaude(dependencies),
@@ -160,6 +199,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [
     checkRuntime(versions),
     git,
+    checkSandbox(activeSandbox, sandboxSupport),
     {
       id: "state",
       label: "State directory",

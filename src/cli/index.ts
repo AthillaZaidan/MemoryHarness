@@ -6,6 +6,7 @@ import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import type { TermStream } from "./ui/caps.js";
 import type { EffortLevel } from "./config.js";
 import type { McpCommand } from "./mcp-commands.js";
+import type { SandboxMode } from "../core/sandbox.js";
 import type { PermissionMode } from "../core/types.js";
 import type { EvalArm, ScenarioId } from "../eval/harness.js";
 
@@ -38,6 +39,8 @@ Session options:
   --session <id>            Resume a session, or name a new one
   --dir <workspace>         Workspace directory (default: current directory)
   --permission <mode>       yolo (default), allow-session, ask, auto-read
+  --sandbox [mode]          Sandbox run_shell: workspace (default) or strict (no network)
+  --no-sandbox              Disable OS sandboxing for run_shell
   --cache-retention <time>  Prompt cache lifetime on Claude lanes: 5m or 1h
   --plain                   No colors, spinner, or cursor movement
   --no-color                No colors
@@ -93,9 +96,22 @@ Exit codes: 0 success, 1 failure or failed bench gate, 2 invalid usage, 130 inte
 const MAX_PIPED_BYTES = 1 << 20;
 const PIPE_NOTICE_DELAY_MS = 3_000;
 const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "auto-read", "allow-session", "yolo"];
+const SANDBOX_MODES: readonly SandboxMode[] = ["off", "workspace", "strict"];
 const EFFORTS: readonly EffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MCP_ACTIONS = ["list", "add", "remove", "trust", "login", "logout"] as const;
 const CACHE_RETENTIONS = ["5m", "1h"] as const;
+const SESSION_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-p",
+  "--print",
+  "--lane",
+  "--model",
+  "--effort",
+  "--session",
+  "--resume",
+  "--dir",
+  "--permission",
+  "--cache-retention",
+]);
 const CLOSED_STREAM_CODES: ReadonlySet<string | undefined> = new Set([
   "EPIPE",
   "EIO",
@@ -177,6 +193,7 @@ export interface SessionCommand extends DisplayOptions {
   resumeId?: string;
   continueLatest?: boolean;
   permissionMode?: PermissionMode;
+  sandboxMode?: SandboxMode;
   cacheRetention?: (typeof CACHE_RETENTIONS)[number];
   prompt?: string;
   json?: boolean;
@@ -308,6 +325,66 @@ function readPositiveInteger(option: string, value: string | undefined): number 
   throw new CliUsageError(`--${option} needs a positive integer`);
 }
 
+function readSandboxMode(value: string): SandboxMode | undefined {
+  const normalized = value.trim().toLowerCase();
+  return (SANDBOX_MODES as readonly string[]).includes(normalized)
+    ? (normalized as SandboxMode)
+    : undefined;
+}
+
+function extractSandboxOption(argv: readonly string[]): {
+  args: string[];
+  sandboxMode?: SandboxMode;
+} {
+  const args: string[] = [];
+  let sandboxMode: SandboxMode | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      args.push(...argv.slice(i));
+      break;
+    }
+    if (SESSION_VALUE_OPTIONS.has(arg)) {
+      args.push(arg);
+      if (i + 1 < argv.length) {
+        args.push(argv[i + 1]!);
+        i += 1;
+      }
+      continue;
+    }
+    if (arg === "--no-sandbox") {
+      sandboxMode = "off";
+      continue;
+    }
+    if (arg.startsWith("--sandbox=")) {
+      const raw = arg.slice("--sandbox=".length);
+      if (!raw.trim()) throw new CliUsageError("--sandbox needs a mode (workspace, strict, or off)");
+      const parsed = readSandboxMode(raw);
+      if (!parsed) {
+        throw new CliUsageError(`--sandbox does not accept ${raw}. Use workspace, strict, or off.`);
+      }
+      sandboxMode = parsed;
+      continue;
+    }
+    if (arg === "--sandbox") {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        const parsed = readSandboxMode(next);
+        if (!parsed) {
+          throw new CliUsageError(`--sandbox does not accept ${next}. Use workspace, strict, or off.`);
+        }
+        sandboxMode = parsed;
+        i += 1;
+      } else {
+        sandboxMode = "workspace";
+      }
+      continue;
+    }
+    args.push(arg);
+  }
+  return { args, sandboxMode };
+}
+
 function parseBenchArgs(args: string[]): CliCommand {
   const values = parseOptions(args, BENCH_OPTIONS);
   if (values.help) return { command: "help" };
@@ -380,7 +457,8 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
   if (first !== undefined && !first.startsWith("-")) {
     throw new CliUsageError(`Unknown command "${first}"`);
   }
-  const values = parseOptions([...argv], SESSION_OPTIONS);
+  const { args: sessionArgv, sandboxMode } = extractSandboxOption(argv);
+  const values = parseOptions(sessionArgv, SESSION_OPTIONS);
   if (values.help) return { command: "help" };
   if (values.version) return { command: "version" };
   const targets = [values.session, values.resume, values.continue].filter(Boolean);
@@ -397,6 +475,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     resumeId: values.resume,
     continueLatest: values.continue,
     permissionMode: pickValue("permission", values.permission, PERMISSION_MODES),
+    ...(sandboxMode !== undefined ? { sandboxMode } : {}),
     cacheRetention: pickValue("cache-retention", values["cache-retention"], CACHE_RETENTIONS),
     prompt: values.print,
     json: values.json,
@@ -609,7 +688,7 @@ async function startSession(
   { input, output, error }: CliStreams,
   signal: AbortSignal,
 ): Promise<number> {
-  const { dir, prompt, json, plain, noColor, noMotion, effort, permissionMode, cacheRetention } = command;
+  const { dir, prompt, json, plain, noColor, noMotion, effort, permissionMode, sandboxMode, cacheRetention } = command;
   requireDirectory(dir);
   const { chooseLane, hasSession, runHeadless, runRepl } = await import("./repl.js");
   const target = await readTarget(command);
@@ -620,6 +699,7 @@ async function startSession(
     sessionId,
     effort,
     permissionMode,
+    sandboxMode,
     cacheRetention,
     plain,
     noColor,

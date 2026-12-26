@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parsePermissionRules, type PermissionRule } from "../core/permission-rules.js";
+import { normalizeSandboxConfig, type SandboxMode } from "../core/sandbox.js";
 import type { PermissionMode, PricingEntry } from "../core/types.js";
 import {
   mergeMcpServers,
@@ -31,6 +32,7 @@ export interface WorkspaceConfig {
 
 export interface UserConfig extends WorkspaceConfig {
   permission?: PermissionMode;
+  sandbox?: SandboxMode | boolean;
   pricing?: Record<string, PricingEntry>;
   search?: SearchSettings;
   plugins?: PluginSetting[];
@@ -147,6 +149,10 @@ const USER_RULES: Readonly<Record<keyof UserConfig, Rule>> = {
     accepts: (value) => parsePermissionRules(value) !== undefined,
   },
   permission: oneOf(PERMISSION_MODES),
+  sandbox: {
+    expected: 'false, true, "off", "workspace", or "strict"',
+    accepts: (value) => normalizeSandboxConfig(value) !== undefined,
+  },
   pricing: {
     expected: "an object of complete pricing entries keyed by model id",
     accepts: (value) => isObject(value) && Object.values(value).every(isPricingEntry),

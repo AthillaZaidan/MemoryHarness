@@ -33,6 +33,11 @@ import {
 } from "../core/permissions.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import { readMedia, type SupportsMedia } from "../core/read-media.js";
+import {
+  wrapSandboxedCommand,
+  type SandboxMode,
+  type WrappedCommand,
+} from "../core/sandbox.js";
 import { createUnattendedShellEnv } from "../core/shell-env.js";
 import type {
   PermissionPolicy,
@@ -267,6 +272,8 @@ export interface CodingToolsOptions {
   env?: NodeJS.ProcessEnv;
   shellTimeoutMs?: number;
   shellCaptureCapBytes?: number;
+  sandboxMode?: SandboxMode;
+  sandboxExtraWritePaths?: readonly string[];
   outputLimits?: Partial<ToolOutputLimits>;
   supportsMedia?: SupportsMedia;
   startBackground?: (command: string) => Promise<ToolExecution>;
@@ -1322,6 +1329,15 @@ export class CodingTools {
       return started;
     }
 
+    const shellEnv = createUnattendedShellEnv(this.options.env ?? process.env);
+    const wrapped = wrapSandboxedCommand(command, {
+      mode: this.options.sandboxMode ?? "off",
+      workspaceRoot: cwd,
+      cwd,
+      env: shellEnv,
+      extraWritePaths: this.options.sandboxExtraWritePaths,
+    });
+
     const target = await this.options.beginShellCapture?.(command);
     const captureFd = target ? openSync(target.partialPath, "wx", 0o600) : undefined;
     const cap = this.options.shellCaptureCapBytes ?? SHELL_CAPTURE_CAP_BYTES;
@@ -1330,7 +1346,7 @@ export class CodingTools {
     const startedAt = Date.now();
 
     try {
-      const outcome = await this.spawnShell(command, cwd, timeoutMs, signal, (chunk) =>
+      const outcome = await this.spawnShell(wrapped, shellEnv, cwd, timeoutMs, signal, (chunk) =>
         capture.append(chunk),
       );
       if (outcome.handedOff) {
@@ -1377,7 +1393,8 @@ export class CodingTools {
   }
 
   private spawnShell(
-    command: string,
+    wrapped: WrappedCommand,
+    env: NodeJS.ProcessEnv,
     cwd: string,
     timeoutMs: number,
     signal: AbortSignal | undefined,
@@ -1391,9 +1408,9 @@ export class CodingTools {
     handedOff?: ChildProcess;
   }> {
     return new Promise((resolve, reject) => {
-      const child = spawn("/bin/sh", ["-c", command], {
+      const child = spawn(wrapped.file, wrapped.args, {
         cwd,
-        env: createUnattendedShellEnv(this.options.env ?? process.env),
+        env,
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });

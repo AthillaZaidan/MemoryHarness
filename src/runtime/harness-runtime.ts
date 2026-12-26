@@ -3,6 +3,7 @@ import type { LaneExtensions, WorkspaceHooks } from "../api-lane/factory.js";
 import { CORE_TOOL_DEFINITIONS } from "../api-lane/tools.js";
 import type { HarnessTool } from "../api-lane/toolset.js";
 import { matchesWildcard } from "../core/permission-rules.js";
+import type { SandboxMode } from "../core/sandbox.js";
 import type { Clock, PermissionPolicy, SessionStore } from "../core/types.js";
 import type { AgentDefinition } from "../customize/agents.js";
 import { NO_CUSTOMIZATIONS, type Customizations } from "../customize/index.js";
@@ -35,6 +36,8 @@ interface SharedOptions {
   mcp?: McpHub;
   plugins?: PluginHost;
   clock?: Clock;
+  sandboxMode?: SandboxMode;
+  sandboxExtraWritePaths?: readonly string[];
 }
 
 export interface HarnessRuntimeOptions extends SharedOptions {
@@ -93,6 +96,8 @@ export class HarnessRuntime implements AgentRuntime {
       cwd: store.projectRoot,
       logDir: path.join(store.sessionDir, "background"),
       notices: this.notices,
+      sandboxMode: options.sandboxMode,
+      sandboxExtraWritePaths: options.sandboxExtraWritePaths,
     });
     this.agents = membership?.manager ?? this.createAgentManager();
     this.membership =

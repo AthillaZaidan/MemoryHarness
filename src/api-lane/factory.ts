@@ -67,7 +67,12 @@ type LaneTuning = Pick<
 
 type ToolTuning = Pick<
   CodingToolsOptions,
-  "env" | "shellTimeoutMs" | "shellCaptureCapBytes" | "outputLimits"
+  | "env"
+  | "shellTimeoutMs"
+  | "shellCaptureCapBytes"
+  | "outputLimits"
+  | "sandboxMode"
+  | "sandboxExtraWritePaths"
 >;
 
 export type WorkspaceHooks = Pick<CodingToolsOptions, "beforeEdit" | "afterEdit" | "afterShell">;
@@ -317,6 +322,8 @@ function wireLane(store: SessionStore, options: WiredApiLaneOptions): WiredApiLa
     env: options.env,
     shellTimeoutMs: options.shellTimeoutMs,
     shellCaptureCapBytes: options.shellCaptureCapBytes,
+    sandboxMode: options.sandboxMode,
+    sandboxExtraWritePaths: options.sandboxExtraWritePaths,
     outputLimits: { ...DEFAULT_OUTPUT_LIMITS, ...options.outputLimits },
     supportsMedia,
     startBackground: options.startBackground,

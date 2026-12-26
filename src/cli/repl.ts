@@ -43,6 +43,11 @@ import { defaultContextBudgetTokens } from "../core/context-window.js";
 import { KeyStore } from "../core/credentials.js";
 import { describeLimit, describeReset, LimitBook, percentLeft } from "../core/limits.js";
 import { ProjectGrants } from "../core/project-grants.js";
+import {
+  detectSandboxSupport,
+  normalizeSandboxConfig,
+  type SandboxMode,
+} from "../core/sandbox.js";
 import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
 import { forkSession, validateForkSessionId } from "../core/session-fork.js";
 import { loadPricingTable } from "../core/telemetry.js";
@@ -251,6 +256,7 @@ export interface LaneTarget {
 
 export interface LaneSettings {
   permissionMode?: PermissionMode;
+  sandboxMode?: SandboxMode;
   cacheRetention?: "5m" | "1h";
   pricingTable?: PricingTable;
   effort?: string;
@@ -513,7 +519,7 @@ function parseEffort(value: string): EffortLevel | undefined {
 
 export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
-  const { permissionMode, effort, contextBudgetTokens, instructions, getSteering } = request;
+  const { permissionMode, sandboxMode, effort, contextBudgetTokens, instructions, getSteering } = request;
   const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground, shellHandOff } = request;
   const { toolHooks, readableRoots } = request;
   const resolvedBudget = contextBudgetTokens ?? defaultContextBudget(request);
@@ -551,6 +557,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     contextBudgetTokens: resolvedBudget,
     store,
     permissions,
+    sandboxMode,
     laneId,
     modelId,
     clock,
@@ -949,9 +956,17 @@ export class ReplSession {
     this.clock = options.clock ?? systemClock;
     this.createLane = options.createLane ?? createDefaultLane;
     this.runEval = options.runEval;
-    const { permissionMode = "ask", cacheRetention, pricingTable } = options;
+    const { permissionMode = "ask", sandboxMode, cacheRetention, pricingTable } = options;
     const { effort, contextBudgetTokens, limits = new LimitBook() } = options;
-    this.settings = { permissionMode, cacheRetention, pricingTable, effort, contextBudgetTokens, limits };
+    this.settings = {
+      permissionMode,
+      sandboxMode,
+      cacheRetention,
+      pricingTable,
+      effort,
+      contextBudgetTokens,
+      limits,
+    };
     this.services = getSessionServices(store, { clock: this.clock, pricingTable });
     this.grants = new ProjectGrants(options);
     this.permissions = new RulePermissionPolicy({
@@ -986,6 +1001,7 @@ export class ReplSession {
       clock: this.clock,
       customizations: this.customizations,
       permissions: this.permissions,
+      sandboxMode: this.settings.sandboxMode,
       search: options.search,
       mcp: options.mcp,
       plugins: options.plugins,
@@ -2382,7 +2398,11 @@ export class ReplSession {
       case "mcp":
         return renderMcpServers(mcp?.list() ?? [], caps);
       case "doctor":
-        return runDoctor({ workspace: projectRoot, homeDir }).then((found) => renderDoctorReport(found, { caps }));
+        return runDoctor({
+          workspace: projectRoot,
+          homeDir,
+          sandboxMode: this.settings.sandboxMode,
+        }).then((found) => renderDoctorReport(found, { caps }));
       case "help":
         return `The user can also ask for these in plain words: undo, redo, another model, cost, compact, a new or earlier session, export, setup problems, agents.\n\n${this.renderHelp(caps)}`;
     }
@@ -2764,8 +2784,16 @@ export class ReplSession {
       sanitizeText(`${action.padEnd(5)} ${tool} ${pattern}`);
     const section = (title: string, lines: readonly string[]): string[] =>
       lines.length > 0 ? ["", title, ...lines.map((line) => `  ${line}`)] : [];
+    const mode = this.settings.sandboxMode ?? "off";
+    const support = detectSandboxSupport();
+    const sandboxDetail = support.supported
+      ? mode === "off"
+        ? `${support.backend} available`
+        : support.backend
+      : `unavailable: ${support.reason ?? "no supported OS sandbox backend"}`;
     return [
       `Permission mode: ${this.permissions.mode}`,
+      `Sandbox: ${mode} (${sandboxDetail})`,
       ...section("Rules from ~/.memoryharness/config.json", user.map(describe)),
       ...section("Rules from .memoryharness.json", workspace.map(describe)),
       ...section(
@@ -2903,7 +2931,11 @@ export class ReplSession {
   private async diagnose(): Promise<void> {
     const { projectRoot: workspace, homeDir } = this.options;
     this.screen.setStatus("checking");
-    const report = await runDoctor({ workspace, homeDir });
+    const report = await runDoctor({
+      workspace,
+      homeDir,
+      sandboxMode: this.settings.sandboxMode,
+    });
     this.screen.setStatus(undefined);
     this.print(renderDoctorReport(report, { caps: this.screen.caps }));
   }
@@ -3910,6 +3942,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     ...options,
     baseDir: options.baseDir ?? (homeDir && path.join(homeDir, ".memoryharness")),
     permissionMode: options.permissionMode ?? config.permission,
+    sandboxMode: options.sandboxMode ?? normalizeSandboxConfig(user.sandbox),
     effort: options.effort ?? config.effort,
     contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
     theme: options.theme ?? config.theme,

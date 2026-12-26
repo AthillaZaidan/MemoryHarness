@@ -10,6 +10,7 @@ import {
   type HarnessTool,
 } from "../api-lane/toolset.js";
 import type { ShellHandOff, ToolExecution } from "../api-lane/tools.js";
+import { wrapSandboxedCommand, type SandboxMode } from "../core/sandbox.js";
 import { createUnattendedShellEnv } from "../core/shell-env.js";
 import { registerChildProcess, unregisterChildProcess } from "../core/process-registry.js";
 import type { NoticeBoard } from "./notices.js";
@@ -41,6 +42,8 @@ export interface BackgroundShellsOptions {
   logDir: string;
   notices: NoticeBoard;
   env?: NodeJS.ProcessEnv;
+  sandboxMode?: SandboxMode;
+  sandboxExtraWritePaths?: readonly string[];
   now?: () => number;
   earlyExitMs?: number;
   onExit?: (job: ShellJobView) => void;
@@ -78,13 +81,23 @@ class ShellJob implements ShellJobView {
     this.now = options.now ?? Date.now;
     this.startedAt = adopted?.startedAt ?? this.now();
     this.logPath = path.join(options.logDir, `${id}.log`);
+    const shellEnv = createUnattendedShellEnv(options.env ?? process.env);
+    const wrapped = adopted
+      ? undefined
+      : wrapSandboxedCommand(command, {
+          mode: options.sandboxMode ?? "off",
+          workspaceRoot: options.cwd,
+          cwd: options.cwd,
+          env: shellEnv,
+          extraWritePaths: options.sandboxExtraWritePaths,
+        });
     mkdirSync(options.logDir, { recursive: true, mode: 0o700 });
     this.fd = openSync(this.logPath, "w+", 0o600);
     this.child =
       adopted?.child ??
-      spawn("/bin/sh", ["-c", command], {
+      spawn(wrapped!.file, wrapped!.args, {
         cwd: options.cwd,
-        env: createUnattendedShellEnv(options.env ?? process.env),
+        env: shellEnv,
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
