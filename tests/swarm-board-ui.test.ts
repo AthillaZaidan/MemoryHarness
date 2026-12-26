@@ -280,6 +280,26 @@ describe("renderSwarmBoardScreen width & sizing safety", () => {
     );
     expect(scrolled.cursorCol!).toBeLessThan(14);
     expect(displayWidth(scrolled.lines[scrolled.cursorRow!]!)).toBeLessThanOrEqual(14);
+
+    // Tab expansion before cursor adjusts cursorCol accurately ("> " = 2, "a    " = 5 -> col 7)
+    const tabbed = renderSwarmBoardScreen(
+      makePicture({ draft: "a\tb", draftCursor: 2 }),
+      plainCaps,
+      40,
+      12,
+    );
+    expect(tabbed.lines[tabbed.cursorRow!]).toContain("> a    b");
+    expect(tabbed.cursorCol).toBe(7);
+
+    // Stripped ANSI escape before cursor adjusts cursorCol accurately ("> " = 2, "he" = 2 -> col 4)
+    const escaped = renderSwarmBoardScreen(
+      makePicture({ draft: "\x1b[31mhello", draftCursor: 7 }),
+      plainCaps,
+      40,
+      12,
+    );
+    expect(escaped.lines[escaped.cursorRow!]).toContain("> hello");
+    expect(escaped.cursorCol).toBe(4);
   });
 });
 
@@ -319,7 +339,7 @@ describe("inline token highlighting", () => {
       ts: "2026-12-26T15:00:00Z",
       channel: "main",
       agent: "parser",
-      text: "Ping @coordinator and @all in @#parser — email user@example.com stays plain. [done] after [stall].",
+      text: "Ping @coordinator and @all in @#parser — emails user@example.com and foo.bar@example.com stay plain. [done] after [stall].",
       mentions: ["coordinator"],
       channelMentions: ["parser"],
     };
@@ -341,8 +361,9 @@ describe("inline token highlighting", () => {
     expect(raw).toContain("\x1b[1m\x1b[38;5;107m[done]\x1b[39m\x1b[22m");
     // Bold+warning (honey 221) for [stall]
     expect(raw).toContain("\x1b[1m\x1b[38;5;221m[stall]\x1b[39m\x1b[22m");
-    // Email address is NOT treated as an @mention
+    // Email addresses (including dotted local part) are NOT treated as @mentions
     expect(raw).toContain("user@example.com");
+    expect(raw).toContain("foo.bar@example.com");
     expect(raw).not.toContain("38;5;209m@example");
 
     // Plain mode has exact same visible text with no escapes
@@ -354,6 +375,29 @@ describe("inline token highlighting", () => {
     );
     expect(plain.lines.join("\n")).not.toContain("\x1b");
     expect(stripAnsi(raw)).toContain("user@example.com");
+    expect(stripAnsi(raw)).toContain("foo.bar@example.com");
+  });
+
+  test("matches @mentions, @all, and @#channels case-insensitively", () => {
+    const msg: SwarmBoardMessageView = {
+      seq: 21,
+      ts: "2026-12-26T15:01:00Z",
+      channel: "main",
+      agent: "parser",
+      text: "Check @Coordinator, @ALL, and @#Parser.",
+      mentions: ["coordinator"],
+      channelMentions: ["parser"],
+    };
+    const raw = renderSwarmBoardScreen(
+      makePicture({ messages: [msg], headSeq: 21 }),
+      richCaps,
+      120,
+      24,
+    ).lines.join("\n");
+
+    expect(raw).toContain("\x1b[1m\x1b[38;5;209m@Coordinator\x1b[39m\x1b[22m");
+    expect(raw).toContain("\x1b[1m\x1b[38;5;215m@ALL\x1b[39m\x1b[22m");
+    expect(raw).toContain("\x1b[1m\x1b[38;5;110m@#Parser\x1b[39m\x1b[22m");
   });
 
   test("uses light theme palette when caps.theme is light", () => {

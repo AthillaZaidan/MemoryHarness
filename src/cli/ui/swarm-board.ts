@@ -89,7 +89,7 @@ const WORKER_COLORS: readonly StyleName[] = [
 ];
 
 const INLINE_TOKEN_RE =
-  /(?<![A-Za-z0-9_])(@#[A-Za-z0-9][A-Za-z0-9._-]*|@[A-Za-z0-9][A-Za-z0-9_-]*)|(\[done\]|\[stall\])/g;
+  /(?<![A-Za-z0-9_.])(@#[A-Za-z0-9][A-Za-z0-9_-]*|@[A-Za-z0-9][A-Za-z0-9_-]*)|(\[done\]|\[stall\])/g;
 
 function sep(caps: TermCaps): string {
   return caps.unicode ? " · " : " | ";
@@ -203,6 +203,21 @@ function sanitizeDraft(text: string | undefined): string {
   return expandTabs(sanitizeText(text)).replace(/\n+/g, " ");
 }
 
+function sanitizeDraftWithCursor(
+  rawText: string | undefined,
+  rawCursor: number | undefined,
+): { draft: string; cursor: number } {
+  if (!rawText) return { draft: "", cursor: 0 };
+  const draft = sanitizeDraft(rawText);
+  if (rawCursor === undefined) return { draft, cursor: draft.length };
+  let split = Math.max(0, Math.min(rawText.length, Math.floor(rawCursor)));
+  if (split > 0 && rawText[split - 1] === "\r" && rawText[split] === "\n") {
+    split += 1;
+  }
+  const cursor = Math.min(draft.length, sanitizeDraft(rawText.slice(0, split)).length);
+  return { draft, cursor };
+}
+
 function highlightLine(
   line: string,
   caps: TermCaps,
@@ -217,14 +232,14 @@ function highlightLine(
       if (tagToken === "[stall]") return style(caps, ["bold", "warning"], tagToken);
       if (!mentionToken) return full;
       if (mentionToken.startsWith("@#")) {
-        const bare = mentionToken.slice(2);
+        const bare = mentionToken.slice(2).toLowerCase();
         const isKnown =
           channelMentions.size === 0 || channelMentions.has(bare) || channelMentions.has(`#${bare}`);
         return style(caps, isKnown ? ["bold", "frost"] : "frost", mentionToken);
       }
-      const bare = mentionToken.slice(1);
+      const bare = mentionToken.slice(1).toLowerCase();
       if (bare === "all") return style(caps, ["bold", "accent"], mentionToken);
-      const isKnown = mentions.size === 0 || mentions.has(bare) || mentions.has(mentionToken);
+      const isKnown = mentions.size === 0 || mentions.has(bare) || mentions.has(`@${bare}`);
       return style(caps, isKnown ? ["bold", "ember"] : "ember", mentionToken);
     },
   );
@@ -452,8 +467,8 @@ function renderMessageLines(
     const cleanChannel = sanitizeLine(message.channel);
     const channelText = showChannel ? ` ${formatChannelName(cleanChannel)}` : "";
     const cleanAgent = sanitizeLine(message.agent) || "unknown";
-    const mentions = new Set(message.mentions.map((m) => sanitizeLine(m)));
-    const channelMentions = new Set(message.channelMentions.map((c) => sanitizeLine(c)));
+    const mentions = new Set(message.mentions.map((m) => sanitizeLine(m).toLowerCase()));
+    const channelMentions = new Set(message.channelMentions.map((c) => sanitizeLine(c).toLowerCase()));
 
     const badgePlain = `${seqText} ${timeText}${channelText} ${cleanAgent}`;
     const agentColor = senderStyle(cleanAgent, memberByName);
@@ -531,7 +546,7 @@ function renderComposerLine(
   const promptWidth = displayWidth(COMPOSER_PROMPT);
   const innerWidth = Math.max(0, width - promptWidth);
   const prompt = style(caps, "ember", COMPOSER_PROMPT);
-  const draft = sanitizeDraft(picture.draft);
+  const { draft, cursor: rawCursor } = sanitizeDraftWithCursor(picture.draft, picture.draftCursor);
 
   if (draft === "") {
     const placeholder = sanitizeLine(
@@ -546,8 +561,6 @@ function renderComposerLine(
   }
 
   const allGraphemes = graphemes(draft);
-  const rawCursor =
-    picture.draftCursor === undefined ? draft.length : Math.max(0, Math.min(draft.length, Math.floor(picture.draftCursor)));
 
   let cursorIndex = 0;
   let utf16Pos = 0;
