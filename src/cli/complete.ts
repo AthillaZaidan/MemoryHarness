@@ -23,6 +23,7 @@ const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold"]);
 const DIFF_COMMANDS: ReadonlySet<string> = new Set(["/diff"]);
 const RESTORE_COMMANDS: ReadonlySet<string> = new Set(["/restore"]);
 const SESSION_COMMANDS: ReadonlySet<string> = new Set(["/resume", "/session", "/sessions"]);
+const ANALYTICS_COMMANDS: ReadonlySet<string> = new Set(["/analytics"]);
 const SWARM_COMMAND = "/swarm";
 const SWARM_SUBCOMMANDS = ["board", "status", "post", "channel", "kill", "monitor"] as const;
 const SWARM_CHANNEL_OPS = ["list", "create", "subscribe", "unsubscribe", "archive"] as const;
@@ -108,6 +109,13 @@ function candidatesFor(
     return [];
   }
   if (SESSION_COMMANDS.has(command) && isFirstArgument) return sessionIds?.() ?? [];
+  if (ANALYTICS_COMMANDS.has(command)) {
+    if (words.at(-1) === "--days") return [];
+    const options: string[] = [];
+    if (!words.includes("--all")) options.push("--all");
+    if (!words.includes("--days")) options.push("--days");
+    return options;
+  }
   if (DIFF_COMMANDS.has(command) && isFirstArgument) {
     return [...(branchIds?.() ?? []), ...(artifactRefs?.() ?? [])];
   }

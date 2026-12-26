@@ -16,6 +16,8 @@ Usage:
   mh [options]                 Start an interactive session
   mh -p <prompt> [options]     Run one prompt and print the answer
   mh sessions [words]          List this project's sessions, or those that mention the words
+  mh analytics [--all] [--days <n>] [--json] [--dir <workspace>]
+                               Show cross-session cost, cache reuse, and offloading savings
   mh login [account]           Sign in to Claude or Google, or save an API key
   mh logout <account>          Sign out, or remove a saved API key
   mh mcp <action>              List, add, remove, approve, or sign in to MCP servers
@@ -127,6 +129,12 @@ const DISPLAY_OPTIONS = {
   "no-color": { type: "boolean" },
 } as const;
 const REPORT_OPTIONS = { ...HELP_OPTION, ...DISPLAY_OPTIONS } as const;
+const ANALYTICS_OPTIONS = {
+  ...REPORT_OPTIONS,
+  all: { type: "boolean" },
+  days: { type: "string" },
+  json: { type: "boolean" },
+} as const;
 const SESSION_OPTIONS = {
   ...REPORT_OPTIONS,
   version: { type: "boolean", short: "v" },
@@ -230,6 +238,7 @@ export type CliCommand =
     }
   | ({ command: "doctor" } & DisplayOptions)
   | ({ command: "sessions"; query: string } & DisplayOptions)
+  | ({ command: "analytics"; allProjects: boolean; days?: number; json: boolean } & DisplayOptions)
   | ({ command: "plugins"; action: "list" | "trust" } & DisplayOptions)
   | ({ command: "mcp"; request: Omit<McpCommand, "projectRoot"> } & DisplayOptions)
   | ({ command: "login" | "logout"; account?: string } & DisplayOptions)
@@ -453,6 +462,18 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     const values = parseOptions(argv.slice(1 + words.length), REPORT_OPTIONS);
     if (values.help) return { command: "help" };
     return { command: first, query: words.join(" "), ...readDisplayOptions(values) };
+  }
+  if (first === "analytics") {
+    const values = parseOptions(argv.slice(1), ANALYTICS_OPTIONS);
+    if (values.help) return { command: "help" };
+    const days = readPositiveInteger("days", values.days);
+    return {
+      command: "analytics",
+      allProjects: values.all ?? false,
+      ...(days !== undefined ? { days } : {}),
+      json: values.json ?? false,
+      ...readDisplayOptions(values),
+    };
   }
   if (first === "doctor") {
     const values = parseOptions(argv.slice(1), REPORT_OPTIONS);
@@ -832,6 +853,21 @@ async function dispatch(
       const caps = detectTermCaps({ stream: output as TermStream, plain, noColor });
       const readPiped = (): Promise<string> => readPipedInput(input, error);
       return runLoginCommand({ action, name }, { input, output, caps, readPiped });
+    }
+    case "analytics": {
+      const { dir, allProjects, days, json, plain, noColor } = command;
+      requireDirectory(dir);
+      const { collectAnalytics } = await import("../core/analytics.js");
+      const report = collectAnalytics({ projectRoot: dir, allProjects, days });
+      if (json) {
+        streams.output.write(`${JSON.stringify(report, null, 2)}\n`);
+        return 0;
+      }
+      const { detectTermCaps } = await import("./ui/caps.js");
+      const { renderAnalytics } = await import("./ui/analytics-view.js");
+      const caps = detectTermCaps({ stream: streams.output as TermStream, plain, noColor });
+      streams.output.write(`${renderAnalytics(report, caps)}\n`);
+      return 0;
     }
     case "repl":
       return startSession(command, streams, signal);

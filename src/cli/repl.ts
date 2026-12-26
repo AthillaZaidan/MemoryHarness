@@ -50,6 +50,7 @@ import {
 } from "../core/sandbox.js";
 import { FileSessionStore, resolveSessionDir, visibleRecords } from "../core/session-store.js";
 import { forkSession, validateForkSessionId } from "../core/session-fork.js";
+import { collectAnalytics } from "../core/analytics.js";
 import { loadPricingTable } from "../core/telemetry.js";
 import {
   systemClock,
@@ -189,6 +190,7 @@ import { LiveScreen } from "./ui/live-screen.js";
 import type { Period } from "./ui/timeline.js";
 import { cascade, easeOut, type Hue, play, renderSap, type Reveal, wipe } from "./ui/motion.js";
 import { InlineScreen, SAP_FRAMES, type Screen } from "./ui/screen.js";
+import { renderAnalytics } from "./ui/analytics-view.js";
 import { renderTrunkStats } from "./ui/stats.js";
 import { buildSessionTree, renderTree } from "./ui/tree.js";
 import {
@@ -2201,6 +2203,14 @@ export class ReplSession {
         usage: "/stats",
         summary: "Show cache hit rate, cost, tokens, limits left, and lane warmth (alias /cost)",
         run: () => this.unfurl((growth) => this.renderStats(easeOut(growth))),
+      },
+      {
+        name: "analytics",
+        isInstant: true,
+        group: "Session",
+        usage: "/analytics [--all] [--days <n>]",
+        summary: "Show cross-session cost, cache reuse, and offloading savings",
+        run: (rest) => this.showAnalytics(rest),
       },
       {
         name: "tasks",
@@ -4368,6 +4378,44 @@ export class ReplSession {
         reset: describeReset(window, now),
       })),
     );
+  }
+
+  private showAnalytics(rest: string): void {
+    const tokens = rest.trim() ? rest.trim().split(/\s+/) : [];
+    let allProjects = false;
+    let days: number | undefined;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]!;
+      if (token === "--all") {
+        allProjects = true;
+      } else if (token === "--days") {
+        const value = tokens[i + 1];
+        const parsed = value === undefined ? Number.NaN : Number(value);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new UsageError("--days needs a positive integer. Usage: /analytics [--all] [--days <n>]");
+        }
+        days = parsed;
+        i += 1;
+      } else if (token.startsWith("--days=")) {
+        const value = token.slice("--days=".length);
+        const parsed = value === "" ? Number.NaN : Number(value);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new UsageError("--days needs a positive integer. Usage: /analytics [--all] [--days <n>]");
+        }
+        days = parsed;
+      } else {
+        throw new UsageError(`Unknown argument "${token}". Usage: /analytics [--all] [--days <n>]`);
+      }
+    }
+    const report = collectAnalytics({
+      projectRoot: this.options.projectRoot,
+      baseDir: this.options.baseDir,
+      allProjects,
+      days,
+      pricingTable: this.settings.pricingTable,
+      clock: this.clock,
+    });
+    this.print(renderAnalytics(report, this.screen.caps));
   }
 
   private renderStats(growth = 1, caps = this.screen.caps): string {
