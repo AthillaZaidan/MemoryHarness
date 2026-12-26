@@ -1425,9 +1425,11 @@ function extractTsJsOutline(
             sym.endLine = header.endIdx + 1;
           }
         }
-        // Exported const (function expression / arrow function / constant)
-        else if (/^export\s+const\s+([A-Za-z_$][\w$]*)\b/.test(trimmedClean)) {
-          const m = /^export\s+const\s+([A-Za-z_$][\w$]*)\b/.exec(trimmedClean)!;
+        // Exported or top-level UPPER_SNAKE / function-expression const
+        else if (/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\b/.test(trimmedClean)) {
+          const m = /^(export\s+)?const\s+([A-Za-z_$][\w$]*)\b/.exec(trimmedClean)!;
+          const isExported = Boolean(m[1]);
+          const name = m[2]!;
           const header = collectHeaderText(sanitized, idx, 20, {
             skipReturnTypeBraces: true,
           });
@@ -1436,31 +1438,34 @@ function extractTsJsOutline(
             /=\s*(?:async\s*)?(?:<[^>]*>\s*)?\([^)]*\)\s*(?::[^=]+)?=>/.test(joined) ||
             /=\s*(?:async\s*)?[A-Za-z_$][\w$]*\s*=>/.test(joined) ||
             /=\s*(?:async\s*)?function\b/.test(joined);
-          const sigText = normalizeSignature(
-            raw.replace(/\/\/.*$/, "").replace(/;\s*$/, "").replace(/\{\s*$/, ""),
-          );
-          const sym: FileSymbol = {
-            kind: isFn ? "function" : "const",
-            name: m[1]!,
-            exported: true,
-            startLine: lineNum,
-            endLine: lineNum,
-            signature: sigText,
-          };
-          symbols.push(sym);
-          if (isFn && header.hasBrace && header.braceLoc) {
-            pending = {
-              sym,
-              opened: false,
-              openLineIdx: header.braceLoc.lineIdx,
-              openColIdx: header.braceLoc.colIdx,
-              closeDepth: braceDepth,
-              bodyDepth: braceDepth + 1,
-              terminateOnSemicolon: false,
-              isContainer: false,
+          const isUpperTable = /^[A-Z][A-Z0-9_]{2,}$/.test(name);
+          if (isExported || isFn || isUpperTable) {
+            const sigText = normalizeSignature(
+              raw.replace(/\/\/.*$/, "").replace(/;\s*$/, "").replace(/\{\s*$/, ""),
+            );
+            const sym: FileSymbol = {
+              kind: isFn ? "function" : "const",
+              name,
+              exported: isExported,
+              startLine: lineNum,
+              endLine: lineNum,
+              signature: sigText,
             };
-          } else {
-            sym.endLine = findConstEndLine(sanitized, idx);
+            symbols.push(sym);
+            if (isFn && header.hasBrace && header.braceLoc) {
+              pending = {
+                sym,
+                opened: false,
+                openLineIdx: header.braceLoc.lineIdx,
+                openColIdx: header.braceLoc.colIdx,
+                closeDepth: braceDepth,
+                bodyDepth: braceDepth + 1,
+                terminateOnSemicolon: false,
+                isContainer: false,
+              };
+            } else {
+              sym.endLine = findConstEndLine(sanitized, idx);
+            }
           }
         }
       } else {
