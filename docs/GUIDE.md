@@ -42,6 +42,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/context` | Show what fills the context: instructions, tools, skills, messages, answers and tool results, with the largest results |
 | `/permissions` | Show or change the mode and this project's saved approvals |
 | `/tasks [<id> \| stop <id\|all>]` | Show agents and background commands, or stop them |
+| `/swarm [<goal> \| board \| status \| post \| channel \| kill \| monitor]` | Coordinate a native agent swarm on a shared reactive board; Alt-S opens the live Swarm Board |
 | `/login [account]`, `/logout [account]` | Sign in or out, or save or remove an API key |
 | `/mcp` | Show the MCP servers; approve, sign in to or restart them |
 | `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
@@ -61,8 +62,8 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 - `/model` changes the model at once and sends nothing. Your next message carries the summary, or for a model that was here before, what changed since. If the new model does not answer, `mh` names the command that goes back. After an interrupted or failed turn, `/model` starts the new model right away so that it can continue the work.
 - Tab completes commands, lanes, models, session ids, branch ids and refs. The up arrow recalls earlier prompts.
 - A multi-line paste stays one prompt.
-- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/diff`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
-- Ctrl-T opens the [agent window](#the-agent-window). Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
+- You can type while the model works. What you type is shown under the running step, and a message reaches the model after that step. If the model only waits for an agent, it stops waiting. `/borrow`, `/tasks`, `/swarm board`, `/swarm status`, `/permissions`, `/stats`, `/context`, `/tree`, `/unfold`, `/diff`, `/skills`, `/export`, `/doctor`, `/bench` and `/help` run at once; other commands wait for the end of the turn.
+- Ctrl-T opens the [agent window](#the-agent-window). Alt-S opens the live Swarm Board when a swarm is active, and Ctrl-T / Alt-S toggle seamlessly between both windows. Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - Ctrl-C stops the current turn. Inside a branch it pauses the branch, and you can continue, `/fold` or `/discard` it. Press it twice when idle to quit.
 
 ### Say it in plain words
@@ -259,6 +260,7 @@ Below it is the conversation of the selected model, and a prompt that writes to 
 | Shift-↑ Shift-↓ | Zoom in and out |
 | Ctrl-X | Stop the selected model |
 | Ctrl-B | Move its running command to the background |
+| Alt-S | Switch to the live Swarm Board when a swarm is active |
 | Esc | Return to the session. A half-written message is kept |
 
 A permission question appears inside the window. It accepts a key only after you stop typing for a moment, so a letter of your message never answers it. If you close the window first, the question moves to the prompt. A terminal below 72 columns or 18 rows shows tabs in place of the timeline.
@@ -295,6 +297,30 @@ An agent runs on the model of the agent that starts it, with one exception: when
 - **Always:** add your own `explore.md` with a `lane`. It replaces the built-in type.
 
 In an agent file, `lane` names a provider and optionally a model. `model: haiku`, `sonnet` or `opus` picks that model when the agent runs on Claude, and `model: inherit` keeps the model of the agent that starts it.
+
+### Agent swarms (`/swarm`)
+
+`/swarm <goal>` turns the current session into a native multi-agent swarm coordinated on a shared, persistent message board (`swarm-board.jsonl` + `swarm-state.json`). In normal sessions, swarm tools and guidance are not attached, so there is zero prompt or tool-schema overhead until you run `/swarm <goal>`.
+
+- `/swarm <goal>`: activates swarm mode, attaches the four swarm tools (`swarm`, `post_message`, `read_board`, `swarm_wait`) to the coordinator and spawned workers, and starts the coordinator turn.
+- `/swarm` or `/swarm board [channel|limit]`: opens the interactive full-screen Swarm Board in a rich terminal, or prints an inline snapshot in plain/piped mode (or when a limit is given). Runs even during an active turn.
+- `/swarm status`: prints the roster, channel summary, and stall monitor state (runs even during an active turn).
+- `/swarm post [#channel] <message>`: posts as `user` to `#channel` (default `#main`), waking `@mentioned` workers or `@coordinator`.
+- `/swarm channel <list | create <name> [topic] | subscribe <ch> <member> | unsubscribe <ch> <member> | archive <ch>>`: manages topic channels.
+- `/swarm kill <name|all> [--delete-branch]`: stops a worker, group prefix, or all live workers. Worktree branches are preserved by default unless `--delete-branch` is passed.
+- `/swarm monitor <on|off|status>`: controls the built-in stall monitor.
+
+Press **Alt-S** at the prompt (or inside the **Ctrl-T** agent window) to open the live Swarm Board:
+
+| Key | What it does |
+| --- | --- |
+| Tab / Shift-Tab | Cycle channels (`*all`, `#main`, `#...`) |
+| ↑ / ↓, Page Up / Down, mouse wheel | Scroll the message feed |
+| Text, then Enter | Post as `user` to the active channel (`#main` when viewing `*all`) |
+| Ctrl-T | Toggle directly to the agent window |
+| Alt-S, Esc, Ctrl-D | Return to the REPL prompt |
+
+When a session with an active `swarm-state.json` is resumed, MemoryHarness automatically restores the swarm board, channels, roster, and coordinator tools.
 
 ## Web search and pages
 

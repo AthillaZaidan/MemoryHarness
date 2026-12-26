@@ -112,6 +112,7 @@ Type a request and press Enter. Type `/` to search commands, `@` to attach a fil
 | `/effort [level]` | Show or change the model's reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/borrow [lane\|model] [task]` | Give another model one task while you keep working |
 | `/tasks` | Show agents and background commands, or stop them |
+| `/swarm [goal\|board\|status\|...]` | Coordinate a native agent swarm on a shared reactive board (Alt-S opens the board) |
 | `/undo`, `/redo` | Take back the last turn and its file changes, or bring it back |
 | `/tree` | Show the trunk, its branches and how each one ended |
 | `/stats` | Show cache hit rate, cost, tokens and what is left of your subscription limits |
@@ -133,6 +134,7 @@ Long work does not hold the prompt.
 - **Let agents change the same files.** Each one can work in [its own copy of the repository](docs/GUIDE.md#agents-with-their-own-copy). When it finishes, its changes are merged into your workspace.
 - **Borrow a second model.** `/borrow gemini check the plan for gaps` starts that model with a summary of the conversation, and you keep the prompt. The answer appears when it is ready, and your main model reads it too.
 - **See and talk to everyone in one window.** Ctrl-T opens the [agent window](docs/GUIDE.md#the-agent-window): a timeline of the main model and every agent, with the conversation of the one you select. You can send any of them a message, answer its permission questions or stop it, and the work goes on behind it.
+- **Coordinate a native swarm.** `/swarm <goal>` starts a persistent message board where a coordinator and workers collaborate via `@mentions` and reactive waits (`swarm_wait`). Press Alt-S to open the live [Swarm Board](docs/GUIDE.md#agent-swarms-swarm), and toggle between it and Ctrl-T anytime.
 - **Let go of a slow command.** Ctrl-B moves the running shell command to the background, or lets the model go on without waiting for an agent.
 - **Look things up during a turn.** `/stats`, `/context`, `/tree`, `/tasks`, `/borrow` and other commands that only read or start something run at once.
 
