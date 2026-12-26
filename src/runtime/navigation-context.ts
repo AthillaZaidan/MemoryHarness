@@ -19,6 +19,7 @@ export const MAX_NAV_MEMORY_ENTRIES = 30;
 export const DEFAULT_REPO_MAP_MAX_BYTES = 2_800;
 export const DEFAULT_STARTING_MAP_MAX_BYTES = 1_600;
 export const DEFAULT_TURN1_STARTING_MAP_MAX_BYTES = 1_400;
+export const DEFAULT_PREPARE_TIMEOUT_MS = 1_500;
 
 const MAX_SUMMARY_CHARS = 120;
 const MAX_RECENT_MEMORY_ENTRIES = 4;
@@ -50,6 +51,7 @@ export interface NavigationContextOptions {
   enabled?: boolean;
   repoMapMaxBytes?: number;
   startingMapMaxBytes?: number;
+  prepareTimeoutMs?: number;
 }
 
 function utf8Bytes(text: string): number {
@@ -289,6 +291,7 @@ export class NavigationContext {
 
   private readonly repoMapMaxBytes: number;
   private readonly startingMapMaxBytes: number;
+  private readonly prepareTimeoutMs: number;
   private readonly modifiedFiles = new Set<string>();
   private frozenMap: string | undefined;
   private frozenHasFiles: boolean | undefined;
@@ -301,6 +304,7 @@ export class NavigationContext {
     this.enabled = options.enabled !== false;
     this.repoMapMaxBytes = options.repoMapMaxBytes ?? DEFAULT_REPO_MAP_MAX_BYTES;
     this.startingMapMaxBytes = options.startingMapMaxBytes ?? DEFAULT_STARTING_MAP_MAX_BYTES;
+    this.prepareTimeoutMs = options.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS;
     this.codeMap =
       options.codeMap ??
       new CodeMapIndex({
@@ -345,7 +349,13 @@ export class NavigationContext {
     if (this.preparePromise !== undefined) {
       return this.preparePromise;
     }
-    this.preparePromise = this.buildFrozenRepoMap(signal)
+    const timeoutSignal =
+      this.prepareTimeoutMs > 0 ? AbortSignal.timeout(this.prepareTimeoutMs) : undefined;
+    const effectiveSignal =
+      signal && timeoutSignal
+        ? AbortSignal.any([signal, timeoutSignal])
+        : (signal ?? timeoutSignal);
+    this.preparePromise = this.buildFrozenRepoMap(effectiveSignal)
       .then((rendered) => {
         this.frozenHasFiles = this.codeMap.getFileCount() > 0;
         this.frozenMap = rendered;

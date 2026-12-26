@@ -3,11 +3,11 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  readdirSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { lstat, readdir, readFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -39,6 +39,9 @@ const MAX_FTS_TERMS = 24;
 const MAX_SYMBOLS_PER_QUERY_FILE = 12;
 const MAX_CO_CHANGES_PER_FILE = 6;
 const MAX_BRIEF_TERMS = 64;
+const MAX_INDEXED_FILES = 3_000;
+const MAX_WALK_DEPTH = 10;
+const MAX_WALK_DIRS = 500;
 
 const WALK_SKIP_DIRS = new Set([
   ".git",
@@ -51,7 +54,57 @@ const WALK_SKIP_DIRS = new Set([
   "venv",
   ".memoryharness",
   ".vibe-wise",
+  "vendor",
+  "__pycache__",
+  "Pods",
+  "DerivedData",
+  "Library",
+  "Applications",
+  "Downloads",
+  "Movies",
+  "Music",
+  "Pictures",
+  "Desktop",
+  "Volumes",
+  "System",
 ]);
+
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function findNearestGitRoot(startDir: string): string | undefined {
+  let current = path.resolve(startDir);
+  for (;;) {
+    if (existsSync(path.join(current, ".git"))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+export function isBroadNonProjectRoot(projectRoot: string): boolean {
+  const canonical = safeRealpath(projectRoot);
+  if (canonical === path.parse(canonical).root) return true;
+  const blocked = new Set<string>([
+    safeRealpath(homedir()),
+    safeRealpath(tmpdir()),
+    "/tmp",
+    "/private/tmp",
+    "/Users",
+    "/home",
+    "/var",
+    "/private/var",
+    "/etc",
+    "/usr",
+    "/opt",
+  ]);
+  return blocked.has(canonical);
+}
 
 const TS_JS_EXT_CANDIDATES = [
   ".ts",
@@ -932,7 +985,11 @@ export class CodeMapIndex {
     if (signal?.aborted) {
       throw Object.assign(new Error("Aborted"), { name: "AbortError" });
     }
-    if (existsSync(path.join(this.projectRoot, ".git"))) {
+    const hasOwnGit = existsSync(path.join(this.projectRoot, ".git"));
+    if (!hasOwnGit && isBroadNonProjectRoot(this.projectRoot)) {
+      return [];
+    }
+    if (hasOwnGit || findNearestGitRoot(this.projectRoot) !== undefined) {
       try {
         const { stdout } = await execFileAsync(
           "git",
@@ -953,23 +1010,26 @@ export class CodeMapIndex {
               !shouldSkipRelPath(p) &&
               detectOutlineLanguage(p) !== undefined,
           );
-        return Array.from(new Set(candidates)).sort();
+        const unique = Array.from(new Set(candidates)).sort();
+        return unique.length > MAX_INDEXED_FILES ? unique.slice(0, MAX_INDEXED_FILES) : unique;
       } catch (err) {
         if (isAbortError(err)) throw err;
-        // Fall through to directory walk
+        // Fall through to bounded async directory walk
       }
     }
 
     const found: string[] = [];
-    const stack: string[] = [this.projectRoot];
-    while (stack.length > 0) {
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: this.projectRoot, depth: 0 }];
+    let visitedDirs = 0;
+    while (queue.length > 0 && visitedDirs < MAX_WALK_DIRS && found.length < MAX_INDEXED_FILES) {
       if (signal?.aborted) {
         throw Object.assign(new Error("Aborted"), { name: "AbortError" });
       }
-      const dir = stack.pop()!;
+      const { dir, depth } = queue.shift()!;
+      visitedDirs += 1;
       let entries;
       try {
-        entries = readdirSync(dir, { withFileTypes: true });
+        entries = await readdir(dir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -977,12 +1037,14 @@ export class CodeMapIndex {
         if (entry.isSymbolicLink()) continue;
         const fullPath = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (WALK_SKIP_DIRS.has(entry.name)) continue;
-          stack.push(fullPath);
+          if (depth >= MAX_WALK_DEPTH) continue;
+          if (entry.name.startsWith(".") || WALK_SKIP_DIRS.has(entry.name)) continue;
+          queue.push({ dir: fullPath, depth: depth + 1 });
         } else if (entry.isFile()) {
           const relPath = toPosixPath(path.relative(this.projectRoot, fullPath));
           if (!shouldSkipRelPath(relPath) && detectOutlineLanguage(relPath) !== undefined) {
             found.push(relPath);
+            if (found.length >= MAX_INDEXED_FILES) break;
           }
         }
       }
@@ -991,7 +1053,7 @@ export class CodeMapIndex {
   }
 
   private async readGitHead(signal?: AbortSignal): Promise<string | undefined> {
-    if (!existsSync(path.join(this.projectRoot, ".git"))) {
+    if (findNearestGitRoot(this.projectRoot) === undefined) {
       return undefined;
     }
     try {

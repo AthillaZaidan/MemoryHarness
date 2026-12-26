@@ -10,13 +10,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   CODE_MAP_FILENAME,
   CodeMapIndex,
   formatQueryResult,
+  isBroadNonProjectRoot,
   resolveCodeMapProjectDir,
 } from "../src/core/code-map.js";
 import { createNavBenchRepo, NAV_BENCH_TASKS } from "../src/eval/nav-bench-fixture.js";
@@ -417,6 +418,49 @@ describe("CodeMapIndex", () => {
       expect(unbornSync.indexedFiles).toBe(2);
     } finally {
       index.close();
+    }
+  });
+
+  test("skips broad non-project roots (homedir/root), dot-dirs, and supports git subdirectories", async () => {
+    const home = homedir();
+    expect(isBroadNonProjectRoot(home)).toBe(true);
+    expect(isBroadNonProjectRoot(path.parse(home).root)).toBe(true);
+
+    const baseDir = makeTempDir("mh-codemap-home-state-");
+    const homeIndex = new CodeMapIndex({ projectRoot: home, baseDir });
+    try {
+      const t0 = performance.now();
+      const res = await homeIndex.sync();
+      const elapsed = performance.now() - t0;
+      expect(res.indexedFiles).toBe(0);
+      expect(elapsed).toBeLessThan(250);
+    } finally {
+      homeIndex.close();
+    }
+
+    // Dot-dirs in non-git workspaces are skipped without walking
+    const dir = makeTempDir("mh-codemap-dots-");
+    mkdirSync(path.join(dir, ".cache", "deep"), { recursive: true });
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+    writeFileSync(path.join(dir, ".cache", "deep", "cached.ts"), "export const skipMe = 1;\n");
+    writeFileSync(path.join(dir, "src", "app.ts"), "export function mainApp() { return 1; }\n");
+
+    const dotIndex = new CodeMapIndex({ projectRoot: dir, baseDir });
+    try {
+      const res = await dotIndex.sync();
+      expect(res.indexedFiles).toBe(1);
+    } finally {
+      dotIndex.close();
+    }
+
+    // Subdirectory inside a git repo still uses git ls-files cleanly
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    const subIndex = new CodeMapIndex({ projectRoot: path.join(dir, "src"), baseDir });
+    try {
+      const res = await subIndex.sync();
+      expect(res.indexedFiles).toBe(1);
+    } finally {
+      subIndex.close();
     }
   });
 });
