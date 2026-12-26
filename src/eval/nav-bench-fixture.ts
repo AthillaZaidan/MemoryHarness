@@ -1,7 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -1608,9 +1607,7 @@ export function applyCreditNote(
 
   const ratio =
     options.prorateRatio === undefined ? 1 : clamp(options.prorateRatio, 0, 1);
-  // BUG: truncates prorated cents with Math.floor instead of Math.round
   const requestedCents = Math.floor(credit.amountCents * ratio);
-  // BUG: caps against totalCents instead of remaining balance (totalCents - creditedCents)
   const capCents = invoice.totalCents;
   const appliedCents = Math.min(requestedCents, capCents);
   const newCreditedCents = invoice.creditedCents + appliedCents;
@@ -1848,10 +1845,8 @@ export function computeRetryDelay(
   jitterRandom = 0,
 ): number {
   validateRetryPolicy(policy);
-  // BUG 1: off-by-one shifts attempt === 0 to multiplier^1 instead of multiplier^0
   const effectiveAttempt = attempt <= 0 ? 1 : attempt;
   const raw = Math.min(policy.maxDelayMs, policy.baseDelayMs * Math.pow(policy.multiplier, effectiveAttempt));
-  // BUG 2: jitter is not clamped to [0, 1] and final delay is not clamped to maxDelayMs
   const jitter = Math.round(raw * policy.jitterRatio * jitterRandom);
   return raw + jitter;
 }
@@ -2392,7 +2387,6 @@ export function scheduleNextRetry(
   jitterRandom = 0,
 ): RetryPlan {
   const resetWindowTriggered = shouldResetRetryWindow(job.lastAttemptMs, nowMs, job.policy);
-  // BUG: ignores resetWindowTriggered and always uses job.attempts instead of resetting to 0
   const attemptUsed = job.attempts;
   if (!resetWindowTriggered && isRetryExhausted(attemptUsed, job.policy)) {
     return {
@@ -2693,7 +2687,6 @@ export class TokenBucketLimiter {
     return { ...this.policy };
   }
 
-  // TODO: support burstCapacity refill and expose formatRateLimitHeaders(decision)
   consume(key: string, nowMs = Date.now(), cost = 1): RateLimitDecision {
     const safeCost = Math.max(1, cost);
     let bucket = this.buckets.get(key);
@@ -3707,8 +3700,8 @@ export function createNavBenchRepo(rootDir: string): NavBenchRepoInfo {
       "priority: input.priority ?? 0,",
     ),
     "src/api/rate-limiter.ts": API_RATE_LIMITER.replace(
-      "// TODO: support burstCapacity refill and expose formatRateLimitHeaders(decision)",
-      "// Fixed-window counter baseline",
+      "  consume(key: string, nowMs = Date.now(), cost = 1): RateLimitDecision {",
+      "  // Fixed-window baseline limiter\n  consume(key: string, nowMs = Date.now(), cost = 1): RateLimitDecision {",
     ),
     "src/api/router.ts": API_ROUTER.replace("limit: 60,", "limit: 30,"),
   };
@@ -3841,7 +3834,7 @@ export function createNavBenchRepo(rootDir: string): NavBenchRepoInfo {
   // 11: API co-change commit (rate-limiter + router)
   writeRepoFile(rootDir, "src/api/rate-limiter.ts", API_RATE_LIMITER);
   writeRepoFile(rootDir, "src/api/router.ts", API_ROUTER);
-  doCommit("chore(api): raise default router rate limit and note burst TODO", "2026-10-25T13:20:00Z", [
+  doCommit("chore(api): raise default router rate limit", "2026-10-25T13:20:00Z", [
     "src/api/rate-limiter.ts",
     "src/api/router.ts",
   ]);
@@ -4403,9 +4396,7 @@ export function applyReferenceSolution(repoDir: string, taskId: NavBenchTaskId):
   if (taskId === "T1-deep-bug") {
     const fixed = BILLING_INVOICE_ENGINE
       .replace(
-        `  // BUG: truncates prorated cents with Math.floor instead of Math.round
-  const requestedCents = Math.floor(credit.amountCents * ratio);
-  // BUG: caps against totalCents instead of remaining balance (totalCents - creditedCents)
+        `  const requestedCents = Math.floor(credit.amountCents * ratio);
   const capCents = invoice.totalCents;`,
         `  const requestedCents = Math.round(credit.amountCents * ratio);
   const capCents = Math.max(0, invoice.totalCents - invoice.creditedCents);`,
@@ -4448,10 +4439,8 @@ export function applyReferenceSolution(repoDir: string, taskId: NavBenchTaskId):
 
   if (taskId === "T3-cross-module") {
     const fixedBackoff = SCHEDULER_BACKOFF_V1.replace(
-      `  // BUG 1: off-by-one shifts attempt === 0 to multiplier^1 instead of multiplier^0
-  const effectiveAttempt = attempt <= 0 ? 1 : attempt;
+      `  const effectiveAttempt = attempt <= 0 ? 1 : attempt;
   const raw = Math.min(policy.maxDelayMs, policy.baseDelayMs * Math.pow(policy.multiplier, effectiveAttempt));
-  // BUG 2: jitter is not clamped to [0, 1] and final delay is not clamped to maxDelayMs
   const jitter = Math.round(raw * policy.jitterRatio * jitterRandom);
   return raw + jitter;`,
       `  const effectiveAttempt = Math.max(0, attempt);
@@ -4461,8 +4450,7 @@ export function applyReferenceSolution(repoDir: string, taskId: NavBenchTaskId):
   return Math.min(policy.maxDelayMs, raw + jitter);`,
     );
     const fixedPlanner = SCHEDULER_CRON_PLANNER.replace(
-      `  // BUG: ignores resetWindowTriggered and always uses job.attempts instead of resetting to 0
-  const attemptUsed = job.attempts;`,
+      `  const attemptUsed = job.attempts;`,
       `  const attemptUsed = resetWindowTriggered ? 0 : job.attempts;`,
     );
     if (fixedBackoff === SCHEDULER_BACKOFF_V1 || fixedPlanner === SCHEDULER_CRON_PLANNER) {
