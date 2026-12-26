@@ -1275,7 +1275,7 @@ function summarizeArm(arm: NavBenchArm, runs: readonly NavBenchTaskRun[]): NavBe
     totalOutputTokens: armRuns.reduce((acc, r) => acc + r.metrics.outputTokens, 0),
     totalCacheReadTokens: armRuns.reduce((acc, r) => acc + r.metrics.cacheReadTokens, 0),
     totalCacheWriteTokens: armRuns.reduce((acc, r) => acc + r.metrics.cacheWriteTokens, 0),
-    totalCostUsd: round(armRuns.reduce((acc, r) => acc + r.metrics.costUsd, 6), 6),
+    totalCostUsd: round(armRuns.reduce((acc, r) => acc + r.metrics.costUsd, 0), 6),
   };
 }
 

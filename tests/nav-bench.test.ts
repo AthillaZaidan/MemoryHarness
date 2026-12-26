@@ -518,6 +518,7 @@ describe("nav-bench mock-live runner", () => {
     expect(agy.avgReadsBeforeFirstEdit).toBe(2);
     expect(agy.avgSearchCalls).toBe(0.5);
     expect(agy.avgReadBytes).toBe(30_000);
+    expect(agy.totalCostUsd).toBe(0);
 
     expect(base.passedTasks).toBe(2);
     expect(base.accuracyRate).toBe(100);
@@ -534,6 +535,7 @@ describe("nav-bench mock-live runner", () => {
     expect(fast.avgAutoOutlineHits).toBe(0.5);
     expect(fast.avgDurationMs).toBe(1_250);
     expect(fast.avgTimeToFirstEditMs).toBe(550);
+    expect(fast.totalCostUsd).toBe(0.02);
 
     // Modified file tracking verified against real git status
     const t1Fast = report.runs.find((r) => r.taskId === "T1-deep-bug" && r.arm === "mh-fast-nav")!;
