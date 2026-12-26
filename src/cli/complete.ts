@@ -9,6 +9,7 @@ export interface CompletionSources {
   sessionIds?: () => readonly string[];
   swarmWorkers?: () => readonly string[];
   swarmChannels?: () => readonly string[];
+  memoryIds?: () => readonly string[];
   paths?: (fragment: string) => readonly string[];
 }
 
@@ -26,6 +27,11 @@ const SWARM_COMMAND = "/swarm";
 const SWARM_SUBCOMMANDS = ["board", "status", "post", "channel", "kill", "monitor"] as const;
 const SWARM_CHANNEL_OPS = ["list", "create", "subscribe", "unsubscribe", "archive"] as const;
 const SWARM_MONITOR_OPS = ["on", "off", "status"] as const;
+const MEMORY_COMMAND = "/memory";
+const MEMORY_SUBCOMMANDS = ["list", "search", "remove", "audit", "clear"] as const;
+const REMEMBER_COMMAND = "/remember";
+const REMEMBER_FLAGS = ["--kind", "--tag"] as const;
+const REMEMBER_KINDS = ["decision", "rule", "fact", "pitfall"] as const;
 const REF_FRAGMENT = /^(?:out|br|cap|ep)_/;
 
 function withSlash(command: string): string {
@@ -58,6 +64,18 @@ function candidatesFor(
   }
   if (EFFORT_COMMANDS.has(command) && isFirstArgument) return EFFORTS;
   if (PLAN_COMMANDS.has(command) && isFirstArgument) return PLAN_SUBCOMMANDS;
+  if (command === MEMORY_COMMAND) {
+    if (isFirstArgument) return MEMORY_SUBCOMMANDS;
+    const sub = words[1]?.toLowerCase();
+    if (sub === "remove" && words.length === 2) return sources.memoryIds?.() ?? [];
+    return [];
+  }
+  if (command === REMEMBER_COMMAND) {
+    const prev = words.at(-1)?.toLowerCase();
+    if (prev === "--kind" || prev === "-k") return REMEMBER_KINDS;
+    if (fragment.startsWith("-")) return REMEMBER_FLAGS;
+    return [];
+  }
   if (command === SWARM_COMMAND) {
     const workers = sources.swarmWorkers?.() ?? [];
     const channels = sources.swarmChannels?.() ?? [];

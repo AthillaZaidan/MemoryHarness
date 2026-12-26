@@ -12,6 +12,10 @@ import {
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { CodeMapIndex, resolveCodeMapProjectDir } from "../core/code-map.js";
+import {
+  DEFAULT_PROJECT_MEMORY_MAX_BYTES,
+  ProjectMemoryStore,
+} from "../core/project-memory.js";
 import { systemClock, type Clock } from "../core/types.js";
 
 export const NAV_MEMORY_FILENAME = "nav-memory.json";
@@ -287,6 +291,7 @@ export class NavigationContext {
   readonly projectRoot: string;
   readonly codeMap: CodeMapIndex;
   readonly memory: NavMemoryStore;
+  readonly projectMemory: ProjectMemoryStore;
   readonly enabled: boolean;
 
   private readonly repoMapMaxBytes: number;
@@ -313,6 +318,12 @@ export class NavigationContext {
         baseDir: options.baseDir,
       });
     this.memory = new NavMemoryStore({
+      projectRoot: this.projectRoot,
+      projectDir: options.projectDir,
+      baseDir: options.baseDir,
+      clock: options.clock,
+    });
+    this.projectMemory = new ProjectMemoryStore({
       projectRoot: this.projectRoot,
       projectDir: options.projectDir,
       baseDir: options.baseDir,
@@ -374,13 +385,16 @@ export class NavigationContext {
 
   private async buildFrozenRepoMap(signal?: AbortSignal): Promise<string> {
     await this.codeMap.sync(signal);
+    const projectMemoryBlock = this.projectMemory.renderForPrompt({
+      maxBytes: DEFAULT_PROJECT_MEMORY_MAX_BYTES,
+    });
     if (this.codeMap.getFileCount() === 0) {
-      return "";
+      return projectMemoryBlock;
     }
     this.memory.load();
     const wrapperBytes = utf8Bytes(REPO_MAP_OPEN) + utf8Bytes(REPO_MAP_CLOSE);
     const totalInnerBudget = Math.max(0, this.repoMapMaxBytes - wrapperBytes);
-    if (totalInnerBudget === 0) return "";
+    if (totalInnerBudget === 0) return projectMemoryBlock;
 
     const recentLines = this.memory.renderRecentLines(
       MAX_RECENT_MEMORY_ENTRIES,
@@ -390,10 +404,11 @@ export class NavigationContext {
     const recentCost = recentBlock ? utf8Bytes(recentBlock) + 1 : 0;
     const mapBudget = Math.max(0, Math.min(2_600, totalInnerBudget - recentCost));
     const mapBody = await this.codeMap.renderRepoMap({ maxBytes: mapBudget });
-    if (!mapBody) return "";
+    if (!mapBody) return projectMemoryBlock;
 
     const inner = recentBlock ? `${mapBody}\n${recentBlock}` : mapBody;
-    return `${REPO_MAP_OPEN}${inner}${REPO_MAP_CLOSE}`;
+    const repoMapBlock = `${REPO_MAP_OPEN}${inner}${REPO_MAP_CLOSE}`;
+    return projectMemoryBlock ? `${repoMapBlock}\n\n${projectMemoryBlock}` : repoMapBlock;
   }
 
   async renderTurn1StartingMap(

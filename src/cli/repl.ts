@@ -148,6 +148,13 @@ import {
 } from "./mcp-commands.js";
 import { findAccountProblem, offerWaysOut, type AccountFailure } from "./account-problems.js";
 import { login, logout, type LoginTools } from "./login.js";
+import {
+  isMemoryInstantSubcommand,
+  MEMORY_USAGE,
+  REMEMBER_USAGE,
+  runMemoryCommand,
+  runRememberCommand,
+} from "./memory-commands.js";
 import { expandMentions } from "./mentions.js";
 import { Notifier, type NotificationsConfig } from "./notify.js";
 import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin-commands.js";
@@ -1197,6 +1204,10 @@ export class ReplSession {
   get swarmChannelNames(): string[] {
     if (!this.swarmManager?.isActive()) return [];
     return this.swarmManager.status().channels.map((ch) => ch.name);
+  }
+
+  get memoryIds(): string[] {
+    return this.navigation.projectMemory.list().map((entry) => entry.id);
   }
 
   get prompt(): string {
@@ -2274,6 +2285,39 @@ export class ReplSession {
         usage: "/swarm [<goal> | board | status | post | channel | kill | monitor]",
         summary: "Coordinate a native agent swarm on a shared board (Alt-S opens the board)",
         run: (rest) => this.handleSwarm(rest),
+      },
+      {
+        name: "remember",
+        group: "Context",
+        usage: REMEMBER_USAGE,
+        summary: "Save a structured project memory outside the repository",
+        run: (rest) =>
+          runRememberCommand(
+            {
+              store: this.navigation.projectMemory,
+              projectRoot: this.store.projectRoot,
+              codeMap: this.navigation.enabled ? this.navigation.codeMap : undefined,
+              print: (text) => this.print(text),
+            },
+            rest,
+          ),
+      },
+      {
+        name: "memory",
+        isInstant: isMemoryInstantSubcommand,
+        group: "Context",
+        usage: MEMORY_USAGE,
+        summary: "List, search, remove, clear, or audit project memories and doc references",
+        run: (rest) =>
+          runMemoryCommand(
+            {
+              store: this.navigation.projectMemory,
+              projectRoot: this.store.projectRoot,
+              codeMap: this.navigation.enabled ? this.navigation.codeMap : undefined,
+              print: (text) => this.print(text),
+            },
+            rest,
+          ),
       },
       {
         name: "sessions",
@@ -4731,6 +4775,7 @@ export async function runRepl(
       branchIds: () => session?.branchIds ?? [],
       swarmWorkers: () => session?.swarmWorkerNames ?? [],
       swarmChannels: () => session?.swarmChannelNames ?? [],
+      memoryIds: () => session?.memoryIds ?? [],
       paths: createPathLister(projectRoot),
       sessionIds: () => listSessions({ projectRoot, baseDir }).map(({ sessionId }) => sessionId),
     }),
