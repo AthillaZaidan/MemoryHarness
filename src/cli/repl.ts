@@ -162,6 +162,7 @@ import { describePluginProblems, renderPlugins, startPluginHost } from "./plugin
 import { PLAN_MODE_PROMPT_PREFIX, PlanModeController, type PlanModeState } from "./plan-mode.js";
 import { describePermission, promptPermission } from "./permission-prompt.js";
 import { promptQuestions } from "./question-prompt.js";
+import { runReviewCommand } from "./review-commands.js";
 import { readSecret } from "./secret-input.js";
 import { searchSessions } from "./session-search.js";
 import { formatAge, listSessions, renderSessionList, type SessionSummary } from "./sessions.js";
@@ -922,6 +923,7 @@ interface Command {
   usage: string;
   summary: string;
   isInstant?: boolean | ((rest: string) => boolean);
+  yieldsToSkill?: boolean;
   run(rest: string): Promise<CommandOutcome | void> | CommandOutcome | void;
 }
 
@@ -1454,7 +1456,12 @@ export class ReplSession {
     }
     const { name, rest } = parseSlash(text);
     const command = this.findCommand(name);
-    if (command) return (await command.run(rest)) ?? "continue";
+    if (
+      command &&
+      !(command.yieldsToSkill && this.customizations.skills.some((skill) => skill.name === name))
+    ) {
+      return (await command.run(rest)) ?? "continue";
+    }
     const input = await this.expandSlash(text);
     if (!input) throw new Error(`Unknown command /${name}. Type /help for the list.`);
     if (input.text.trim()) await this.runPrompt(input);
@@ -2157,6 +2164,14 @@ export class ReplSession {
         usage: "/borrow [lane|model] [task]",
         summary: "Give another model one task while you keep working",
         run: (rest) => this.borrow(rest),
+      },
+      {
+        name: "review",
+        group: "Tools",
+        yieldsToSkill: true,
+        usage: "/review [base] [--staged] [--lanes <a,b>]",
+        summary: "Run parallel adversarial read-only code review across models or lenses",
+        run: (rest) => this.review(rest),
       },
       {
         name: "context",
@@ -4200,6 +4215,21 @@ export class ReplSession {
     const { artifacts, snapshots } = this.services;
     const { text } = await new CapsuleCompiler().compileCapsule({ store, artifacts, snapshots, targetKind: "cli" });
     return text;
+  }
+
+  private async review(rest: string): Promise<void> {
+    await this.asTurn((signal) =>
+      runReviewCommand(rest, {
+        projectRoot: this.store.projectRoot,
+        activeLane: this.manager.activeKey!,
+        availableLanes: this.options.agentLanes ?? this.agents.lanes,
+        agents: this.agents,
+        caps: this.screen.caps,
+        signal,
+        print: (text) => this.print(text),
+        setStatus: (status) => this.screen.setStatus(status),
+      }),
+    );
   }
 
   private async borrow(rest: string): Promise<void> {

@@ -21,6 +21,8 @@ const PLAN_COMMANDS: ReadonlySet<string> = new Set(["/plan"]);
 const PLAN_SUBCOMMANDS = ["on", "off", "status"] as const;
 const REF_COMMANDS: ReadonlySet<string> = new Set(["/unfold"]);
 const DIFF_COMMANDS: ReadonlySet<string> = new Set(["/diff"]);
+const REVIEW_COMMAND = "/review";
+const REVIEW_FLAGS = ["--staged", "--lanes"] as const;
 const RESTORE_COMMANDS: ReadonlySet<string> = new Set(["/restore"]);
 const SESSION_COMMANDS: ReadonlySet<string> = new Set(["/resume", "/session", "/sessions"]);
 const ANALYTICS_COMMANDS: ReadonlySet<string> = new Set(["/analytics"]);
@@ -118,6 +120,18 @@ function candidatesFor(
   }
   if (DIFF_COMMANDS.has(command) && isFirstArgument) {
     return [...(branchIds?.() ?? []), ...(artifactRefs?.() ?? [])];
+  }
+  if (command === REVIEW_COMMAND) {
+    if (words.at(-1) === "--lanes") {
+      const comma = fragment.lastIndexOf(",");
+      if (comma !== -1) {
+        const prefix = fragment.slice(0, comma + 1);
+        return lanes.map((name) => `${prefix}${name}`);
+      }
+      return lanes;
+    }
+    if (fragment.startsWith("--")) return REVIEW_FLAGS;
+    return isFirstArgument ? REVIEW_FLAGS : [];
   }
   if (REF_COMMANDS.has(command) && isFirstArgument) return artifactRefs?.() ?? [];
   return REF_FRAGMENT.test(fragment) ? (artifactRefs?.() ?? []) : [];
