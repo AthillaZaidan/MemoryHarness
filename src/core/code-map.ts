@@ -147,6 +147,7 @@ export interface RenderScopedMapOptions {
   brief: string;
   paths?: readonly string[];
   maxBytes?: number;
+  fallbackToRepoMap?: boolean;
 }
 
 interface SqliteRunResult {
@@ -1855,13 +1856,38 @@ export class CodeMapIndex {
       `Repository map (${this.files.size} indexed source files):`,
     ];
 
+    const repoSymbolPriority = (kind: SymbolKind): number => {
+      switch (kind) {
+        case "class":
+        case "struct":
+        case "trait":
+        case "function":
+        case "method":
+          return 0;
+        case "const":
+        case "enum":
+          return 1;
+        default:
+          return 2;
+      }
+    };
+
     for (const entry of entries) {
       const allSyms = (this.symbolsByFile.get(entry.relPath) ?? [])
         .map((r) => r.symbol)
         .filter((s) => s.name !== "constructor");
       const exported = allSyms.filter((s) => s.exported || entry.lang === "markdown");
-      const chosen = (exported.length > 0 ? exported : allSyms)
-        .slice(0, 5)
+      const pool = exported.length > 0 ? exported : allSyms;
+      const maxSyms = entry.lines > 300 ? 6 : 5;
+      const chosen = [...pool]
+        .sort((a, b) => {
+          const pa = repoSymbolPriority(a.kind);
+          const pb = repoSymbolPriority(b.kind);
+          if (pa !== pb) return pa - pb;
+          return a.startLine - b.startLine;
+        })
+        .slice(0, maxSyms)
+        .sort((a, b) => a.startLine - b.startLine)
         .map((s) => `${formatSymbolLabel(s)}@L${s.startLine}-${s.endLine}`);
       const symText = chosen.length > 0 ? ` — ${chosen.join(", ")}` : "";
       const candidate = `- ${entry.relPath} (${entry.lines}L)${symText}`;
@@ -2089,9 +2115,9 @@ export class CodeMapIndex {
       }
     }
 
-    // Fallback to top ranked files if brief yielded zero matches
+    // Fallback to top ranked files if brief yielded zero matches (unless disabled)
     if (candidates.size === 0) {
-      return this.renderRepoMap({ maxBytes });
+      return options.fallbackToRepoMap === false ? "" : this.renderRepoMap({ maxBytes });
     }
 
     // Expand 1-hop import/importer/co-change neighbors from top seed files
@@ -2145,11 +2171,21 @@ export class CodeMapIndex {
     });
 
     const lines: string[] = ["Relevant files and symbols:"];
-    const topDirect = ordered.slice(0, 8);
+    const topScore = ordered[0]?.matchScore ?? 0;
+    const filtered: RankedFileCandidate[] = [];
+    for (let i = 0; i < ordered.length && filtered.length < 5; i += 1) {
+      const cand = ordered[i]!;
+      const keep =
+        explicitPaths.has(cand.entry.relPath) ||
+        i < 2 ||
+        (cand.isDirect && cand.matchScore >= topScore * 0.25) ||
+        (!cand.isDirect && cand.matchScore >= topScore * 0.22);
+      if (keep) filtered.push(cand);
+    }
 
-    for (let i = 0; i < topDirect.length; i += 1) {
-      const cand = topDirect[i]!;
-      const symLimit = cand.isDirect ? (i < 4 ? 7 : 4) : 2;
+    for (let i = 0; i < filtered.length; i += 1) {
+      const cand = filtered[i]!;
+      const symLimit = cand.isDirect ? (i < 3 ? 8 : 4) : 2;
       const symList = (
         cand.matchedSymbols.length > 0
           ? cand.matchedSymbols
@@ -2163,12 +2199,6 @@ export class CodeMapIndex {
       const relNeighbors = new Set<string>();
       for (const co of this.getCoChangesForFile(cand.entry.relPath, 3)) {
         if (!isTestFile(co.path)) relNeighbors.add(co.path);
-      }
-      for (const imp of this.importsByFile.get(cand.entry.relPath) ?? []) {
-        if (!isTestFile(imp) && relNeighbors.size < 4) relNeighbors.add(imp);
-      }
-      for (const imp of this.importersByFile.get(cand.entry.relPath) ?? []) {
-        if (!isTestFile(imp) && relNeighbors.size < 5) relNeighbors.add(imp);
       }
       relNeighbors.delete(cand.entry.relPath);
 
@@ -2190,8 +2220,8 @@ export class CodeMapIndex {
         }
       } else {
         lines.push(headerLine);
-        if (cand.isDirect && relNeighbors.size > 0) {
-          const neighborLine = `  neighbors: ${Array.from(relNeighbors).slice(0, 4).join(", ")}`;
+        if (cand.isDirect && i < 2 && relNeighbors.size > 0) {
+          const neighborLine = `  co-changes: ${Array.from(relNeighbors).slice(0, 3).join(", ")}`;
           if (utf8Bytes([...lines, neighborLine].join("\n")) <= maxBytes) {
             lines.push(neighborLine);
           }
