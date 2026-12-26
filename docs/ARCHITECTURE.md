@@ -335,16 +335,22 @@ recall: unfold({ ref: "out_12", pattern: "..." | startLine: N, endLine: M | char
 Both spilled outputs (`out_N`), capsules (`cap_N`), closed branches (`br_N`), and compacted epochs (`ep_N`), rendered as deterministic line-numbered UTF-8 text, share one tool schema and reader:
 
 ```ts
+type UnfoldMode = "literal" | "fts" | "regex";
+
 type UnfoldArgs = {
-  ref: string;          // Ledger ID only: "out_12", "br_1", "cap_1", or "ep_1"
-  pattern?: string;     // Literal substring match (case-insensitive) in v1 (prevents ReDoS)
+  ref: string;          // Ledger ID ("out_12", "br_1", "cap_1", "ep_1") or "*" (cross-artifact)
+  pattern?: string;     // Literal substring, FTS5 query, or bounded ReDoS-safe regex
+  mode?: UnfoldMode;    // Defaults to "literal" for a single ref, "fts" for "*"
   startLine?: number;   // 1-indexed inclusive in artifact's recorded view
   endLine?: number;     // 1-indexed inclusive in artifact's recorded view
   charOffset?: number;  // 0-indexed UTF-16 code unit offset within startLine
 };
 ```
 
-- **Path safety:** `ref` is resolved strictly via the `artifact_register` ledger map; direct path strings and `../` traversal are rejected.
+- **Path safety:** `ref` is resolved strictly via the `artifact_register` ledger map (or `"*"` for all registered artifacts); direct path strings and `../` traversal are rejected.
+- **SQLite FTS5 index (`src/core/artifact-index.ts`):** Session-scoped `<sessionDir>/artifacts.sqlite` (mode `0600`), built on `node:sqlite` (`DatabaseSync`) with zero runtime dependencies and `fts5` (`tokenize='porter unicode61'`). Lazily synced against `artifact_register` entries at line/UTF-16-chunk granularity, supporting BM25-ranked multi-term & stemmed search with strict AND → OR fallback. Falls back cleanly to in-memory stemmed token-overlap search when `node:sqlite` or FTS5 is unavailable.
+- **Bounded regex:** `mode: "regex"` rejects patterns over 500 chars and nested quantifiers (sharing `NESTED_QUANTIFIER` with `grep`), and caps per-line scanning at 20,000 chars.
+- **Cross-artifact search (`ref: "*"`):** Searches across all registered `out_*`, `br_*`, `cap_*`, and `ep_*` artifacts, labeling top hits `[ref:L<n>]` (or `[ref:L<n>@<offset>]` on long lines) within the 8 KB cap.
 - **Fixed output cap:** Returns at most `8 KB` per call with pagination metadata (`nextStartLine` or `nextCharOffset`). `unfold` results are **never** spilled again.
 - **Long-line matching:** When `pattern` matches a line longer than 2,000 UTF-16 code units, returns a bounded window around the match together with its `charOffset`, never the entire line.
 - **Miss handling:** If `pattern` finds zero matches, returns an explicit `"no match for '<pattern>'"` plus a brief outline (line count, size, view, and first/last headers).

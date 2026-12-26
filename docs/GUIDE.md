@@ -30,7 +30,7 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/fold` | Close a paused branch with an automatic summary |
 | `/discard [reason]` | Drop a paused branch and record why; files stay as they are |
 | `/tree` | Show each lane's trunk, branches, outcomes and recall refs |
-| `/unfold [ref] [query]` | Read or search a stored artifact: `out_N`, `br_N`, `cap_N` or `ep_N` |
+| `/unfold [ref\|*] [--fts\|--regex\|--literal] [query]` | Read or search a stored artifact (`out_N`, `br_N`, `cap_N`, `ep_N`), or use `*` for ranked cross-artifact search |
 | `/diff [branchId]` | Show the workspace diff of a branch |
 | `/restore [branchId] [--force]` | Revert workspace file changes made during a branch |
 | `/model [lane\|model] [--fresh\|--resume]` | Hand the session to another model; without a name it opens a menu of the models your accounts can use. `/switch` does the same |
