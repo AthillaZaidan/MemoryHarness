@@ -42,14 +42,14 @@ export function createSessionTool({ control, permissions }: SessionToolOptions):
     definition: {
       name: SESSION_TOOL_NAME,
       description:
-        "Run a session feature the user asks for, never unasked. Returns stats (cost, tokens, limits), context, tree, sessions, permissions, mcp, doctor, help. Runs after your turn: undo, redo, model, effort, compact, clear, resume, export, fork, plan (enter read-only plan mode only; never exit).",
+        "Run a session feature the user asks for, never unasked. Reports: stats (cost, tokens, limits), context, tree, sessions, permissions, mcp, doctor, help. After turn: undo, redo, model, effort, compact, clear, resume, export, fork, plan (enter only).",
       inputSchema: objectSchema(
         {
           action: { type: "string", enum: [...REPORTS, ...CHANGES] },
           argument: {
             type: "string",
             description:
-              "sessions: search words. undo/redo: turn count. model: opus, gemini, ... effort: none..max. compact: focus. resume: id. export: path. fork: optional session name. plan: 'on', 'status', or goal (cannot pass 'off').",
+              "sessions: words. undo/redo: count. model/effort/compact/resume/export/fork: value. plan: on, status, or goal.",
           },
           continue: {
             type: "boolean",

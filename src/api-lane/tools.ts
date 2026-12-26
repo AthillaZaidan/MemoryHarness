@@ -203,16 +203,12 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "unfold",
     description:
-      "Read or search stored artifacts by line, literal text, ranked FTS, or bounded regex.",
+      "Read or search stored artifacts by line, literal, FTS, or regex.",
     inputSchema: schema(
       {
-        ref: text('out_N is tool output, br_N a closed branch, cap_N a handoff, ep_N earlier conversation, or "*" to search all.'),
-        pattern: text('Text, FTS query, or bounded regex (default: literal for a ref, fts for "*").'),
-        mode: {
-          type: "string",
-          enum: ["literal", "fts", "regex"],
-          description: "Search mode when pattern is set.",
-        },
+        ref: text('Artifact ref (out_N, br_N, cap_N, ep_N) or "*" for all.'),
+        pattern: text('Search query (default mode: literal for ref, fts for "*").'),
+        mode: { type: "string", enum: ["literal", "fts", "regex"] },
         startLine: { type: "integer", minimum: 1 },
         endLine: { type: "integer", minimum: 1 },
         charOffset: {
