@@ -20,6 +20,7 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:binary": "node scripts/build-binary.mjs",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
