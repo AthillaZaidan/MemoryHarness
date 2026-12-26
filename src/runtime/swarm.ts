@@ -8,6 +8,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -455,9 +456,10 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
   setCoordinatorState(state: "working" | "waiting" | "stopped"): void {
     const coord = this.members.get(COORDINATOR_NAME);
     if (!coord) return;
+    const wasWorking = coord.state === "working";
     coord.state = state;
     if (state !== "waiting") coord.parkedOn = undefined;
-    if (state === "working") this.lastActivityAt = this.clock.now();
+    if (state === "working" || wasWorking) this.lastActivityAt = this.clock.now();
     this.saveState();
     this.emitChange();
   }
@@ -775,7 +777,14 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
         }
       }
       // Re-save clean state if anything had been written.
-      void createdForkIds;
+      const sessionsRoot = path.dirname(this.store.sessionDir);
+      for (const forkId of createdForkIds) {
+        try {
+          rmSync(path.join(sessionsRoot, forkId), { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors during rollback.
+        }
+      }
       this.saveState();
       throw error;
     }
@@ -863,7 +872,15 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
       });
       member.lastReadSeq = noticeMsg.seq;
 
-      await this.wakeWorker(member, notice, nextTarget, []);
+      try {
+        await this.wakeWorker(member, notice, nextTarget, []);
+      } catch (error) {
+        member.state = "stopped";
+        member.parkedOn = undefined;
+        this.saveState();
+        this.emitChange();
+        throw error;
+      }
       updated.push(cloneMember(member));
     }
 
@@ -1024,12 +1041,13 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
 
   postMessage(input: SwarmPostInput): SwarmBoardMessage {
     this.requireActive();
-    const actor = this.requireLiveMember(input.actor);
+    const actorName =
+      input.actor.trim() === "user" ? "user" : this.requireLiveMember(input.actor).name;
     const channel = input.channel
       ? input.channel.trim().toLowerCase().replace(/^#/, "")
       : DEFAULT_SWARM_CHANNEL;
     const msg = this.board.post({
-      agent: actor.name,
+      agent: actorName,
       text: input.text,
       channel,
     });
@@ -1154,6 +1172,7 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
     );
     if (liveWorkers.length === 0) return undefined;
     if (liveWorkers.some((m) => m.state === "working")) return undefined;
+    if (this.members.get(COORDINATOR_NAME)?.state === "working") return undefined;
 
     const elapsed = this.clock.now() - this.lastActivityAt;
     if (elapsed < this.stallTimeoutMs) return undefined;
@@ -1355,12 +1374,19 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
     }
 
     if (this.agentManager) {
+      const ownerId =
+        member.addedBy === COORDINATOR_NAME
+          ? "main"
+          : (this.members.get(member.addedBy)?.agentId ?? "main");
+      const laneSpec = launch.target.lane.includes(":")
+        ? launch.target.lane
+        : `${launch.target.lane}:${launch.target.modelId}`;
       const agentView = await this.agentManager.start(
-        { id: member.addedBy === COORDINATOR_NAME ? "main" : member.addedBy, depth: 0 },
+        { id: ownerId, depth: 0 },
         {
           description: `swarm:${member.name}`,
           prompt: launch.prompt,
-          lane: `${launch.target.lane}:${launch.target.modelId}`,
+          lane: laneSpec,
           projectRoot: launch.projectRoot,
           ...(launch.sessionId ? { sessionId: launch.sessionId } : {}),
         },

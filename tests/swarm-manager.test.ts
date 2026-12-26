@@ -358,6 +358,9 @@ describe("SwarmManager", () => {
 
     // Mentioning @coordinator while coordinator is waiting triggers onWakeCoordinator
     mgr.setCoordinatorState("waiting");
+    const userMsg = mgr.postMessage({ actor: "user", text: "@coordinator user check-in" });
+    expect(userMsg.agent).toBe("user");
+    expect(coordWakes).toContain(userMsg.seq);
     const doneMsg = mgr.postMessage({ actor: "backend", text: "@coordinator [done] ready" });
     expect(coordWakes).toContain(doneMsg.seq);
     mgr.setCoordinatorState("working");
@@ -584,11 +587,14 @@ describe("SwarmManager", () => {
     clock.advance(120_000);
     expect(mgr.checkStall()).toBeUndefined();
 
-    // Finish turn -> waiting
+    // Finish turn -> waiting, while coordinator is still working -> no false stall alert
     spawner.workers.get("idle-w")!.finish();
     await flushMicrotasks();
+    clock.advance(120_000);
+    expect(mgr.checkStall()).toBeUndefined();
 
-    // Before timeout -> silent
+    // Coordinator transitions to waiting -> now quiet period starts
+    mgr.setCoordinatorState("waiting");
     clock.advance(59_000);
     expect(mgr.checkStall()).toBeUndefined();
 
