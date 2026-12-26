@@ -212,6 +212,11 @@ export interface SnapshotDiffResult {
   caveats: string[];
 }
 
+export interface RestoreOptions {
+  force?: boolean;
+  conflictReason?: string;
+}
+
 export interface RestoreResult {
   restored: string[];
   skipped: { path: string; reason: string }[];
@@ -220,13 +225,18 @@ export interface RestoreResult {
 
 export interface SnapshotService {
   capture(label: string): Promise<SnapshotEntry>;
-  restore?(fromSnapshotId: string, toSnapshotId: string): Promise<RestoreResult>;
+  restore?(
+    fromSnapshotId: string,
+    toSnapshotId: string,
+    options?: RestoreOptions,
+  ): Promise<RestoreResult>;
   diff(
     entrySnapshotId: string,
     exitSnapshotId: string,
     options?: { namesOnly?: boolean },
   ): Promise<SnapshotDiffResult>;
   listChangedFiles(sinceSnapshotId: string): Promise<string[] | "unknown">;
+  verifySnapshotObjects?(snapshotId: string): { ok: true } | { ok: false; missing: string[] };
 }
 
 interface SessionRecordBase {

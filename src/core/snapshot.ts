@@ -16,6 +16,7 @@ import {
 import { delimiter, dirname, isAbsolute, relative, resolve } from "node:path";
 import type {
   ArtifactStore,
+  RestoreOptions,
   RestoreResult,
   SessionStore,
   SnapshotDiffResult,
@@ -723,32 +724,110 @@ export class WorkspaceSnapshotService implements SnapshotService {
     };
   }
 
-  async restore(fromSnapshotId: string, toSnapshotId: string): Promise<RestoreResult> {
+  verifySnapshotObjects(snapshotId: string): { ok: true } | { ok: false; missing: string[] } {
+    const entry = this.snapshots.get(snapshotId);
+    if (entry === undefined) {
+      return { ok: false, missing: [snapshotId] };
+    }
+    if (this.isGitRepo) {
+      if (entry.treeSha === undefined) {
+        return { ok: false, missing: [snapshotId] };
+      }
+      const missing = this.findMissingGitObjects([entry.treeSha]);
+      return missing.length === 0 ? { ok: true } : { ok: false, missing };
+    }
+    const missing: string[] = [];
+    for (const backup of this.getNonGitBackups(snapshotId)) {
+      if (backup.status === "present" && backup.backupRelPath !== undefined) {
+        const abs = resolve(this.store.sessionDir, backup.backupRelPath);
+        if (!existsSync(abs)) missing.push(backup.backupRelPath);
+      }
+    }
+    return missing.length === 0 ? { ok: true } : { ok: false, missing };
+  }
+
+  private findMissingGitObjects(shas: readonly string[]): string[] {
+    const unique = [...new Set(shas.filter((sha) => sha.length > 0 && !/^0+$/.test(sha)))];
+    if (unique.length === 0) return [];
+    const { status, stdout, stderr } = this.runGit(["cat-file", "--batch-check"], {
+      input: `${unique.join("\n")}\n`,
+    });
+    if (status !== 0) {
+      throw new Error(`git cat-file failed: ${stderr.trim()}`);
+    }
+    const missing: string[] = [];
+    for (const line of stdout.split("\n")) {
+      const match = /^(\S+)\s+missing$/.exec(line.trim());
+      if (match) missing.push(match[1]!);
+    }
+    return missing;
+  }
+
+  async restore(
+    fromSnapshotId: string,
+    toSnapshotId: string,
+    options?: RestoreOptions,
+  ): Promise<RestoreResult> {
     const from = this.snapshots.get(fromSnapshotId);
     const to = this.snapshots.get(toSnapshotId);
     if (!from || !to) throw new Error("The snapshots for this turn are missing");
-    return this.isGitRepo ? this.restoreGit(from, to) : this.restoreTracked(from, to);
+    return this.isGitRepo
+      ? this.restoreGit(from, to, options)
+      : this.restoreTracked(from, to, options);
   }
 
-  private restoreGit(from: SnapshotEntry, to: SnapshotEntry): RestoreResult {
+  private restoreGit(
+    from: SnapshotEntry,
+    to: SnapshotEntry,
+    options: RestoreOptions = {},
+  ): RestoreResult {
     if (from.treeSha === undefined || to.treeSha === undefined) {
       throw new Error("Git snapshot missing treeSha");
     }
+    const missingTrees = this.findMissingGitObjects([from.treeSha, to.treeSha]);
+    if (missingTrees.length > 0) {
+      throw new Error(
+        `Cannot restore because git snapshot object(s) are missing (${missingTrees.join(", ")}). They may have been pruned by git gc.`,
+      );
+    }
     const skipped: RestoreResult["skipped"] = [];
-    const changes = this.listTreeEdits(from.treeSha, to.treeSha).filter(({ path, from, to }) => {
+    let rawChanges: GitChange[];
+    try {
+      rawChanges = this.listTreeEdits(from.treeSha, to.treeSha);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Cannot restore because git snapshot objects could not be read (${detail}). They may have been pruned by git gc.`,
+      );
+    }
+    const changes = rawChanges.filter(({ path, from, to }) => {
       if (from.mode === SUBMODULE_MODE || to.mode === SUBMODULE_MODE) {
         skipped.push({ path, reason: "it is a submodule" });
         return false;
       }
       return true;
     });
-    const current = this.readCurrentFiles(changes.map(({ path }) => path));
-    const ready = changes.filter(({ path, from }) => {
-      const { mode, sha } = current.get(path)!;
-      if (mode === from.mode && (mode === ABSENT_MODE || sha === from.sha)) return true;
-      skipped.push({ path, reason: EDITED_SINCE });
-      return false;
-    });
+    const requiredBlobs = changes
+      .filter(({ to }) => to.mode !== ABSENT_MODE)
+      .map(({ to }) => to.sha);
+    const missingBlobs = this.findMissingGitObjects(requiredBlobs);
+    if (missingBlobs.length > 0) {
+      throw new Error(
+        `Cannot restore because git object(s) required for target snapshot are missing (${listWithOverflow(missingBlobs)}). They may have been pruned by git gc.`,
+      );
+    }
+    const conflictReason = options.conflictReason ?? EDITED_SINCE;
+    const ready = options.force
+      ? changes
+      : (() => {
+          const current = this.readCurrentFiles(changes.map(({ path }) => path));
+          return changes.filter(({ path, from }) => {
+            const { mode, sha } = current.get(path)!;
+            if (mode === from.mode && (mode === ABSENT_MODE || sha === from.sha)) return true;
+            skipped.push({ path, reason: conflictReason });
+            return false;
+          });
+        })();
     const written = ready.filter(({ to }) => to.mode !== ABSENT_MODE).map(({ path }) => path);
     for (const { path, to } of ready) if (to.mode === ABSENT_MODE) this.removeFile(path);
     if (written.length > 0) this.checkOut(to.treeSha, written);
@@ -839,7 +918,11 @@ export class WorkspaceSnapshotService implements SnapshotService {
     }
   }
 
-  private restoreTracked(from: SnapshotEntry, to: SnapshotEntry): RestoreResult {
+  private restoreTracked(
+    from: SnapshotEntry,
+    to: SnapshotEntry,
+    options: RestoreOptions = {},
+  ): RestoreResult {
     const fromIndex = this.snapshotOrder.indexOf(from.snapshotId);
     const toIndex = this.snapshotOrder.indexOf(to.snapshotId);
     const isUndo = fromIndex > toIndex;
@@ -851,23 +934,66 @@ export class WorkspaceSnapshotService implements SnapshotService {
     for (const entry of windows.flatMap((id) => this.getNonGitBackups(id))) {
       edits.set(entry.relPath, { before: edits.get(entry.relPath)?.before ?? entry, after: entry });
     }
+    const conflictReason = options.conflictReason ?? EDITED_SINCE;
     const result: RestoreResult = {
       restored: [],
       skipped: [],
       hasUnknownChanges: windows.some((id) => this.unknownSnapshots.has(id)),
     };
+    const ready: {
+      path: string;
+      before: SnapshotNonGitEntry;
+      after: SnapshotNonGitEntry;
+      current: Buffer | undefined;
+      currentSha: string | undefined;
+      target: Buffer | undefined;
+    }[] = [];
     for (const [path, { before, after }] of edits) {
-      const original = this.readOriginal(before);
       const absolute = resolve(this.store.projectRoot, path);
       const current = existsSync(absolute) ? readFileSync(absolute) : undefined;
       const currentSha = current && sha256Hex(current);
-      const expected = isUndo ? after.postSha256 : original && sha256Hex(original);
-      if (currentSha !== expected) {
-        result.skipped.push({ path, reason: EDITED_SINCE });
-        continue;
+      if (isUndo) {
+        if (before.status === "present" && before.backupRelPath !== undefined) {
+          const backupAbs = resolve(this.store.sessionDir, before.backupRelPath);
+          if (!existsSync(backupAbs)) {
+            throw new Error(
+              `Cannot restore "${path}": backup file is missing (${before.backupRelPath}).`,
+            );
+          }
+        }
+        const expected = after.postSha256;
+        if (!options.force && currentSha !== expected) {
+          result.skipped.push({ path, reason: conflictReason });
+          continue;
+        }
+        ready.push({
+          path,
+          before,
+          after,
+          current,
+          currentSha,
+          target: this.readOriginal(before),
+        });
+      } else {
+        const original = this.readOriginal(before);
+        const expected = original && sha256Hex(original);
+        if (!options.force && currentSha !== expected) {
+          result.skipped.push({ path, reason: conflictReason });
+          continue;
+        }
+        ready.push({
+          path,
+          before,
+          after,
+          current,
+          currentSha,
+          target: this.readBlob(after.postSha256),
+        });
       }
+    }
+    for (const { path, current, currentSha, target } of ready) {
+      const absolute = resolve(this.store.projectRoot, path);
       if (isUndo && current) this.saveBlob(currentSha!, current);
-      const target = isUndo ? original : this.readBlob(after.postSha256);
       if (target === undefined) this.removeFile(path);
       else {
         mkdirSync(dirname(absolute), { recursive: true });
