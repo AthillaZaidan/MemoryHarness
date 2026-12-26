@@ -267,6 +267,7 @@ describe("doctor", () => {
       ok: false,
       runtime: "ok",
       git: "ok",
+      sandbox: expect.stringMatching(/^(ok|warn)$/),
       state: "ok",
       config: "ok",
       anthropic: "off",
