@@ -41,6 +41,8 @@ Session options:
   --permission <mode>       yolo (default), allow-session, ask, auto-read
   --sandbox [mode]          Sandbox run_shell: workspace (default) or strict (no network)
   --no-sandbox              Disable OS sandboxing for run_shell
+  --code-map                Enable Turn-1 repo map, code_map tool, and auto-outline (default)
+  --no-code-map             Disable Turn-1 repo map, code_map tool, and auto-outline
   --cache-retention <time>  Prompt cache lifetime on Claude lanes: 5m or 1h
   --plain                   No colors, spinner, or cursor movement
   --no-color                No colors
@@ -136,6 +138,8 @@ const SESSION_OPTIONS = {
   resume: { type: "string" },
   permission: { type: "string" },
   "cache-retention": { type: "string" },
+  "code-map": { type: "boolean" },
+  "no-code-map": { type: "boolean" },
   print: { type: "string", short: "p" },
   json: { type: "boolean" },
   "no-motion": { type: "boolean" },
@@ -194,6 +198,7 @@ export interface SessionCommand extends DisplayOptions {
   continueLatest?: boolean;
   permissionMode?: PermissionMode;
   sandboxMode?: SandboxMode;
+  codeMap?: boolean;
   cacheRetention?: (typeof CACHE_RETENTIONS)[number];
   prompt?: string;
   json?: boolean;
@@ -466,6 +471,10 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     throw new CliUsageError("Use only one of --session, --resume, and --continue");
   }
   if (values.json && values.print === undefined) throw new CliUsageError("--json needs -p");
+  if (values["code-map"] && values["no-code-map"]) {
+    throw new CliUsageError("Use only one of --code-map and --no-code-map");
+  }
+  const codeMap = values["no-code-map"] ? false : values["code-map"] ? true : undefined;
   return {
     command: "repl",
     lane: values.lane,
@@ -476,6 +485,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
     continueLatest: values.continue,
     permissionMode: pickValue("permission", values.permission, PERMISSION_MODES),
     ...(sandboxMode !== undefined ? { sandboxMode } : {}),
+    ...(codeMap !== undefined ? { codeMap } : {}),
     cacheRetention: pickValue("cache-retention", values["cache-retention"], CACHE_RETENTIONS),
     prompt: values.print,
     json: values.json,
@@ -688,7 +698,19 @@ async function startSession(
   { input, output, error }: CliStreams,
   signal: AbortSignal,
 ): Promise<number> {
-  const { dir, prompt, json, plain, noColor, noMotion, effort, permissionMode, sandboxMode, cacheRetention } = command;
+  const {
+    dir,
+    prompt,
+    json,
+    plain,
+    noColor,
+    noMotion,
+    effort,
+    permissionMode,
+    sandboxMode,
+    codeMap,
+    cacheRetention,
+  } = command;
   requireDirectory(dir);
   const { chooseLane, hasSession, runHeadless, runRepl } = await import("./repl.js");
   const target = await readTarget(command);
@@ -700,6 +722,7 @@ async function startSession(
     effort,
     permissionMode,
     sandboxMode,
+    codeMap,
     cacheRetention,
     plain,
     noColor,

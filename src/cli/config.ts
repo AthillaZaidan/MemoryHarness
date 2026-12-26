@@ -34,6 +34,7 @@ export interface WorkspaceConfig {
   contextBudgetTokens?: number;
   theme?: Theme;
   motion?: boolean;
+  codeMap?: boolean;
   permissionRules?: Record<string, unknown>;
   mcpServers?: Record<string, unknown>;
   hooks?: HooksConfig;
@@ -141,6 +142,7 @@ const WORKSPACE_RULES: Readonly<Record<keyof WorkspaceConfig, Rule>> = {
   },
   theme: oneOf(THEMES),
   motion: { expected: "true or false", accepts: (value) => typeof value === "boolean" },
+  codeMap: { expected: "true or false", accepts: (value) => typeof value === "boolean" },
   permissionRules: {
     expected: "tools mapped to ask or deny, or to patterns that map to ask or deny",
     accepts: (value) => parsePermissionRules(value) !== undefined,

@@ -84,6 +84,7 @@ import {
 } from "../runtime/agents.js";
 import { HarnessRuntime } from "../runtime/harness-runtime.js";
 import type { HookRunner } from "../runtime/hooks.js";
+import { NavigationContext } from "../runtime/navigation-context.js";
 import { createSwarmTools } from "../runtime/swarm-tools.js";
 import {
   COORDINATOR_NAME,
@@ -333,6 +334,8 @@ export interface ReplSessionOptions extends LaneSettings {
   mcpServers?: readonly McpServerConfig[];
   plugins?: PluginHost;
   hooks?: HookRunner;
+  codeMap?: boolean;
+  navigation?: NavigationContext;
   notifications?: NotificationsConfig;
   onPermission?: RulePermissionPrompt;
   onQuestion?: AskUser;
@@ -547,7 +550,7 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
   const { kind, laneId, modelId, store, permissions, clock, pricingTable } = request;
   const { permissionMode, sandboxMode, effort, contextBudgetTokens, instructions, getSteering } = request;
   const { systemPrompt, extensions, isToolEnabled, workspaceHooks, startBackground, shellHandOff } = request;
-  const { toolHooks, readableRoots } = request;
+  const { toolHooks, readableRoots, autoOutline, onFileModified } = request;
   const resolvedBudget = contextBudgetTokens ?? defaultContextBudget(request);
   if (hasNativeCliLane(request)) {
     const { artifacts } = getSessionServices(store, { clock, pricingTable });
@@ -580,6 +583,8 @@ export function createDefaultLane(request: CreateLaneRequest): Lane {
     shellHandOff,
     readableRoots,
     toolHooks,
+    autoOutline,
+    onFileModified,
     contextBudgetTokens: resolvedBudget,
     store,
     permissions,
@@ -927,6 +932,8 @@ export class ReplSession {
   private readonly screen: Screen;
   private readonly options: ReplSessionOptions;
   private readonly services: SessionServices;
+  private readonly navigation: NavigationContext;
+  private readonly ownsNavigation: boolean;
   private readonly runtime: HarnessRuntime;
   private readonly clock: Clock;
   private readonly settings: LaneSettings & { permissionMode: PermissionMode; limits: LimitBook };
@@ -1015,9 +1022,20 @@ export class ReplSession {
     });
     this.planMode = new PlanModeController(this.permissions);
     this.customizations = options.customizations ?? NO_CUSTOMIZATIONS;
+    this.ownsNavigation = options.navigation === undefined;
+    this.navigation =
+      options.navigation ??
+      new NavigationContext({
+        projectRoot: store.projectRoot,
+        baseDir: options.baseDir,
+        clock: this.clock,
+        enabled: options.codeMap !== false,
+      });
     this.runtime = new HarnessRuntime({
       store,
       baseDir: options.baseDir,
+      navigation: this.navigation,
+      codeMapEnabled: options.codeMap !== false,
       workspaceHooks: trackNonGitChanges(this.services),
       agentHost: createAgentHost({
         createLane: this.createLane,
@@ -1314,6 +1332,7 @@ export class ReplSession {
     await this.prepare();
     const input = (await this.expandSlash(prompt)) ?? (await this.readInput(prompt));
     if (!`${input.text}${suffix}`.trim()) return { stopReason: "end_turn", text: "" };
+    this.navigation.notePrompt(input.typed ?? input.text);
     const turn = new AbortController();
     const stop = (): void => turn.abort();
     if (signal?.aborted) stop();
@@ -1497,6 +1516,8 @@ export class ReplSession {
     if (this.swarmManager) await this.swarmManager.close();
     await this.agents.close();
     await this.options.hooks?.drain();
+    this.navigation.recordSessionClose();
+    if (this.ownsNavigation) this.navigation.close();
     this.runtime.close();
     for (const { lane } of this.manager.listLanes()) lane?.close?.();
     await this.store.close();
@@ -1515,6 +1536,7 @@ export class ReplSession {
       ...describeHookProblems(this.options.hooks?.list() ?? []),
       ...(this.options.hooks?.takeMessages() ?? []),
     );
+    await this.navigation.prepare();
     const requested =
       lane !== undefined
         ? resolveLaneTarget(modelId === undefined ? lane : `${lane}:${modelId}`)
@@ -3079,6 +3101,10 @@ export class ReplSession {
         agentManager: this.agents,
         clock: this.clock,
         coordinatorTarget,
+        enrichWorkerPrompt: (brief, memberName) =>
+          this.navigation.renderWorkerStartingMap(
+            [memberName, brief].filter(Boolean).join("\n"),
+          ),
         listModels: () => {
           const found = this.modelList?.found;
           if (found && found.length > 0) {
@@ -3608,6 +3634,7 @@ export class ReplSession {
 
   private async runPrompt(input: LaneTurnInput): Promise<void> {
     if (!(await this.prepare())) return this.print("Interrupted.");
+    this.navigation.notePrompt(input.typed ?? input.text);
     if (this.isInteractive) void this.settings.limits.refresh(this.limitLanes);
     const effectiveInput: LaneTurnInput =
       this.planMode.active && !input.text.startsWith(PLAN_MODE_PROMPT_PREFIX)
@@ -4373,6 +4400,7 @@ export function applyConfig(options: RunReplOptions): RunReplOptions {
     contextBudgetTokens: options.contextBudgetTokens ?? config.contextBudgetTokens,
     theme: options.theme ?? config.theme,
     motion: options.motion ?? config.motion,
+    codeMap: options.codeMap ?? config.codeMap,
     search: options.search ?? user.search,
     notifications: options.notifications ?? user.notifications,
     mcpServers: options.mcpServers ?? mcp.servers,

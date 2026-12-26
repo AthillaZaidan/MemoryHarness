@@ -49,6 +49,10 @@ const TOOL_CHOICE: readonly Guidance[] = [
     text: "Find files with glob, find text with grep, and read files with read_file, not with shell commands such as cat.",
   },
   {
+    tools: ["code_map"],
+    text: "Use <repo_map>, code_map, or read_file({ outline: true }) to jump straight to startLine..endLine; an outline omits bodies, so read the target lines before editing.",
+  },
+  {
     tools: ["edit_file"],
     text: "Change files only with edit_file, never through the shell: it shows the user a diff and can be undone. Read a file before you edit it. It works only inside the workspace, so keep throwaway scripts there and delete them when you are done.",
   },

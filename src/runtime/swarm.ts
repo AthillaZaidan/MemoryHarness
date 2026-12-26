@@ -215,6 +215,7 @@ export interface SwarmManagerOptions<R extends AgentRuntime = AgentRuntime> {
   onWakeCoordinator?: (messages: readonly SwarmBoardMessage[]) => Promise<void> | void;
   onChange?: (status: SwarmStatus) => void;
   onNotice?: (notice: string) => void;
+  enrichWorkerPrompt?: (brief: string, memberName?: string) => Promise<string> | string;
 }
 
 interface SwarmPersistedState {
@@ -369,6 +370,7 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
   private readonly onWakeCoordinator: SwarmManagerOptions<R>["onWakeCoordinator"];
   private readonly onChange: SwarmManagerOptions<R>["onChange"];
   private readonly onNotice: SwarmManagerOptions<R>["onNotice"];
+  private readonly enrichWorkerPromptFn: SwarmManagerOptions<R>["enrichWorkerPrompt"];
 
   private active = false;
   private title = "Swarm";
@@ -401,6 +403,7 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
     this.onWakeCoordinator = options.onWakeCoordinator;
     this.onChange = options.onChange;
     this.onNotice = options.onNotice;
+    this.enrichWorkerPromptFn = options.enrichWorkerPrompt;
 
     mkdirSync(this.store.sessionDir, { recursive: true, mode: 0o700 });
     this.statePath = path.join(this.store.sessionDir, SWARM_STATE_FILENAME);
@@ -727,8 +730,17 @@ export class SwarmManager<R extends AgentRuntime = AgentRuntime> {
         actor.lastPostSeq = briefMsg.seq;
         actor.lastPostTime = Date.parse(briefMsg.ts) || this.clock.now();
 
+        let startingMap = "";
+        if (input.fork === undefined && this.enrichWorkerPromptFn) {
+          try {
+            startingMap = (await this.enrichWorkerPromptFn(rawBrief, member.name)).trim();
+          } catch {
+            // Starting-map enrichment is best-effort and must never fail worker launch.
+          }
+        }
         const launchPrompt = [
           buildWorkerGuidance(member),
+          ...(startingMap ? ["", startingMap] : []),
           "",
           `Assignment (#${briefMsg.seq} in #${briefMsg.channel} from @${actor.name}):`,
           boardText,

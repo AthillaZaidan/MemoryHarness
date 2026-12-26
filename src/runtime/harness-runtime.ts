@@ -23,7 +23,9 @@ import {
 } from "./agents.js";
 import { BackgroundShells } from "./background-shells.js";
 import { createExecuteTool, EXECUTE_TOOL_NAME, findScriptRuntime } from "./code-mode.js";
+import { createCodeMapTool } from "./code-map-tool.js";
 import { composeToolHooks, type HookRunner } from "./hooks.js";
+import type { NavigationContext } from "./navigation-context.js";
 import { NoticeBoard } from "./notices.js";
 import { createQuestionTool, type AskUser } from "./question.js";
 import { createSessionTool, type SessionControl } from "./session-tool.js";
@@ -40,6 +42,8 @@ interface SharedOptions {
   clock?: Clock;
   sandboxMode?: SandboxMode;
   sandboxExtraWritePaths?: readonly string[];
+  navigation?: NavigationContext;
+  codeMapEnabled?: boolean;
 }
 
 export interface SwarmToolsContext {
@@ -95,6 +99,7 @@ export class HarnessRuntime implements AgentRuntime {
   private readonly customizations: Customizations;
   private readonly environment: PromptEnvironment;
   private readonly sharedTools: readonly HarnessTool[];
+  private readonly codeMapTool: HarnessTool | undefined;
   private swarmTools: readonly HarnessTool[] = [];
   private readonly stuckWatch: StuckWatch | undefined;
 
@@ -116,6 +121,12 @@ export class HarnessRuntime implements AgentRuntime {
       (this.agents && { manager: this.agents, seat: { id: MAIN_AGENT_ID, depth: 0 } });
     this.allowedTools = membership?.definition && listAllowedTools(membership.definition);
     this.sharedTools = this.createTools();
+    this.codeMapTool = this.isCodeMapEnabled
+      ? createCodeMapTool({
+          codeMap: options.navigation!.codeMap,
+          permissions: options.permissions,
+        })
+      : undefined;
     this.swarmTools = this.createInitialSwarmTools();
     this.stuckWatch = this.createStuckWatch();
   }
@@ -130,8 +141,12 @@ export class HarnessRuntime implements AgentRuntime {
   }
 
   async prepare(): Promise<void> {
-    const { mcp, plugins } = this.options;
-    await Promise.all([mcp?.ready(MCP_READY_TIMEOUT_MS), plugins?.ready()]);
+    const { mcp, plugins, navigation } = this.options;
+    await Promise.all([
+      mcp?.ready(MCP_READY_TIMEOUT_MS),
+      plugins?.ready(),
+      this.isCodeMapEnabled ? navigation?.prepare() : undefined,
+    ]);
   }
 
   get tools(): readonly HarnessTool[] {
@@ -145,7 +160,9 @@ export class HarnessRuntime implements AgentRuntime {
 
   private collectTools(): Record<"local" | "remote", readonly HarnessTool[]> {
     const { mcp, plugins, permissions } = this.options;
-    const own = [...this.shells.tools(), ...this.sharedTools, ...this.swarmTools];
+    const codeMapTools =
+      this.codeMapTool && this.options.navigation?.hasFiles ? [this.codeMapTool] : [];
+    const own = [...this.shells.tools(), ...this.sharedTools, ...codeMapTools, ...this.swarmTools];
     const namesOf = (tools: readonly HarnessTool[]): string[] =>
       tools.map(({ definition }) => definition.name);
     const reserved = [...CORE_TOOL_DEFINITIONS.map(({ name }) => name), ...namesOf(own)];
@@ -166,6 +183,10 @@ export class HarnessRuntime implements AgentRuntime {
       toolHooks: this.stuckWatch?.wrap(combinedHooks) ?? combinedHooks,
       systemPrompt: () => this.renderSystemPrompt(),
       workspaceHooks: this.isMain || !workspaceHooks ? [] : [workspaceHooks],
+      autoOutline: this.isCodeMapEnabled,
+      onFileModified: this.isCodeMapEnabled
+        ? (relPath) => this.options.navigation!.onFileModified(relPath)
+        : undefined,
     };
   }
 
@@ -179,6 +200,10 @@ export class HarnessRuntime implements AgentRuntime {
 
   private get isMain(): boolean {
     return this.membership === undefined || this.membership.seat.id === MAIN_AGENT_ID;
+  }
+
+  private get isCodeMapEnabled(): boolean {
+    return this.options.codeMapEnabled !== false && this.options.navigation?.enabled === true;
   }
 
   private get canConsult(): boolean {
@@ -207,6 +232,12 @@ export class HarnessRuntime implements AgentRuntime {
       clock,
       definitions: this.customizations.agents,
       notices: this.notices,
+      enrichWorkerPrompt: this.isCodeMapEnabled
+        ? (prompt, description) =>
+            this.options.navigation!.renderWorkerStartingMap(
+              [description, prompt].filter(Boolean).join("\n"),
+            )
+        : undefined,
       createRuntime: ({ seat, definition, ...own }) =>
         new HarnessRuntime({ ...this.options, ...own }, { manager, seat, definition }),
     });
@@ -249,13 +280,14 @@ export class HarnessRuntime implements AgentRuntime {
       .map(({ name }) => name)
       .filter((name) => this.isToolEnabled(name));
     const prompt = this.membership?.definition?.prompt;
-    const { mcp, plugins } = this.options;
+    const { mcp, plugins, navigation } = this.options;
+    const repoMap = this.isMain && this.isCodeMapEnabled ? (navigation?.frozenRepoMap ?? "") : "";
     return buildSystemPrompt({
       toolNames: new Set(names),
       environment: this.environment,
       canConsult: this.canConsult,
       skills: this.customizations.skills,
-      extraSections: [plugins?.systemPrompt ?? "", mcp?.instructions ?? ""].filter(Boolean),
+      extraSections: [repoMap, plugins?.systemPrompt ?? "", mcp?.instructions ?? ""].filter(Boolean),
       ...(this.isMain ? {} : { role: [AGENT_ROLE, prompt].filter(Boolean).join("\n\n") }),
     });
   }

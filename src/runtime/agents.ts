@@ -85,6 +85,7 @@ export interface AgentManagerOptions<R extends AgentRuntime> {
   }) => R;
   baseDir?: string;
   clock?: Clock;
+  enrichWorkerPrompt?: (prompt: string, description?: string) => Promise<string> | string;
 }
 
 export interface AgentSeat {
@@ -276,6 +277,17 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
     const controller = new AbortController();
     const copy = definition.isReadOnly || options.projectRoot ? undefined : options.copy;
     const outer = this.runs.get(seat.id)?.home;
+    let prompt = options.prompt;
+    if (this.options.enrichWorkerPrompt && !prompt.includes("<starting_map>")) {
+      try {
+        const startingMap = (
+          await this.options.enrichWorkerPrompt(prompt, options.description)
+        ).trim();
+        if (startingMap) prompt = `${startingMap}\n\n${prompt}`;
+      } catch {
+        // Starting-map enrichment is best-effort and must never block agent start.
+      }
+    }
     const run: AgentRun<R> = {
       id,
       depth: seat.depth + 1,
@@ -305,7 +317,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       projectRoot: options.projectRoot,
       folder: Promise.resolve(),
       copyState: "changing",
-      brief: options.prompt,
+      brief: prompt,
       letters: [],
     };
     if (copy) run.home = run;
@@ -334,7 +346,7 @@ export class AgentManager<R extends AgentRuntime = AgentRuntime> {
       modelId: target.modelId,
       ...(run.isUserLed ? { isUserLed: true } : {}),
       ...(copy ? { copy } : {}),
-      ...(isAdmitted ? {} : { queuedPrompt: options.prompt }),
+      ...(isAdmitted ? {} : { queuedPrompt: prompt }),
     });
     if (isAdmitted) this.launch(run, this.takeText(run));
     else this.enqueue(run);
