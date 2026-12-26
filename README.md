@@ -180,7 +180,7 @@ The modes work the same on every lane. On `claude-cli` and `agy-cli`, `mh` runs 
 
 ### Security and privacy
 
-- **Permissions are not a sandbox.** A command runs with your full access, and by default nothing asks you first. Use a container or a separate user for code you do not trust.
+- **Permissions are not a sandbox.** By default, a command runs with your full access and nothing asks you first. Pass `--sandbox` to restrict `run_shell` writes to the workspace and temp directories (or `--sandbox strict` to disable outbound network too), using macOS `sandbox-exec` or Linux `bwrap`. Use a container or a separate user for full isolation of untrusted code.
 - **Your prompts go to the provider you choose**, with the files and outputs the model reads. `mh` itself sends no telemetry.
 - **Web searches go to Exa by default.** You can [choose another service](docs/GUIDE.md#web-search-and-pages).
 - **Sessions stay on your computer**, in `~/.memoryharness/projects/`, readable only by your user. They hold everything the model saw, secrets included.
@@ -228,7 +228,7 @@ Defaults come from `~/.memoryharness/config.json`, then `.memoryharness.json` in
 }
 ```
 
-Both files also take `permissionRules` and `mcpServers`. Only the user file may set `permission`, `pricing`, `search` and `plugins`. Do not put API keys here; `mh` ignores them.
+Both files also take `permissionRules` and `mcpServers`. Only the user file may set `permission`, `sandbox`, `pricing`, `search` and `plugins`. Do not put API keys here; `mh` ignores them.
 
 ### Project instructions
 

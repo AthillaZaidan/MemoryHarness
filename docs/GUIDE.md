@@ -163,7 +163,7 @@ Rules decide for each tool and pattern whether to allow, ask, or deny. They come
 
 At a permission prompt, `p` approves a pattern **always in this project**. For commands that can do harm, such as `rm`, it approves only that exact command: `rm *.log` does not cover `rm -rf src debug.log`. Those approvals are kept outside the repository. `/permissions` lists them, `/permissions remove <n>` removes one, and `/permissions mode <mode>` changes the mode.
 
-Patterns match command text. They prevent mistakes; they are not a sandbox.
+Patterns match command text and prevent mistakes. To restrict `run_shell` writes at the OS level (macOS `sandbox-exec` / Linux `bwrap`), pass `--sandbox` (writes limited to the workspace and temp directories), `--sandbox strict` (also disables outbound network), or set `"sandbox": "workspace"` / `"strict"` in `~/.memoryharness/config.json`. Repositories cannot disable or weaken `sandbox` in `.memoryharness.json`. If a requested sandbox backend is unavailable, `run_shell` fails closed instead of running unsandboxed. Use `--no-sandbox` to turn it off for a session.
 
 ## Background commands
 
