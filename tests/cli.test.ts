@@ -368,6 +368,33 @@ describe("ReplSession", () => {
     }
   });
 
+  test("/unfold supports cross-artifact '*' and --fts / --regex flags", async () => {
+    await open();
+    const { artifacts } = (await import("../src/api-lane/factory.js")).getSessionServices(session.store);
+    await artifacts.writeArtifact({
+      kind: "output",
+      view: "text",
+      content: "Failed uploads are retried 6 times before drop.",
+    });
+    await artifacts.writeArtifact({
+      kind: "branch",
+      view: "text",
+      content: "Export worker listens on port 7391.",
+    });
+
+    const cross = await type("/unfold * retry attempts");
+    expect(cross).toContain("mode=fts");
+    expect(cross).toContain("[out_1:L1]");
+
+    const fts = await type("/unfold out_1 --fts retrying upload");
+    expect(fts).toContain("mode=fts");
+    expect(fts).toContain("retried 6 times");
+
+    const regex = await type("/unfold br_1 --regex port\\s+\\d+");
+    expect(regex).toContain("mode=regex");
+    expect(regex).toContain("port 7391");
+  });
+
   test("Ctrl-C pauses a branch and /fold closes it as auto_folded", async () => {
     await openPausedBranch();
     expect(output).toContain("Branch br_1 is paused");
