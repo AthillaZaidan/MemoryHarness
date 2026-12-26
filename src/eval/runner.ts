@@ -243,3 +243,24 @@ export function formatEvalReportMarkdown(report: EvalReport): string {
       : []),
   ].join("\n\n") + "\n";
 }
+
+export {
+  calibrateCacheSimulator,
+  evaluateLiveGates,
+  formatLiveEvalReportJson,
+  formatLiveEvalReportMarkdown,
+  isApiKeyLane,
+  isHonestAbstention,
+  LIVE_SCENARIO_IDS,
+  resolveSimProfile,
+  runLiveEvalSuite,
+  summarizeStats,
+  type CalibrationReport,
+  type DistributionStats,
+  type LiveAdapterContext,
+  type LiveArmSummary,
+  type LiveEvalOptions,
+  type LiveEvalReport,
+  type LiveSampleMetrics,
+  type RecordedLiveRequest,
+} from "./live-runner.js";
