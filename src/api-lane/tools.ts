@@ -39,6 +39,7 @@ import {
   type WrappedCommand,
 } from "../core/sandbox.js";
 import { createUnattendedShellEnv } from "../core/shell-env.js";
+import { MAX_REGEX_LINE_CHARS, NESTED_QUANTIFIER } from "../core/unfold.js";
 import type {
   PermissionPolicy,
   PermissionRequest,
@@ -62,8 +63,6 @@ const STAT_CONCURRENCY = 64;
 const STREAM_CHUNK_BYTES = 1024 * 1024;
 const MAX_STREAM_LINE_CHARS = 4 * 1024 * 1024;
 const STREAM_LINE_OVERLAP_CHARS = 64 * 1024;
-const MAX_REGEX_LINE_CHARS = 20_000;
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,)/;
 const MAX_FILE_LIST_BYTES = 256 * 1024 * 1024;
 const MEDIA_PATH = /\.(?:png|jpe?g|gif|webp|pdf)$/i;
 const DIFF_CONTEXT_LINES = 3;
@@ -204,11 +203,16 @@ export const CORE_TOOL_DEFINITIONS: readonly ToolDefinition[] = freezeDeep([
   {
     name: "unfold",
     description:
-      "Read a stored artifact: search it with a pattern or page through it by line.",
+      "Read or search stored artifacts by line, literal text, ranked FTS, or bounded regex.",
     inputSchema: schema(
       {
-        ref: text("out_N is tool output, br_N a closed branch, cap_N a handoff, ep_N earlier conversation."),
-        pattern: text("Literal text, case-insensitive."),
+        ref: text('out_N is tool output, br_N a closed branch, cap_N a handoff, ep_N earlier conversation, or "*" to search all.'),
+        pattern: text('Text, FTS query, or bounded regex (default: literal for a ref, fts for "*").'),
+        mode: {
+          type: "string",
+          enum: ["literal", "fts", "regex"],
+          description: "Search mode when pattern is set.",
+        },
         startLine: { type: "integer", minimum: 1 },
         endLine: { type: "integer", minimum: 1 },
         charOffset: {

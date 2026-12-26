@@ -1954,8 +1954,8 @@ export class ReplSession {
         name: "unfold",
         isInstant: true,
         group: "Context",
-        usage: "/unfold <ref> [query]",
-        summary: "Read or search a stored artifact (out_N, br_N, cap_N, ep_N)",
+        usage: "/unfold <ref|*> [--fts|--regex|--literal] [query]",
+        summary: "Read or search stored artifacts (out_N, br_N, cap_N, ep_N, or *)",
         run: (rest) => this.unfold(rest),
       },
       {
@@ -3417,11 +3417,10 @@ export class ReplSession {
   }
 
   private async unfold(rest: string): Promise<void> {
-    const [, ref = "", startLine, charOffset, query = ""] =
-      /^(\S*)(?:\s+--from\s+(\d+)(?::(\d+))?(?=\s|$))?\s*([\s\S]*)$/.exec(rest)!;
+    const [, ref = "", flagText = ""] = /^(\S*)\s*([\s\S]*)$/.exec(rest)!;
     if (!ref) {
       const items = this.services.artifacts.list().toReversed();
-      if (!this.isInteractive) throw new Error("Usage: /unfold <ref> [query]");
+      if (!this.isInteractive) throw new Error("Usage: /unfold <ref|*> [--fts|--regex|--literal] [query]");
       if (items.length === 0) return this.print("Nothing is stored yet. Long tool output and closed branches appear here.");
       const chosen = await this.pick(
         "Stored outputs",
@@ -3429,19 +3428,47 @@ export class ReplSession {
       );
       return chosen === undefined ? undefined : this.unfold(chosen);
     }
+    let tail = flagText;
+    let startLine: number | undefined;
+    let charOffset: number | undefined;
+    let mode: "literal" | "fts" | "regex" | undefined;
+    for (;;) {
+      const fromMatch = /^--from\s+(\d+)(?::(\d+))?(?=\s|$)\s*/.exec(tail);
+      if (fromMatch) {
+        startLine = Number(fromMatch[1]);
+        charOffset = fromMatch[2] === undefined ? undefined : Number(fromMatch[2]);
+        tail = tail.slice(fromMatch[0].length);
+        continue;
+      }
+      const modeMatch = /^--(fts|regex|literal)(?=\s|$)\s*/.exec(tail);
+      if (modeMatch) {
+        mode = modeMatch[1] as "literal" | "fts" | "regex";
+        tail = tail.slice(modeMatch[0].length);
+        continue;
+      }
+      break;
+    }
+    const query = tail.trim();
     const result = await executeUnfold(this.services.artifacts, {
       ref,
-      pattern: query.trim() || undefined,
-      startLine: startLine === undefined ? undefined : Number(startLine),
-      charOffset: charOffset === undefined ? undefined : Number(charOffset),
+      pattern: query || undefined,
+      mode,
+      startLine,
+      charOffset,
     });
     const { nextStartLine, nextCharOffset } = result;
     const line = nextStartLine ?? (nextCharOffset === undefined ? undefined : (startLine ?? 1));
     const offset = nextCharOffset === undefined ? "" : `:${nextCharOffset}`;
-    this.print(`[${ref}] ${plural(result.totalLines, "line")}, view=${result.view}`);
+    const modeLabel = result.mode && result.mode !== "literal" ? `, mode=${result.mode}` : "";
+    this.print(
+      ref === "*"
+        ? `[*] ${plural(result.totalLines, "line")}, view=${result.view}${modeLabel}`
+        : `[${ref}] ${plural(result.totalLines, "line")}, view=${result.view}${modeLabel}`,
+    );
     this.print(sanitizeText(result.content));
     if (line !== undefined) {
-      this.print(`More: /unfold ${[ref, `--from ${line}${offset}`, query.trim()].join(" ").trim()}`);
+      const modeFlag = mode ? `--${mode}` : "";
+      this.print(`More: /unfold ${[ref, modeFlag, `--from ${line}${offset}`, query].filter(Boolean).join(" ")}`);
     }
   }
 

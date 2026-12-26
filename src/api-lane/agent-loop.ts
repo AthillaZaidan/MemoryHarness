@@ -263,10 +263,13 @@ class AsyncEventQueue<T> {
 }
 
 function parseUnfoldArgs(args: Record<string, unknown>): UnfoldArgs {
-  const { ref, pattern, startLine, endLine, charOffset } = args;
+  const { ref, pattern, mode, startLine, endLine, charOffset } = args;
   if (typeof ref !== "string" || !ref) throw new Error("ref must be a non-empty string");
   if (pattern !== undefined && typeof pattern !== "string") {
     throw new Error("pattern must be a string");
+  }
+  if (mode !== undefined && mode !== "literal" && mode !== "fts" && mode !== "regex") {
+    throw new Error('mode must be "literal", "fts", or "regex"');
   }
   const integer = (name: string, value: unknown, minimum: number): number | undefined => {
     if (value === undefined) return undefined;
@@ -278,6 +281,7 @@ function parseUnfoldArgs(args: Record<string, unknown>): UnfoldArgs {
   return {
     ref,
     pattern,
+    mode,
     startLine: integer("startLine", startLine, 1),
     endLine: integer("endLine", endLine, 1),
     charOffset: integer("charOffset", charOffset, 0),
@@ -287,6 +291,7 @@ function parseUnfoldArgs(args: Record<string, unknown>): UnfoldArgs {
 function formatUnfold(result: UnfoldResult): string {
   const header = [
     `[${result.ref}] view=${result.view}`,
+    ...(result.mode && result.mode !== "literal" ? [`mode=${result.mode}`] : []),
     `${result.totalLines} lines`,
     `${result.totalChars} chars`,
     ...(result.nextStartLine === undefined ? [] : [`nextStartLine=${result.nextStartLine}`]),

@@ -1,9 +1,22 @@
+import { ArtifactIndex } from "./artifact-index.js";
 import { indexView, type IndexedView } from "./artifact-store.js";
-import type { ArtifactStore, ArtifactView, UnfoldArgs, UnfoldResult } from "./types.js";
+import type {
+  ArtifactEntry,
+  ArtifactStore,
+  ArtifactView,
+  UnfoldArgs,
+  UnfoldMode,
+  UnfoldResult,
+} from "./types.js";
 
 export const DEFAULT_UNFOLD_MAX_CHARS = 8192;
 export const LONG_LINE_THRESHOLD = 2000;
+export const MAX_REGEX_LINE_CHARS = 20_000;
+export const MAX_REGEX_PATTERN_CHARS = 500;
+export const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,)/;
+
 const ALLOWED_REF_RE = /^(out|br|cap|ep)_[0-9]+$/;
+const LONG_WINDOW_RADIUS = 160;
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
@@ -89,6 +102,73 @@ interface IndexedArtifactStore extends ArtifactStore {
 
 function supportsIndexedViews(store: ArtifactStore): store is IndexedArtifactStore {
   return typeof (store as Partial<IndexedArtifactStore>).readIndexedView === "function";
+}
+
+interface IndexableArtifactStore extends ArtifactStore {
+  getIndex(): ArtifactIndex;
+}
+
+function supportsArtifactIndex(store: ArtifactStore): store is IndexableArtifactStore {
+  return typeof (store as Partial<IndexableArtifactStore>).getIndex === "function";
+}
+
+function isMissingFileError(err: unknown): boolean {
+  return (
+    err !== null &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+/**
+ * Compiles a bounded, ReDoS-guarded case-insensitive regular expression.
+ * Rejects patterns longer than MAX_REGEX_PATTERN_CHARS or containing nested quantifiers.
+ */
+export function compileSafeRegex(pattern: string): RegExp {
+  if (pattern.length > MAX_REGEX_PATTERN_CHARS) {
+    throw new Error(
+      `Regex pattern too long (${pattern.length} chars; max ${MAX_REGEX_PATTERN_CHARS})`,
+    );
+  }
+  if (NESTED_QUANTIFIER.test(pattern)) {
+    throw new Error(
+      "Unsafe regex pattern rejected: nested quantifiers such as (a+)+ are not allowed; simplify it",
+    );
+  }
+  try {
+    return new RegExp(pattern, "i");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid regular expression: ${message}`);
+  }
+}
+
+async function withArtifactIndex<T>(
+  store: ArtifactStore,
+  fn: (index: ArtifactIndex) => Promise<T>,
+): Promise<T> {
+  if (supportsArtifactIndex(store)) {
+    return fn(store.getIndex());
+  }
+  const transient = new ArtifactIndex({ dbPath: ":memory:" });
+  try {
+    return await fn(transient);
+  } finally {
+    transient.close();
+  }
+}
+
+function formatBoundedEntry(prefix: string, body: string, maxChars: number): string {
+  const entry = `${prefix}${body}`;
+  if (entry.length <= maxChars) {
+    return entry;
+  }
+  if (maxChars <= prefix.length) {
+    return sliceUtf16Safe(entry, 0, Math.max(1, maxChars)).slice;
+  }
+  const bodyBudget = Math.max(1, maxChars - prefix.length);
+  return `${prefix}${sliceUtf16Safe(body, 0, bodyBudget).slice}`;
 }
 
 function buildOutline(lines: ViewLines, totalChars: number, view: ArtifactView): string {
@@ -238,8 +318,6 @@ function formatPatternSearch(
   let nextStartLine: number | undefined;
   let nextCharOffset: number | undefined;
 
-  const LONG_WINDOW_RADIUS = 160;
-
   for (let lineNum = startLine; lineNum <= endLine; lineNum += 1) {
     const lineText = lines.at(lineNum - 1);
     const lowerLine = lineText.toLowerCase();
@@ -282,6 +360,7 @@ function formatPatternSearch(
             totalLines,
             totalChars,
             matched: true,
+            mode: "literal",
             content: chunks.join("\n"),
             ...(nextStartLine !== undefined ? { nextStartLine } : {}),
             ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
@@ -329,6 +408,7 @@ function formatPatternSearch(
       totalLines,
       totalChars,
       matched: false,
+      mode: "literal",
       outline,
       content: `no match for '${pattern}'\n${outline}`,
     };
@@ -340,9 +420,423 @@ function formatPatternSearch(
     totalLines,
     totalChars,
     matched: true,
+    mode: "literal",
     content: chunks.join("\n"),
     ...(nextStartLine !== undefined ? { nextStartLine } : {}),
     ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
+  };
+}
+
+function findNextRegexMatch(
+  lineText: string,
+  regex: RegExp,
+  searchFrom: number,
+  scanLimit: number,
+): { index: number; length: number } | null {
+  if (searchFrom >= scanLimit) {
+    return null;
+  }
+  const safeSlice =
+    scanLimit < lineText.length
+      ? sliceUtf16Safe(lineText, searchFrom, scanLimit - searchFrom).slice
+      : lineText.slice(searchFrom);
+  const match = regex.exec(safeSlice);
+  if (match === null) {
+    return null;
+  }
+  return { index: searchFrom + match.index, length: match[0].length };
+}
+
+function formatRegexSearch(
+  ref: string,
+  view: ArtifactView,
+  lines: ViewLines,
+  totalChars: number,
+  pattern: string,
+  regex: RegExp,
+  startLine: number,
+  endLine: number,
+  charOffset: number,
+  maxChars: number,
+): UnfoldResult {
+  const totalLines = lines.length;
+  const chunks: string[] = [];
+  let used = 0;
+  let matchedAny = false;
+  let nextStartLine: number | undefined;
+  let nextCharOffset: number | undefined;
+
+  for (let lineNum = startLine; lineNum <= endLine; lineNum += 1) {
+    const lineText = lines.at(lineNum - 1);
+    const scanLimit = Math.min(lineText.length, MAX_REGEX_LINE_CHARS);
+    let searchFrom = lineNum === startLine ? alignUtf16Start(lineText, charOffset) : 0;
+
+    if (lineText.length > LONG_LINE_THRESHOLD) {
+      let match = findNextRegexMatch(lineText, regex, searchFrom, scanLimit);
+      while (match !== null) {
+        matchedAny = true;
+        const winStart = alignUtf16Start(lineText, Math.max(0, match.index - LONG_WINDOW_RADIUS));
+        const rawWinEnd = Math.min(
+          lineText.length,
+          match.index + Math.max(1, match.length) + LONG_WINDOW_RADIUS,
+        );
+        const winEnd = alignUtf16End(lineText, rawWinEnd, winStart);
+        const prefix = `L${lineNum}@${winStart}: `;
+        const snippet = lineText.slice(winStart, winEnd);
+        const entry = `${prefix}${snippet}`;
+        const separatorLen = chunks.length > 0 ? 1 : 0;
+
+        if (used + separatorLen + entry.length > maxChars) {
+          if (chunks.length === 0) {
+            const bounded = formatBoundedEntry(prefix, lineText.slice(winStart), maxChars);
+            chunks.push(bounded);
+            const resumeAt = Math.max(
+              winStart + Math.max(0, bounded.length - prefix.length),
+              match.index + Math.max(1, match.length),
+            );
+            if (findNextRegexMatch(lineText, regex, resumeAt, scanLimit) !== null) {
+              nextStartLine = lineNum;
+              nextCharOffset = resumeAt;
+            } else if (lineNum < endLine) {
+              nextStartLine = lineNum + 1;
+            }
+          } else {
+            nextStartLine = lineNum;
+            nextCharOffset = match.index;
+          }
+          return {
+            ref,
+            view,
+            totalLines,
+            totalChars,
+            matched: true,
+            mode: "regex",
+            content: chunks.join("\n"),
+            ...(nextStartLine !== undefined ? { nextStartLine } : {}),
+            ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
+          };
+        }
+
+        chunks.push(entry);
+        used += separatorLen + entry.length;
+        searchFrom = Math.max(winEnd, match.index + Math.max(1, match.length));
+        match = findNextRegexMatch(lineText, regex, searchFrom, scanLimit);
+      }
+      continue;
+    }
+
+    if (findNextRegexMatch(lineText, regex, searchFrom, scanLimit) === null) {
+      continue;
+    }
+    matchedAny = true;
+    const prefix = `L${lineNum}: `;
+    const entry = `${prefix}${lineText}`;
+    const separatorLen = chunks.length > 0 ? 1 : 0;
+    if (used + separatorLen + entry.length > maxChars) {
+      if (chunks.length === 0) {
+        chunks.push(formatBoundedEntry(prefix, lineText, maxChars));
+        if (lineNum < endLine) {
+          nextStartLine = lineNum + 1;
+        }
+      } else {
+        nextStartLine = lineNum;
+      }
+      break;
+    }
+    chunks.push(entry);
+    used += separatorLen + entry.length;
+  }
+
+  if (!matchedAny) {
+    const outline = buildOutline(lines, totalChars, view);
+    return {
+      ref,
+      view,
+      totalLines,
+      totalChars,
+      matched: false,
+      mode: "regex",
+      outline,
+      content: `no match for '${pattern}'\n${outline}`,
+    };
+  }
+
+  return {
+    ref,
+    view,
+    totalLines,
+    totalChars,
+    matched: true,
+    mode: "regex",
+    content: chunks.join("\n"),
+    ...(nextStartLine !== undefined ? { nextStartLine } : {}),
+    ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
+  };
+}
+
+async function formatFtsSearch(
+  store: ArtifactStore,
+  ref: string,
+  view: ArtifactView,
+  lines: ViewLines,
+  totalChars: number,
+  pattern: string,
+  startLine: number,
+  endLine: number,
+  maxChars: number,
+): Promise<UnfoldResult> {
+  const totalLines = lines.length;
+  const outcome = await withArtifactIndex(store, (index) =>
+    index.search(store, pattern, {
+      refs: [ref],
+      startLine,
+      endLine,
+      limit: 100,
+    }),
+  );
+
+  if (outcome.hits.length === 0) {
+    const outline = buildOutline(lines, totalChars, view);
+    return {
+      ref,
+      view,
+      totalLines,
+      totalChars,
+      matched: false,
+      mode: "fts",
+      outline,
+      content: `no match for '${pattern}'\n${outline}`,
+    };
+  }
+
+  const chunks: string[] = [];
+  let used = 0;
+  for (const hit of outcome.hits) {
+    const prefix =
+      hit.charOffset > 0 ? `L${hit.startLine}@${hit.charOffset}: ` : `L${hit.startLine}: `;
+    const entry = `${prefix}${hit.text}`;
+    const separatorLen = chunks.length > 0 ? 1 : 0;
+    if (used + separatorLen + entry.length > maxChars) {
+      if (chunks.length === 0) {
+        chunks.push(formatBoundedEntry(prefix, hit.text, maxChars));
+      }
+      break;
+    }
+    chunks.push(entry);
+    used += separatorLen + entry.length;
+  }
+
+  return {
+    ref,
+    view,
+    totalLines,
+    totalChars,
+    matched: true,
+    mode: "fts",
+    content: chunks.join("\n"),
+  };
+}
+
+function formatArtifactInventory(entries: readonly ArtifactEntry[], maxChars: number): UnfoldResult {
+  const totalLines = entries.reduce((sum, entry) => sum + entry.lines, 0);
+  const totalChars = entries.reduce((sum, entry) => sum + entry.bytes, 0);
+  if (entries.length === 0) {
+    return {
+      ref: "*",
+      view: "multi",
+      totalLines: 0,
+      totalChars: 0,
+      matched: false,
+      mode: "fts",
+      content: "no artifacts registered",
+    };
+  }
+  const rows: string[] = [];
+  let used = 0;
+  for (const entry of entries) {
+    const row = `[${entry.ref}] kind=${entry.kind} view=${entry.view} lines=${entry.lines} bytes=${entry.bytes}`;
+    const separatorLen = rows.length > 0 ? 1 : 0;
+    if (used + separatorLen + row.length > maxChars) {
+      if (rows.length === 0) {
+        rows.push(sliceUtf16Safe(row, 0, maxChars).slice);
+      }
+      break;
+    }
+    rows.push(row);
+    used += separatorLen + row.length;
+  }
+  return {
+    ref: "*",
+    view: "multi",
+    totalLines,
+    totalChars,
+    matched: true,
+    mode: "fts",
+    content: rows.join("\n"),
+  };
+}
+
+async function formatCrossArtifactSearch(
+  store: ArtifactStore,
+  mode: UnfoldMode,
+  pattern: string | undefined,
+  startLine: number | undefined,
+  endLine: number | undefined,
+  maxChars: number,
+): Promise<UnfoldResult> {
+  const entries = store.list();
+  if (pattern === undefined || pattern.trim().length === 0) {
+    return formatArtifactInventory(entries, maxChars);
+  }
+
+  const totalLines = entries.reduce((sum, entry) => sum + entry.lines, 0);
+  const totalChars = entries.reduce((sum, entry) => sum + entry.bytes, 0);
+  const missLabel = `${entries.length} artifact${entries.length === 1 ? "" : "s"}`;
+
+  if (mode === "fts") {
+    const outcome = await withArtifactIndex(store, (index) =>
+      index.search(store, pattern, {
+        startLine,
+        endLine,
+        limit: 100,
+      }),
+    );
+    if (outcome.hits.length === 0) {
+      return {
+        ref: "*",
+        view: "multi",
+        totalLines,
+        totalChars,
+        matched: false,
+        mode: "fts",
+        content: `no match for '${pattern}' across ${missLabel}`,
+      };
+    }
+
+    const chunks: string[] = [];
+    let used = 0;
+    for (const hit of outcome.hits) {
+      const prefix =
+        hit.charOffset > 0
+          ? `[${hit.ref}:L${hit.startLine}@${hit.charOffset}] `
+          : `[${hit.ref}:L${hit.startLine}] `;
+      const entry = `${prefix}${hit.text}`;
+      const separatorLen = chunks.length > 0 ? 1 : 0;
+      if (used + separatorLen + entry.length > maxChars) {
+        if (chunks.length === 0) {
+          chunks.push(formatBoundedEntry(prefix, hit.text, maxChars));
+        }
+        break;
+      }
+      chunks.push(entry);
+      used += separatorLen + entry.length;
+    }
+
+    return {
+      ref: "*",
+      view: "multi",
+      totalLines,
+      totalChars,
+      matched: true,
+      mode: "fts",
+      content: chunks.join("\n"),
+    };
+  }
+
+  // Cross-artifact literal or regex scan.
+  const regex = mode === "regex" ? compileSafeRegex(pattern) : undefined;
+  const lowerPattern = pattern.toLowerCase();
+  const chunks: string[] = [];
+  let used = 0;
+  let full = false;
+
+  for (const entry of entries) {
+    if (full) {
+      break;
+    }
+    let indexed: IndexedView;
+    try {
+      indexed = supportsIndexedViews(store)
+        ? await store.readIndexedView(entry.ref)
+        : indexView(await store.readViewText(entry.ref));
+    } catch (err) {
+      if (isMissingFileError(err)) {
+        continue;
+      }
+      throw err;
+    }
+    const lines = new ViewLines(indexed);
+    const firstLine = Math.max(1, Math.floor(startLine ?? 1));
+    const lastLine =
+      endLine !== undefined ? Math.min(lines.length, Math.floor(endLine)) : lines.length;
+
+    for (let lineNum = firstLine; lineNum <= lastLine; lineNum += 1) {
+      const lineText = lines.at(lineNum - 1);
+      let matchIdx = -1;
+      let matchLen = pattern.length;
+
+      if (regex !== undefined) {
+        const scanLimit = Math.min(lineText.length, MAX_REGEX_LINE_CHARS);
+        const match = findNextRegexMatch(lineText, regex, 0, scanLimit);
+        if (match !== null) {
+          matchIdx = match.index;
+          matchLen = Math.max(1, match.length);
+        }
+      } else {
+        matchIdx = lineText.toLowerCase().indexOf(lowerPattern);
+      }
+
+      if (matchIdx === -1) {
+        continue;
+      }
+
+      let prefix: string;
+      let body: string;
+      if (lineText.length > LONG_LINE_THRESHOLD) {
+        const winStart = alignUtf16Start(lineText, Math.max(0, matchIdx - LONG_WINDOW_RADIUS));
+        const rawWinEnd = Math.min(lineText.length, matchIdx + matchLen + LONG_WINDOW_RADIUS);
+        const winEnd = alignUtf16End(lineText, rawWinEnd, winStart);
+        prefix = `[${entry.ref}:L${lineNum}@${winStart}] `;
+        body = lineText.slice(winStart, winEnd);
+      } else {
+        prefix = `[${entry.ref}:L${lineNum}] `;
+        body = lineText;
+      }
+
+      const line = `${prefix}${body}`;
+      const separatorLen = chunks.length > 0 ? 1 : 0;
+      if (used + separatorLen + line.length > maxChars) {
+        if (chunks.length === 0) {
+          chunks.push(formatBoundedEntry(prefix, body, maxChars));
+        }
+        full = true;
+        break;
+      }
+      chunks.push(line);
+      used += separatorLen + line.length;
+    }
+  }
+
+  if (chunks.length === 0) {
+    return {
+      ref: "*",
+      view: "multi",
+      totalLines,
+      totalChars,
+      matched: false,
+      mode,
+      content: `no match for '${pattern}' across ${missLabel}`,
+    };
+  }
+
+  return {
+    ref: "*",
+    view: "multi",
+    totalLines,
+    totalChars,
+    matched: true,
+    mode,
+    content: chunks.join("\n"),
   };
 }
 
@@ -351,9 +845,27 @@ export async function executeUnfold(
   args: UnfoldArgs,
   maxChars: number = DEFAULT_UNFOLD_MAX_CHARS,
 ): Promise<UnfoldResult> {
-  if (!ALLOWED_REF_RE.test(args.ref)) {
+  if (args.ref !== "*" && !ALLOWED_REF_RE.test(args.ref)) {
     throw new Error(
-      `Invalid artifact ref "${args.ref}": expected ledger ID matching out_N, br_N, cap_N, or ep_N`,
+      `Invalid artifact ref "${args.ref}": expected ledger ID matching out_N, br_N, cap_N, ep_N, or "*"`,
+    );
+  }
+
+  const mode: UnfoldMode = args.mode ?? (args.ref === "*" ? "fts" : "literal");
+  if (mode !== "literal" && mode !== "fts" && mode !== "regex") {
+    throw new Error(`Invalid unfold mode "${String(mode)}": expected "literal", "fts", or "regex"`);
+  }
+
+  const cap = Math.max(1, Math.floor(maxChars));
+
+  if (args.ref === "*") {
+    return formatCrossArtifactSearch(
+      store,
+      mode,
+      args.pattern,
+      args.startLine,
+      args.endLine,
+      cap,
     );
   }
 
@@ -375,9 +887,36 @@ export async function executeUnfold(
       ? Math.min(totalLines, Math.floor(args.endLine))
       : totalLines;
   const charOffset = Math.max(0, Math.floor(args.charOffset ?? 0));
-  const cap = Math.max(1, Math.floor(maxChars));
 
   if (args.pattern !== undefined && args.pattern.length > 0) {
+    if (mode === "fts") {
+      return formatFtsSearch(
+        store,
+        args.ref,
+        entry.view,
+        lines,
+        totalChars,
+        args.pattern,
+        startLine,
+        endLine,
+        cap,
+      );
+    }
+    if (mode === "regex") {
+      const regex = compileSafeRegex(args.pattern);
+      return formatRegexSearch(
+        args.ref,
+        entry.view,
+        lines,
+        totalChars,
+        args.pattern,
+        regex,
+        startLine,
+        endLine,
+        charOffset,
+        cap,
+      );
+    }
     return formatPatternSearch(
       args.ref,
       entry.view,
