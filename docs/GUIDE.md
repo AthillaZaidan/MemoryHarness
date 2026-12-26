@@ -44,6 +44,8 @@ Type `/` to search commands and skills, or `@` to find a file: the arrows move, 
 | `/plugins [trust]` | Show the plugins, or approve the ones in this repository |
 | `/skills` | Choose a skill to start |
 | `/clear` | Close this session and start a new one on the same lane |
+| `/fork [name]` | Fork this session into an independent copy (preserving artifacts, snapshots, and history) and switch to it |
+| `/plan [on\|off\|status\|<goal>]` | Toggle or control read-only plan mode (saves and restores your permission mode); pass a goal to plan immediately |
 | `/sessions [id or words]` | List this project's sessions, open one, or find those whose messages, answers, agent reports or edited files contain the words; `/resume` does the same |
 | `/export [path]` | Save the transcript as Markdown |
 | `/doctor` | Check the runtime, configuration and model access |
@@ -72,6 +74,7 @@ You do not have to know the commands. In an interactive session the model runs t
 | "What fills your context?" | It reads `/context` and answers |
 | "Open the session about the login bug" | It searches your sessions for the words and opens the one that fits |
 | "Start over", "save this conversation", "make the context smaller" | `/clear`, `/export`, `/compact` |
+| "Fork this session", "let's plan this first" | `/fork`, `/plan on` (the model can enter plan mode, never exit it) |
 | "What is wrong with my setup?", "What can you do?" | It reads `/doctor` or `/help` and answers |
 
 A change runs when the turn ends, and the command appears at the prompt, so you see what ran. If you stop the turn with Ctrl-C, nothing runs. Undo, redo and export touch files, so they follow the same [permissions](#permission-rules) as an edit; the tool is named `session`. The model cannot change the permission mode, sign in or out, or approve MCP servers and plugins. Those stay with you.
