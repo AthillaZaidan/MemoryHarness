@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import defaultPricing from "./pricing.json" with { type: "json" };
 import { recordsOfKind } from "./session-store.js";
 import {
   type Clock,
@@ -10,8 +10,6 @@ import {
   systemClock,
   totalInputTokens,
 } from "./types.js";
-
-const DEFAULT_PRICING_URL = new URL("./pricing.json", import.meta.url);
 
 const MODEL_ALIASES: Readonly<Record<string, string>> = {
   "claude-sonnet-5.6": "claude-sonnet-5-6",
@@ -29,10 +27,8 @@ export function loadPricingTable(): PricingTable {
   if (cachedDefaultPricing !== null) {
     return cachedDefaultPricing;
   }
-  const raw = readFileSync(DEFAULT_PRICING_URL, "utf8");
-  const parsed = JSON.parse(raw) as PricingTable;
-  cachedDefaultPricing = parsed;
-  return parsed;
+  cachedDefaultPricing = defaultPricing as PricingTable;
+  return cachedDefaultPricing;
 }
 
 export interface PrefixDivergence {

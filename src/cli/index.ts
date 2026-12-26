@@ -515,9 +515,19 @@ function enableTypeScriptImports(): void {
   });
 }
 
+const FALLBACK_VERSION = "0.1.0";
+
 function readVersion(): string {
-  const manifest = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
-  return (JSON.parse(manifest) as { version: string }).version;
+  try {
+    const manifest = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(manifest) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.length > 0) {
+      return parsed.version;
+    }
+  } catch {
+    // Standalone compiled binaries run outside the repository without package.json.
+  }
+  return FALLBACK_VERSION;
 }
 
 function chooseFrom<T extends string>(
