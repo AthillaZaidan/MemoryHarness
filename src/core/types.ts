@@ -242,6 +242,10 @@ export interface SessionInitRecord extends SessionRecordBase {
   isGitRepo: boolean;
   rendererVersion: typeof RENDERER_VERSION;
   parentSessionId?: string;
+  forkedFrom?: {
+    sessionId: string;
+    seq: number;
+  };
 }
 
 export type AgentOutcome = "done" | "failed" | "stopped";

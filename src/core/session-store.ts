@@ -47,7 +47,7 @@ const FSYNC_KINDS: ReadonlySet<SessionRecord["kind"]> = new Set([
   "rewind",
 ] as const);
 
-const SESSION_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
+export const SESSION_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const UNREADABLE_LOCK_GRACE_MS = 5_000;
 const NEWLINE_BYTE = 0x0a;
 const PS_TIMEOUT_MS = 2_000;
